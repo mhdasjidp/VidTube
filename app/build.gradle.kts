@@ -243,16 +243,74 @@ tasks.register<ExportVidTubeApkTask>("exportVidTubeApk") {
       val currentPatch = currentProps.getProperty("VERSION_PATCH", "2").trim().toIntOrNull() ?: 2
       val currentCode = currentProps.getProperty("VERSION_CODE", "2").trim().toIntOrNull() ?: 2
       val compiledVersionName = "$major.$minor.$currentPatch"
+      val publishedAtUtc = ZonedDateTime.now(ZoneId.of("UTC"))
+        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
+
+      val changelogFile = rootDirFile.resolve("changelog.txt")
+      val changelogBullets = if (changelogFile.exists()) {
+        changelogFile.readLines(Charsets.UTF_8)
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && !it.startsWith("#") }
+          .map { line ->
+            line.replace(Regex("^[-*•]+\\s*"), "").trim()
+          }
+          .filter { it.isNotEmpty() }
+      } else {
+        emptyList()
+      }.ifEmpty {
+        listOf("Latest fixes and improvements in v$compiledVersionName")
+      }
+
+      fun escapeJsonString(raw: String): String {
+        val sb = StringBuilder(raw.length + 16)
+        for (ch in raw) {
+          when (ch) {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\b' -> sb.append("\\b")
+            '\u000C' -> sb.append("\\f")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            else -> {
+              if (ch.code < 0x20) {
+                sb.append(String.format("\\u%04x", ch.code))
+              } else {
+                sb.append(ch)
+              }
+            }
+          }
+        }
+        return sb.toString()
+      }
+
       val apkVersionSnapshotFile = rootDirFile.resolve("exported_apk/apk-version.json")
       apkVersionSnapshotFile.parentFile?.mkdirs()
       apkVersionSnapshotFile.writeText(
         buildString {
           appendLine("{")
           appendLine("  \"versionCode\": $currentCode,")
-          appendLine("  \"versionName\": \"$compiledVersionName\"")
+          appendLine("  \"versionName\": \"${escapeJsonString(compiledVersionName)}\",")
+          appendLine("  \"publishedAt\": \"${escapeJsonString(publishedAtUtc)}\",")
+          appendLine("  \"changelog\": [")
+          changelogBullets.forEachIndexed { index, bullet ->
+            val trailingComma = if (index < changelogBullets.lastIndex) "," else ""
+            appendLine("    \"${escapeJsonString(bullet)}\"$trailingComma")
+          }
+          appendLine("  ]")
           appendLine("}")
         }
       )
+
+      println("==================================================================")
+      println("VidTube APK Exported: v$compiledVersionName (versionCode=$currentCode)")
+      println("Published At (UTC):   $publishedAtUtc")
+      println("What's New Changelog (${changelogBullets.size} items):")
+      changelogBullets.forEach { bullet ->
+        println("  • $bullet")
+      }
+      println("==================================================================")
+
       val nextPatch = currentPatch + 1
       val nextCode = currentCode + 1
       propsFile.writeText(

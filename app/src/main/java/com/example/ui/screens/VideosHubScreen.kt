@@ -2650,12 +2650,12 @@ private fun VidTubeUpdatePopupOverlay(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 180.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(colorScheme.surfaceContainerHigh)
                                     .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(12.dp))
-                                    .verticalScroll(changelogScroll)
-                                    .padding(12.dp)
+                                    .heightIn(max = 200.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 12.dp)
                                     .testTag("vidtube_update_changelog_list")
                             ) {
                                 remote.changelog.forEach { bullet ->

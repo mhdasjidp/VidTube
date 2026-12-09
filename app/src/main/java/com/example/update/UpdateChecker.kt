@@ -106,21 +106,13 @@ object UpdateChecker {
     }
 
     /**
-     * Opens the in-tree Update popup. If an update was already discovered by the background check,
-     * shows it immediately; otherwise triggers a fresh `checkForUpdates()`.
+     * Opens the in-tree Update popup and always triggers a fresh `checkForUpdates()` so the
+     * latest live `changelog` array and version metadata from `UPDATE_JSON_URL` replace any
+     * previously cached in-memory `AppUpdateInfo`.
      */
     fun openUpdatePopup() {
-        val current = _state.value
-        val knownInfo = current.remoteUpdateInfo
-        if (current.isUpdateAvailable && knownInfo != null) {
-            _state.value = current.copy(
-                isPopupVisible = true,
-                popupState = UpdatePopupState.UpdateAvailable(knownInfo)
-            )
-        } else {
-            _state.value = current.copy(isPopupVisible = true)
-            checkForUpdates()
-        }
+        _state.value = _state.value.copy(isPopupVisible = true)
+        checkForUpdates()
     }
 
     fun closeUpdatePopup() {
@@ -130,7 +122,8 @@ object UpdateChecker {
 
     /**
      * Manual or popup-triggered update check against `UPDATE_JSON_URL` with cache-busting query
-     * parameter (`?t=...`) and `Cache-Control: no-cache` header on `Dispatchers.IO`.
+     * parameter (`?t=...`) and `Cache-Control: no-cache, no-store` header on `Dispatchers.IO`.
+     * Replaces the in-memory `AppUpdateInfo` cleanly on every check.
      */
     fun checkForUpdates() {
         checkJob?.cancel()
@@ -139,6 +132,7 @@ object UpdateChecker {
         if (UpdateConfig.isPlaceholderRepository()) {
             _state.value = _state.value.copy(
                 isUpdateAvailable = false,
+                remoteUpdateInfo = null,
                 popupState = UpdatePopupState.Error(
                     "Update repository is not configured yet. Set GITHUB_OWNER and GITHUB_REPO in UpdateConfig.kt."
                 )
@@ -146,7 +140,10 @@ object UpdateChecker {
             return
         }
 
-        _state.value = _state.value.copy(popupState = UpdatePopupState.Checking)
+        _state.value = _state.value.copy(
+            remoteUpdateInfo = null,
+            popupState = UpdatePopupState.Checking
+        )
 
         checkJob = scope.launch {
             runCatching {
@@ -178,23 +175,31 @@ object UpdateChecker {
         val separator = if (baseUrl.contains("?")) "&" else "?"
         val cacheBustedUrl = "$baseUrl${separator}t=${System.currentTimeMillis()}"
 
-        val request = Request.Builder()
-            .url(cacheBustedUrl)
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .header("Cache-Control", "no-cache, no-store, must-revalidate")
-            .header("Pragma", "no-cache")
-            .header("Accept", "application/json")
-            .build()
+        val connection = (java.net.URL(cacheBustedUrl).openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "GET"
+            useCaches = false
+            defaultUseCaches = false
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            instanceFollowRedirects = true
+            setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+            setRequestProperty("Pragma", "no-cache")
+            setRequestProperty("Expires", "0")
+            setRequestProperty("Accept", "application/json")
+        }
 
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("HTTP ${response.code}")
+        try {
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                throw IllegalStateException("HTTP $responseCode")
             }
-            val bodyText = response.body?.string()?.trim().orEmpty()
+            val bodyText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
             if (bodyText.isEmpty()) {
                 throw IllegalStateException("Empty update.json payload")
             }
             parseUpdateJson(bodyText)
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -227,7 +232,7 @@ object UpdateChecker {
             changelog = if (changelogList.isNotEmpty()) {
                 changelogList
             } else {
-                listOf("Performance improvements and bug fixes")
+                listOf("Latest fixes and improvements in v$versionName")
             },
             publishedAt = publishedAt
         )

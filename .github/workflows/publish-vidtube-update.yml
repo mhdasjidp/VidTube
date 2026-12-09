@@ -30,12 +30,14 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO_NAME: ${{ github.event.repository.name }}
         run: |
           python3 - << 'EOF'
           import datetime
           import html
           import json
           import os
+          import re
           import shutil
           import sys
 
@@ -46,6 +48,7 @@ jobs:
 
           version_code = None
           version_name = None
+          changelog_lines = []
 
           snapshot_path = os.path.join("exported_apk", "apk-version.json")
           if os.path.isfile(snapshot_path):
@@ -54,6 +57,12 @@ jobs:
                       snap = json.load(f)
                       version_code = int(snap.get("versionCode", 0))
                       version_name = str(snap.get("versionName", "")).strip()
+                      raw_changelog = snap.get("changelog")
+                      if isinstance(raw_changelog, list):
+                          for item in raw_changelog:
+                              cleaned = str(item).strip()
+                              if cleaned:
+                                  changelog_lines.append(cleaned)
               except Exception as exc:
                   print(f"Warning: could not parse {snapshot_path}: {exc}")
 
@@ -73,28 +82,20 @@ jobs:
               version_code = max(1, next_code - 1)
               version_name = f"{major}.{minor}.{max(0, next_patch - 1)}"
 
-          changelog_lines = []
-          if os.path.isfile("changelog.txt"):
+          if not changelog_lines and os.path.isfile("changelog.txt"):
               with open("changelog.txt", "r", encoding="utf-8") as f:
                   for raw in f:
-                      cleaned = raw.strip().lstrip("-*•").strip()
+                      stripped = raw.strip()
+                      if not stripped or stripped.startswith("#"):
+                          continue
+                      cleaned = re.sub(r"^[-*•]+\s*", "", stripped).strip()
                       if cleaned:
                           changelog_lines.append(cleaned)
 
           if not changelog_lines:
-              changelog_lines = ["Performance improvements and bug fixes"]
+              changelog_lines = [f"Latest fixes and improvements in v{version_name}"]
 
-          full_repo = os.environ.get("GITHUB_REPOSITORY", "")
-          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "")
-          repo_name = full_repo.split("/", 1)[1] if "/" in full_repo else full_repo
-          owner_lower = owner.lower()
-
-          if repo_name.lower() == f"{owner_lower}.github.io":
-              base_pages_url = f"https://{owner_lower}.github.io"
-          else:
-              base_pages_url = f"https://{owner_lower}.github.io/{repo_name}"
-
-          apk_url = f"{base_pages_url}/VidTube-latest.apk"
+          apk_url = "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/VidTube-latest.apk"
           published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           site_dir = "_site"

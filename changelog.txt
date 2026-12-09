@@ -1,5 +1,4 @@
-Added GitHub Pages self-update button and in-app APK updater popup
-Added Max Audio Quality Lock (48 kHz Opus) with LIVE HI-RES badge
-Added dynamic Max Available video quality (1440p / 4K+ when available)
-Fixed playback auto-resume on quality switch and Background Audio toggle
-Updated targetSdk to 35 for Android 14/15 install compatibility
+- Added native video comments and expandable replies with Top and Newest sorting
+- Added optional Google Sign-In for personalized Home, Subscriptions, History, Watch Later, and Liked feeds (Guest Mode stays default)
+- Fixed subtitles (CC) appearing by default when OFF and fixed toggling subtitles back ON reliably
+- Automated per-update "What's New" release notes directly from AI Studio builds with scrollable update popup
