@@ -1,0 +1,2641 @@
+package com.example.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.example.BuildConfig
+import com.example.browser.VideoFeedCategory
+import com.example.browser.VideoFeedItem
+import com.example.browser.YouTubeFeedRepository
+import com.example.browser.YouTubeQualityOption
+import com.example.browser.YouTubeStreamExtractor
+import com.example.ui.components.BravoNativeYouTubePlayer
+import com.example.ui.components.NativeYouTubePlayerEngine
+import com.example.ui.theme.GlassBorderSubtle
+import com.example.ui.theme.GlassPillBg
+import com.example.ui.theme.IceCyan
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.ObsidianDeep
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianSurfaceElevated
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.PlusJakartaSansFontFamily
+import com.example.ui.theme.ShieldEmerald
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.WarningAmber
+import com.example.update.AppUpdateInfo
+import com.example.update.UpdateChecker
+import com.example.update.UpdatePopupState
+import com.example.update.UpdateUiState
+import java.util.Locale
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+const val VIDEOS_HUB_VIRTUAL_TAB_ID = "__bravo_videos_hub__"
+
+/**
+ * Dedicated VidMate-Style Native Ad-Free YouTube Video Feed & Watch Hub (`VideosHubScreen.kt`).
+ *
+ * - Fetches live YouTube video feeds & search results via pure-Kotlin [YouTubeFeedRepository]
+ * - Renders an adaptive 1-column (phone) or 2/3-column (tablet) dark video card feed
+ * - Plays tapped videos directly inside Bravo's existing [BravoNativeYouTubePlayer] (Media3 ExoPlayer)
+ *   with zero WebView overhead, zero ads, background audio playback, and a native "Up Next" feed.
+ */
+@Composable
+fun VideosHubScreen(
+    coolEcoMode: Boolean,
+    onBackToBrowser: () -> Unit,
+    onOpenInBrowserTab: (url: String) -> Unit,
+    onShowStatusNotice: (message: String) -> Unit,
+    modifier: Modifier = Modifier,
+    isStandaloneVideosApp: Boolean = BuildConfig.IS_STANDALONE_VIDEOS_APP,
+    isDarkTheme: Boolean = true,
+    onToggleTheme: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val nativePlayerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
+    val handleOpenInBrowser: (String) -> Unit = { url ->
+        if (isStandaloneVideosApp) {
+            openUrlInBravoOrExternalBrowser(context, url)
+        } else {
+            onOpenInBrowserTab(url)
+        }
+    }
+
+    var selectedCategory by remember { mutableStateOf(VideoFeedCategory.ALL) }
+    var searchInput by remember { mutableStateOf("") }
+    var activeSearchQuery by remember { mutableStateOf("") }
+
+    var feedItems by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var continuationToken by remember { mutableStateOf<String?>(null) }
+    var isLoadingInitial by remember { mutableStateOf(true) }
+    var isLoadingMore by remember { mutableStateOf(false) }
+    var feedError by remember { mutableStateOf<String?>(null) }
+
+    // Active Watch Sheet state inside Videos Hub
+    var activeWatchItem by remember { mutableStateOf<VideoFeedItem?>(null) }
+    var isWatchSheetExpanded by remember { mutableStateOf(false) }
+    var isExtractionFailedDrm by remember { mutableStateOf(false) }
+    var extractionFailureReason by remember { mutableStateOf("") }
+    var relatedVideos by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var isLoadingRelated by remember { mutableStateOf(false) }
+    var extractionJob by remember { mutableStateOf<Job?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(Unit) {
+        UpdateChecker.triggerSilentLaunchCheckOnce()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = { failedVideoId, reason ->
+            if (activeWatchItem?.videoId == failedVideoId) {
+                extractionFailureReason = reason
+                isExtractionFailedDrm = true
+                isWatchSheetExpanded = true
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume()
+                val currentPopupState = UpdateChecker.state.value.popupState
+                if (currentPopupState is UpdatePopupState.NeedInstallPermission &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    context.packageManager.canRequestPackageInstalls()
+                ) {
+                    UpdateChecker.installDownloadedApkOrPromptPermission(
+                        context = context,
+                        info = currentPopupState.info,
+                        apkFile = currentPopupState.apkFile
+                    )
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted != null) {
+                NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = null
+            }
+        }
+    }
+
+    fun loadFeed(
+        category: VideoFeedCategory = selectedCategory,
+        query: String = activeSearchQuery,
+        forceRefresh: Boolean = false
+    ) {
+        coroutineScope.launch {
+            isLoadingInitial = true
+            feedError = null
+            val result = YouTubeFeedRepository.fetchFeed(
+                category = category,
+                searchQuery = query,
+                continuationToken = null,
+                forceRefresh = forceRefresh
+            )
+            result.onSuccess { page ->
+                feedItems = page.items
+                continuationToken = page.continuationToken
+                if (page.items.isEmpty()) {
+                    feedError = "No videos found for this filter."
+                }
+            }.onFailure {
+                feedError = "Unable to load videos. Check your connection and try again."
+            }
+            isLoadingInitial = false
+        }
+    }
+
+    fun loadMorePage() {
+        val token = continuationToken
+        if (isLoadingInitial || isLoadingMore || token.isNullOrBlank()) return
+        coroutineScope.launch {
+            isLoadingMore = true
+            val result = YouTubeFeedRepository.fetchFeed(
+                category = selectedCategory,
+                searchQuery = activeSearchQuery,
+                continuationToken = token,
+                forceRefresh = false
+            )
+            result.onSuccess { page ->
+                if (page.items.isNotEmpty()) {
+                    val existingIds = feedItems.map { it.videoId }.toHashSet()
+                    val appended = page.items.filter { it.videoId !in existingIds }
+                    feedItems = feedItems + appended
+                }
+                continuationToken = page.continuationToken
+            }
+            isLoadingMore = false
+        }
+    }
+
+    fun startNativeVideoPlayback(item: VideoFeedItem, audioOnly: Boolean = false) {
+        val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
+        val desiredOverrideQuality = when {
+            audioOnly -> YouTubeQualityOption.AUDIO_ONLY
+            NativeYouTubePlayerEngine.state.value.selectedQuality == YouTubeQualityOption.AUDIO_ONLY ->
+                NativeYouTubePlayerEngine.getLastNonAudioQuality()
+            else -> null
+        }
+
+        // Synchronously update player state (increment playbackRequestId, set isVideoReadyForDisplay = false,
+        // reset positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false) BEFORE any WebView load command
+        NativeYouTubePlayerEngine.playExtractedStream(
+            context = context,
+            tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
+            stream = stream,
+            coolEcoMode = coolEcoMode,
+            overrideQuality = desiredOverrideQuality
+        )
+
+        activeWatchItem = item
+        isWatchSheetExpanded = !audioOnly
+        isExtractionFailedDrm = false
+        extractionFailureReason = ""
+        extractionJob?.cancel()
+
+        if (audioOnly) {
+            onShowStatusNotice("Starting background audio: ${item.title}")
+        }
+
+        // Fetch related "Up Next" videos in parallel
+        coroutineScope.launch {
+            isLoadingRelated = true
+            relatedVideos = YouTubeFeedRepository.fetchRelatedVideos(
+                videoId = item.videoId,
+                fallbackTitle = item.title,
+                fallbackChannel = item.channelName
+            )
+            isLoadingRelated = false
+        }
+    }
+
+    LaunchedEffect(selectedCategory, activeSearchQuery) {
+        loadFeed(category = selectedCategory, query = activeSearchQuery, forceRefresh = false)
+    }
+
+    // Handle hardware Back inside Videos Hub:
+    // 0. If the in-tree Update Popup is open, dismiss it
+    // 1. If ExoPlayer is fullscreen, BravoNativeYouTubePlayer handles exiting fullscreen
+    // 2. If Watch Sheet is expanded, collapse it to Mini-Player (or close if failed)
+    // 3. If activeSearchQuery is non-empty, clear search back to category feed
+    // 4. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
+    BackHandler(
+        enabled = !nativePlayerState.isFullscreen &&
+            (updateUiState.isPopupVisible || !isStandaloneVideosApp || isWatchSheetExpanded || activeSearchQuery.isNotEmpty())
+    ) {
+        when {
+            updateUiState.isPopupVisible -> {
+                UpdateChecker.closeUpdatePopup()
+            }
+            isWatchSheetExpanded -> {
+                if (isExtractionFailedDrm) {
+                    activeWatchItem = null
+                }
+                isWatchSheetExpanded = false
+            }
+            activeSearchQuery.isNotEmpty() -> {
+                searchInput = ""
+                activeSearchQuery = ""
+            }
+            else -> {
+                if (!isStandaloneVideosApp) {
+                    onBackToBrowser()
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .testTag("videos_hub_screen")
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Top Search & Navigation Bar
+            VideosHubTopBar(
+                searchInput = searchInput,
+                onSearchInputChanged = { searchInput = it },
+                onSubmitSearch = {
+                    focusManager.clearFocus()
+                    activeSearchQuery = searchInput.trim()
+                },
+                onClearSearch = {
+                    searchInput = ""
+                    if (activeSearchQuery.isNotEmpty()) {
+                        activeSearchQuery = ""
+                    }
+                },
+                onRefresh = {
+                    loadFeed(forceRefresh = true)
+                },
+                onBackToBrowser = onBackToBrowser,
+                isStandaloneVideosApp = isStandaloneVideosApp,
+                isDarkTheme = isDarkTheme,
+                onToggleTheme = onToggleTheme,
+                isUpdateAvailable = updateUiState.isUpdateAvailable,
+                onOpenUpdatePopup = {
+                    focusManager.clearFocus()
+                    UpdateChecker.openUpdatePopup()
+                }
+            )
+
+            // 2. Horizontal Category Chips Row (Shorts, All, Trending, Music, Gaming, News, Tech, Education)
+            VideosCategoryChipsRow(
+                selectedCategory = selectedCategory,
+                hasCustomSearch = activeSearchQuery.isNotEmpty(),
+                onSelectCategory = { category ->
+                    focusManager.clearFocus()
+                    if (activeSearchQuery.isNotEmpty()) {
+                        searchInput = ""
+                        activeSearchQuery = ""
+                    }
+                    selectedCategory = category
+                }
+            )
+
+            // 3. Main Adaptive Feed Content (Single-Column on Phone, Adaptive Multi-Column Grid on Tablet)
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                val isTabletGrid = maxWidth >= 600.dp
+
+                when {
+                    isLoadingInitial -> {
+                        VideosShimmerSkeletonList(isTabletGrid = isTabletGrid)
+                    }
+
+                    feedError != null && feedItems.isEmpty() -> {
+                        VideosOfflineRetryState(
+                            message = feedError ?: "Unable to load videos",
+                            onRetry = { loadFeed(forceRefresh = true) }
+                        )
+                    }
+
+                    else -> {
+                        if (isTabletGrid) {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = 310.dp),
+                                contentPadding = PaddingValues(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    top = 8.dp,
+                                    bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("videos_hub_tablet_grid")
+                            ) {
+                                itemsIndexed(
+                                    items = feedItems,
+                                    key = { _, item -> item.videoId }
+                                ) { index, item ->
+                                    if (index >= feedItems.size - 4 && continuationToken != null && !isLoadingMore) {
+                                        LaunchedEffect(feedItems.size, continuationToken) {
+                                            loadMorePage()
+                                        }
+                                    }
+                                    VidMateVideoCard(
+                                        item = item,
+                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                        onOpenInBrowserTab = {
+                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                        },
+                                        onCopyLink = {
+                                            copyYouTubeLink(context, item.videoId)
+                                            onShowStatusNotice("Copied YouTube link to clipboard")
+                                        },
+                                        onShareVideo = {
+                                            shareYouTubeVideo(context, item)
+                                        }
+                                    )
+                                }
+
+                                if (isLoadingMore) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 16.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = IceCyan,
+                                                strokeWidth = 2.5.dp,
+                                                modifier = Modifier.size(28.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    VidTubeAboutVersionFooter()
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                contentPadding = PaddingValues(
+                                    start = 14.dp,
+                                    end = 14.dp,
+                                    top = 6.dp,
+                                    bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("videos_hub_phone_list")
+                            ) {
+                                itemsIndexed(
+                                    items = feedItems,
+                                    key = { _, item -> item.videoId }
+                                ) { index, item ->
+                                    if (index >= feedItems.size - 3 && continuationToken != null && !isLoadingMore) {
+                                        LaunchedEffect(feedItems.size, continuationToken) {
+                                            loadMorePage()
+                                        }
+                                    }
+                                    VidMateVideoCard(
+                                        item = item,
+                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                        onOpenInBrowserTab = {
+                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                        },
+                                        onCopyLink = {
+                                            copyYouTubeLink(context, item.videoId)
+                                            onShowStatusNotice("Copied YouTube link to clipboard")
+                                        },
+                                        onShareVideo = {
+                                            shareYouTubeVideo(context, item)
+                                        }
+                                    )
+                                }
+
+                                if (isLoadingMore) {
+                                    item {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 16.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = IceCyan,
+                                                strokeWidth = 2.5.dp,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    VidTubeAboutVersionFooter()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Persistent Settings / About Version Footer Bar using semantic BravoTheme colors
+            VidTubeCompactVersionFooterBar()
+        }
+
+        // 4. Zero-Detach Permanent Watch View Sheet (never wrapped in AnimatedVisibility so AndroidView never detaches)
+        activeWatchItem?.let { currentVideo ->
+            NativeVideoWatchOverlay(
+                item = currentVideo,
+                isExpanded = isWatchSheetExpanded,
+                coolEcoMode = coolEcoMode,
+                isExtractionFailedDrm = isExtractionFailedDrm,
+                extractionFailureReason = extractionFailureReason,
+                relatedVideos = relatedVideos,
+                isLoadingRelated = isLoadingRelated,
+                onMinimizeToMiniPlayer = {
+                    isWatchSheetExpanded = false
+                },
+                onClosePlayer = {
+                    extractionJob?.cancel()
+                    NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
+                    activeWatchItem = null
+                    isWatchSheetExpanded = false
+                },
+                onSelectRelatedVideo = { nextItem ->
+                    startNativeVideoPlayback(nextItem, audioOnly = false)
+                },
+                onPlayRelatedAudioOnly = { nextItem ->
+                    startNativeVideoPlayback(nextItem, audioOnly = true)
+                },
+                onOpenInBrowserTab = { vid ->
+                    extractionJob?.cancel()
+                    NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
+                    activeWatchItem = null
+                    isWatchSheetExpanded = false
+                    handleOpenInBrowser("https://m.youtube.com/watch?v=$vid")
+                },
+                onCopyLink = { vid ->
+                    copyYouTubeLink(context, vid)
+                    onShowStatusNotice("Copied YouTube link to clipboard")
+                },
+                onShareVideo = { videoItem ->
+                    shareYouTubeVideo(context, videoItem)
+                }
+            )
+        }
+
+        // 5. Floating Docked Mini-Player Bar when playing in background / minimized while browsing feed
+        val showMiniPlayer = activeWatchItem != null &&
+            !isWatchSheetExpanded &&
+            (nativePlayerState.activeTabId == VIDEOS_HUB_VIRTUAL_TAB_ID) &&
+            (nativePlayerState.stream != null || nativePlayerState.isExtracting)
+
+        AnimatedVisibility(
+            visible = showMiniPlayer,
+            enter = fadeIn(tween(160)) + slideInVertically(tween(180)) { it },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(160)) { it },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            activeWatchItem?.let { currentVideo ->
+                VideosMiniPlayerBar(
+                    item = currentVideo,
+                    isPlaying = nativePlayerState.isPlaying,
+                    isBuffering = nativePlayerState.isBuffering || nativePlayerState.isExtracting,
+                    isAudioOnly = nativePlayerState.isAudioOnlyMode,
+                    onExpand = { isWatchSheetExpanded = true },
+                    onTogglePlayPause = { NativeYouTubePlayerEngine.togglePlayPause() },
+                    onClose = {
+                        extractionJob?.cancel()
+                        NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
+                        activeWatchItem = null
+                    }
+                )
+            }
+        }
+
+        // 6. In-Tree Self-Update Modal Overlay Popup (no Popup/DropdownMenu window issues)
+        if (updateUiState.isPopupVisible) {
+            VidTubeUpdatePopupOverlay(
+                updateUiState = updateUiState,
+                onDismiss = { UpdateChecker.closeUpdatePopup() },
+                onRetryCheck = { UpdateChecker.checkForUpdates() },
+                onStartUpdate = { info ->
+                    UpdateChecker.downloadAndInstallUpdate(context, info)
+                },
+                onCancelDownload = {
+                    UpdateChecker.cancelDownload()
+                },
+                onOpenUnknownSourcesSettings = {
+                    UpdateChecker.openUnknownSourcesSettings(context)
+                },
+                onInstallDownloadedApk = { info, apkFile ->
+                    UpdateChecker.installDownloadedApkOrPromptPermission(context, info, apkFile)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideosHubTopBar(
+    searchInput: String,
+    onSearchInputChanged: (String) -> Unit,
+    onSubmitSearch: () -> Unit,
+    onClearSearch: () -> Unit,
+    onRefresh: () -> Unit,
+    onBackToBrowser: () -> Unit,
+    isStandaloneVideosApp: Boolean = false,
+    isDarkTheme: Boolean = true,
+    onToggleTheme: () -> Unit = {},
+    isUpdateAvailable: Boolean = false,
+    onOpenUpdatePopup: () -> Unit = {}
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val searchPlaceholderText = if (isStandaloneVideosApp) "Search VidTube..." else "Search videos..."
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colorScheme.surface)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        if (isStandaloneVideosApp) {
+            // Standalone VidTube Home Feed Header Row: Branded Crimson Play Badge + "VidTube" Title + "PLAY • STREAM • AD-FREE" Sub-label
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .testTag("vidtube_home_header")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // YouTube-inspired Crimson Red Play Button Badge (#FF0000) with White Play Triangle
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(width = 36.dp, height = 26.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xFFE60000))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "VidTube",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "VidTube",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 18.sp,
+                                lineHeight = 20.sp
+                            ),
+                            color = colorScheme.onSurface,
+                            modifier = Modifier.testTag("vidtube_header_title")
+                        )
+                        Text(
+                            text = "PLAY • STREAM • AD-FREE",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = colorScheme.primary,
+                            modifier = Modifier.testTag("vidtube_header_sublabel")
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Compact Theme Toggle (Dark / Light) Pill Button
+                    Surface(
+                        shape = CircleShape,
+                        color = colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onToggleTheme)
+                            .testTag("videos_standalone_theme_toggle_button")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isDarkTheme) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                                contentDescription = if (isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
+                                tint = colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isDarkTheme) "Dark" else "Light",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    // Update Action Button directly beside Dark Mode toggle with Crimson notification dot
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isUpdateAvailable) Color(0xFFFF0000) else colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onOpenUpdatePopup)
+                                .testTag("videos_top_update_button")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = if (isUpdateAvailable) {
+                                        "Update available — Check for updates"
+                                    } else {
+                                        "Check for app updates"
+                                    },
+                                    tint = if (isUpdateAvailable) Color(0xFFFF0000) else colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        if (isUpdateAvailable) {
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = 1.dp, y = (-1).dp)
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFFF0000))
+                                    .border(1.5.dp, colorScheme.surface, CircleShape)
+                                    .testTag("videos_top_update_badge_dot")
+                            )
+                        }
+                    }
+
+                    // Refresh Feed Action Button
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colorScheme.surfaceContainerHigh)
+                            .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                            .testTag("videos_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh VidTube feed",
+                            tint = colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (!isStandaloneVideosApp) {
+                // Back to Browser Pill Button (Browser flavor only)
+                Surface(
+                    shape = CircleShape,
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onBackToBrowser)
+                        .testTag("videos_back_to_browser_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Browser",
+                            tint = colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            // Rounded Search Pill ("Search VidTube..." in standalone app, "Search videos..." in browser tab)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+                    .clip(CircleShape)
+                    .background(colorScheme.surfaceContainerHigh)
+                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                    .padding(horizontal = 14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = searchPlaceholderText,
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (searchInput.isEmpty()) {
+                        Text(
+                            text = searchPlaceholderText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    BasicTextField(
+                        value = searchInput,
+                        onValueChange = onSearchInputChanged,
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            fontFamily = PlusJakartaSansFontFamily,
+                            fontSize = 15.sp,
+                            color = colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onSubmitSearch() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("videos_search_input")
+                    )
+                }
+                if (searchInput.isNotEmpty()) {
+                    IconButton(
+                        onClick = onClearSearch,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("videos_search_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            tint = colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!isStandaloneVideosApp) {
+                // Refresh Feed Action Button (Browser flavor row placement)
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(colorScheme.surfaceContainerHigh)
+                        .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                        .testTag("videos_refresh_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh videos feed",
+                        tint = colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideosCategoryChipsRow(
+    selectedCategory: VideoFeedCategory,
+    hasCustomSearch: Boolean,
+    onSelectCategory: (VideoFeedCategory) -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colorScheme.surface)
+            .testTag("videos_category_chips_row")
+    ) {
+        items(VideoFeedCategory.entries) { category ->
+            val isSelected = !hasCustomSearch && category == selectedCategory
+            val bgColor = if (isSelected) colorScheme.primary else colorScheme.surfaceVariant
+            val contentColor = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = bgColor,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isSelected) colorScheme.primary else colorScheme.outlineVariant
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onSelectCategory(category) }
+                    .testTag("videos_chip_${category.name.lowercase()}")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    if (category == VideoFeedCategory.SHORTS) {
+                        Icon(
+                            imageVector = Icons.Rounded.SmartDisplay,
+                            contentDescription = null,
+                            tint = if (isSelected) colorScheme.onPrimary else colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                    }
+                    Text(
+                        text = category.label,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                            fontSize = 13.5.sp
+                        ),
+                        color = contentColor
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * VidMate-style video card matching modern native video feeds in both Dark Mode and Light Mode:
+ * - Rounded (16.dp) 16:9 thumbnail with subtle centered translucent circular play icon overlay
+ * - Bottom-left semi-transparent badge showing view count (e.g., "14K views")
+ * - Bottom-right dark pill badge showing video duration (e.g., "16:38")
+ * - Below thumbnail: circular channel avatar, 2-line Unicode title, muted subtitle
+ *   ("Channel Name • 6d ago"), Audio/Background Play icon, and More (⋮) menu.
+ */
+@Composable
+fun VidMateVideoCard(
+    item: VideoFeedItem,
+    onPlayVideo: () -> Unit,
+    onPlayAudioBackground: () -> Unit,
+    onOpenInBrowserTab: () -> Unit,
+    onCopyLink: () -> Unit,
+    onShareVideo: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    var showMoreMenu by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onPlayVideo)
+            .testTag("video_feed_card_${item.videoId}")
+    ) {
+        // 16:9 Rounded Thumbnail with Centered Play Overlay, Bottom-Left Views & Bottom-Right Duration
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(colorScheme.surfaceVariant)
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(item.thumbnailUrl)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Subtle bottom gradient vignette so badges are always legible on bright thumbnails
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
+                        )
+                    )
+            )
+
+            // Centered translucent circular play icon overlay
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC000000))
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Play video",
+                    tint = Color.White,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+
+            // Bottom-left semi-transparent badge showing view count (e.g., "14K views")
+            if (item.viewCountText.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xCC000000),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 10.dp, bottom = 9.dp)
+                ) {
+                    Text(
+                        text = item.viewCountText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.5.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            // Bottom-right dark pill badge showing video duration (e.g., "16:38")
+            if (item.durationText.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (item.durationText == "LIVE") Color(0xFFD92D20) else Color(0xCC000000),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 10.dp, bottom = 9.dp)
+                ) {
+                    Text(
+                        text = item.durationText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.5.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Below Thumbnail: Channel Avatar, 2-Line Title, Muted Subtitle, Audio Play Icon & More Menu
+        Row(
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
+        ) {
+            // Circular Channel Avatar
+            ChannelAvatarBadge(
+                avatarUrl = item.channelAvatarUrl,
+                channelName = item.channelName,
+                sizeDp = 38
+            )
+
+            Spacer(modifier = Modifier.width(11.dp))
+
+            // 2-Line Title + Muted Subtitle ("Channel Name • 6d ago")
+            Column(
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp
+                    ),
+                    color = colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                val subtitleText = buildString {
+                    append(item.channelName)
+                    if (item.publishedTimeText.isNotBlank()) {
+                        append("  •  ")
+                        append(item.publishedTimeText)
+                    }
+                }
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(modifier = Modifier.width(4.dp))
+
+            // Audio / Background Play Icon Button
+            IconButton(
+                onClick = onPlayAudioBackground,
+                modifier = Modifier
+                    .size(36.dp)
+                    .testTag("video_audio_play_${item.videoId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Headphones,
+                    contentDescription = "Play audio in background",
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+
+            // More (⋮) Menu Button
+            Box {
+                IconButton(
+                    onClick = { showMoreMenu = true },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("video_more_menu_${item.videoId}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "More video options",
+                        tint = colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = showMoreMenu,
+                    onDismissRequest = { showMoreMenu = false },
+                    modifier = Modifier
+                        .background(colorScheme.surfaceContainer)
+                        .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Play Video (Ad-Free)", color = colorScheme.onSurface) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = colorScheme.primary)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onPlayVideo()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Play Audio in Background", color = colorScheme.onSurface) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Headphones, contentDescription = null, tint = colorScheme.secondary)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onPlayAudioBackground()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Open in Browser Tab", color = colorScheme.onSurface) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, tint = colorScheme.onSurfaceVariant)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onOpenInBrowserTab()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Copy YouTube Link", color = colorScheme.onSurface) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = colorScheme.onSurfaceVariant)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onCopyLink()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share Video", color = colorScheme.onSurface) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Share, contentDescription = null, tint = colorScheme.onSurfaceVariant)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onShareVideo()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelAvatarBadge(
+    avatarUrl: String,
+    channelName: String,
+    sizeDp: Int
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val initial = channelName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(colorScheme.surfaceVariant)
+            .border(1.dp, colorScheme.outlineVariant, CircleShape)
+    ) {
+        Text(
+            text = initial,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            ),
+            color = colorScheme.primary
+        )
+        if (avatarUrl.isNotBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(avatarUrl)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = channelName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+            )
+        }
+    }
+}
+
+/**
+ * Full Native Watch Sheet / View rendered when a user taps any video card in the Videos Hub.
+ * Docks [BravoNativeYouTubePlayer] at the top (zero WebView loading, zero ads) and renders
+ * the video's metadata, quick actions, and scrollable "Up Next" native video list underneath.
+ */
+@Composable
+private fun NativeVideoWatchOverlay(
+    item: VideoFeedItem,
+    isExpanded: Boolean,
+    coolEcoMode: Boolean,
+    isExtractionFailedDrm: Boolean,
+    extractionFailureReason: String,
+    relatedVideos: List<VideoFeedItem>,
+    isLoadingRelated: Boolean,
+    onMinimizeToMiniPlayer: () -> Unit,
+    onClosePlayer: () -> Unit,
+    onSelectRelatedVideo: (VideoFeedItem) -> Unit,
+    onPlayRelatedAudioOnly: (VideoFeedItem) -> Unit,
+    onOpenInBrowserTab: (videoId: String) -> Unit,
+    onCopyLink: (videoId: String) -> Unit,
+    onShareVideo: (VideoFeedItem) -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+
+    BackHandler(enabled = playerState.isFullscreen) {
+        NativeYouTubePlayerEngine.setFullscreen(false)
+    }
+
+    // Zero-Detach Root Box:
+    // - Layer 1 (Background/Feed): Column containing a 16:9 top Spacer + video title + "Up Next" list (rendered when !isFullscreen && isExpanded)
+    // - Layer 2 (Permanent Player Container): Direct child of the root Box whose modifier switches smoothly
+    //   between Modifier.align(Alignment.TopCenter).fillMaxWidth().aspectRatio(16f / 9f) (portrait) and Modifier.fillMaxSize() (fullscreen).
+    Box(
+        modifier = if (isExpanded || playerState.isFullscreen) {
+            Modifier
+                .fillMaxSize()
+                .background(if (playerState.isFullscreen) Color.Black else colorScheme.background)
+                .testTag("videos_watch_overlay")
+        } else {
+            Modifier.size(1.dp)
+        }
+    ) {
+        // Layer 1 (Background/Feed): Column with 16:9 top Spacer + video title + "Up Next" list (only rendered when !isFullscreen && isExpanded)
+        if (!playerState.isFullscreen && isExpanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colorScheme.background)
+            ) {
+                // 16:9 top Spacer reserving exact space for Layer 2's permanent player container
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                )
+
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    // Video Title, Channel & Action Bar
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(colorScheme.surface)
+                                .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 16.5.sp,
+                                            lineHeight = 22.sp
+                                        ),
+                                        color = colorScheme.onSurface
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    val metaLine = buildString {
+                                        if (item.viewCountText.isNotBlank()) append(item.viewCountText)
+                                        if (item.publishedTimeText.isNotBlank()) {
+                                            if (isNotEmpty()) append("  •  ")
+                                            append(item.publishedTimeText)
+                                        }
+                                        val subLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) {
+                                            "PLAY • STREAM • AD-FREE"
+                                        } else {
+                                            "RAW AD-FREE"
+                                        }
+                                        if (isNotEmpty()) append("  •  ")
+                                        append(subLabel)
+                                    }
+                                    Text(
+                                        text = metaLine,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colorScheme.primary
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(8.dp))
+
+                                // Minimize to Mini-Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
+                                IconButton(
+                                    onClick = onMinimizeToMiniPlayer,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(colorScheme.surfaceVariant)
+                                        .border(1.dp, colorScheme.outline, CircleShape)
+                                        .testTag("watch_minimize_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "Minimize to mini-player",
+                                        tint = colorScheme.onSurface,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(6.dp))
+
+                                // Close Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
+                                IconButton(
+                                    onClick = onClosePlayer,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(colorScheme.surfaceVariant)
+                                        .border(1.dp, colorScheme.outline, CircleShape)
+                                        .testTag("watch_close_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close player",
+                                        tint = colorScheme.onSurface,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            // Channel Row
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ChannelAvatarBadge(
+                                    avatarUrl = item.channelAvatarUrl,
+                                    channelName = item.channelName,
+                                    sizeDp = 34
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = item.channelName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            // Horizontal Quick Action Pills (Audio Mode, Share, Copy Link, Open in Browser Tab)
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                item {
+                                    val isAudioMode = playerState.isAudioOnlyMode
+                                    WatchActionPill(
+                                        icon = Icons.Rounded.Headphones,
+                                        label = if (isAudioMode) "Audio Only: ON" else "Background Audio",
+                                        active = isAudioMode,
+                                        onClick = {
+                                            val nextOpt = if (isAudioMode) {
+                                                NativeYouTubePlayerEngine.getLastNonAudioQuality()
+                                            } else {
+                                                YouTubeQualityOption.AUDIO_ONLY
+                                            }
+                                            NativeYouTubePlayerEngine.selectQuality(
+                                                context = context,
+                                                option = nextOpt,
+                                                coolEcoMode = coolEcoMode
+                                            )
+                                            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+                                            NativeYouTubePlayerEngine.triggerBoundedResumeCheck("[200, 600]")
+                                        }
+                                    )
+                                }
+                                item {
+                                    WatchActionPill(
+                                        icon = Icons.Rounded.Share,
+                                        label = "Share",
+                                        onClick = { onShareVideo(item) }
+                                    )
+                                }
+                                item {
+                                    WatchActionPill(
+                                        icon = Icons.Rounded.ContentCopy,
+                                        label = "Copy Link",
+                                        onClick = { onCopyLink(item.videoId) }
+                                    )
+                                }
+                                item {
+                                    WatchActionPill(
+                                        icon = Icons.Rounded.OpenInBrowser,
+                                        label = "Open in Browser Tab",
+                                        onClick = { onOpenInBrowserTab(item.videoId) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Text(
+                            text = "UP NEXT (AD-FREE)",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        )
+                    }
+
+                    if (isLoadingRelated && relatedVideos.isEmpty()) {
+                        items(3) {
+                            VideoCardShimmerItem()
+                        }
+                    } else {
+                        items(
+                            items = relatedVideos,
+                            key = { "related_${it.videoId}" }
+                        ) { nextVideo ->
+                            VidMateVideoCard(
+                                item = nextVideo,
+                                onPlayVideo = { onSelectRelatedVideo(nextVideo) },
+                                onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
+                                onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
+                                onCopyLink = { onCopyLink(nextVideo.videoId) },
+                                onShareVideo = { onShareVideo(nextVideo) }
+                            )
+                        }
+                    }
+
+                    item {
+                        VidTubeAboutVersionFooter()
+                    }
+                }
+            }
+        }
+
+        // Layer 2 (Permanent Player Container): Direct child of the root Box — never detaches, never hits 0x0,
+        // and never moves inside/outside a Column or if(isFullscreen) branch!
+        val playerBoxModifier = when {
+            playerState.isFullscreen -> {
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            }
+            isExpanded -> {
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(Color.Black)
+            }
+            else -> {
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .size(1.dp)
+            }
+        }
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = playerBoxModifier
+        ) {
+            BravoNativeYouTubePlayer(
+                tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
+                coolEcoMode = coolEcoMode,
+                onSwitchToWebPlayer = { vid ->
+                    onOpenInBrowserTab(vid)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        shape = CircleShape,
+        color = if (active) colorScheme.primary else colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (active) colorScheme.primary else colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) colorScheme.onPrimary else colorScheme.onSurface,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = if (active) colorScheme.onPrimary else colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideosMiniPlayerBar(
+    item: VideoFeedItem,
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    isAudioOnly: Boolean,
+    onExpand: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, colorScheme.outline),
+        shadowElevation = 12.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onExpand)
+            .testTag("videos_mini_player_bar")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .width(76.dp)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colorScheme.surfaceVariant)
+            ) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(item.thumbnailUrl)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isAudioOnly) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xCC000000))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = "Audio only",
+                            tint = Color(0xFF34D399),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp
+                    ),
+                    color = colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (isAudioOnly) "${item.channelName} • Background Audio" else item.channelName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isAudioOnly) colorScheme.primary else colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isBuffering) {
+                CircularProgressIndicator(
+                    color = colorScheme.primary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 8.dp)
+                        .size(22.dp)
+                )
+            } else {
+                IconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = colorScheme.onSurface,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close mini-player",
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideosShimmerSkeletonList(isTabletGrid: Boolean) {
+    if (isTabletGrid) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 310.dp),
+            contentPadding = PaddingValues(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(6) {
+                VideoCardShimmerItem()
+            }
+        }
+    } else {
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(4) {
+                VideoCardShimmerItem()
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoCardShimmerItem() {
+    val colorScheme = MaterialTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "video_shimmer")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.78f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "shimmer_alpha"
+    )
+    val placeholderColor = colorScheme.surfaceVariant.copy(alpha = alpha)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(placeholderColor)
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(placeholderColor)
+            )
+            Spacer(modifier = Modifier.width(11.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .height(15.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(placeholderColor)
+                )
+                Spacer(modifier = Modifier.height(7.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.54f)
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(placeholderColor)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideosOfflineRetryState(
+    message: String,
+    onRetry: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, colorScheme.outlineVariant),
+            modifier = Modifier.width(340.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WifiOff,
+                    contentDescription = null,
+                    tint = colorScheme.primary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "Videos Feed Unavailable",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = onRetry,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colorScheme.primary,
+                        contentColor = colorScheme.onPrimary
+                    ),
+                    modifier = Modifier.testTag("videos_retry_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Retry", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+private fun copyYouTubeLink(context: Context, videoId: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val url = "https://youtu.be/$videoId"
+    clipboard.setPrimaryClip(ClipData.newPlainText("YouTube Video Link", url))
+}
+
+private fun shareYouTubeVideo(context: Context, item: VideoFeedItem) {
+    val url = "https://youtu.be/${item.videoId}"
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, item.title)
+        putExtra(Intent.EXTRA_TEXT, "${item.title}\n$url")
+    }
+    runCatching {
+        context.startActivity(Intent.createChooser(shareIntent, "Share video"))
+    }
+}
+
+@Composable
+private fun VidTubeAboutVersionFooter(modifier: Modifier = Modifier) {
+    val colorScheme = MaterialTheme.colorScheme
+    val versionLabel = "VidTube v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colorScheme.surface,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 4.dp)
+            .testTag("vidtube_about_version_footer")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = versionLabel,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.5.sp
+                ),
+                color = colorScheme.onSurface
+            )
+            Text(
+                text = "AD-FREE • MAX AUDIO",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp
+                ),
+                color = colorScheme.primary
+            )
+        }
+    }
+}
+
+@Composable
+private fun VidTubeCompactVersionFooterBar() {
+    val colorScheme = MaterialTheme.colorScheme
+    val versionLabel = "VidTube v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colorScheme.surface)
+            .navigationBarsPadding()
+            .testTag("vidtube_compact_version_bar")
+    ) {
+        HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.6f))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 5.dp)
+        ) {
+            Text(
+                text = versionLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 10.5.sp
+                ),
+                color = colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun VidTubeUpdatePopupOverlay(
+    updateUiState: UpdateUiState,
+    onDismiss: () -> Unit,
+    onRetryCheck: () -> Unit,
+    onStartUpdate: (AppUpdateInfo) -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onInstallDownloadedApk: (AppUpdateInfo, java.io.File) -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val backdropInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    val crimsonPrimary = Color(0xFFE60000)
+    val crimsonAccent = Color(0xFFFF0000)
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.68f))
+            .clickable(
+                interactionSource = backdropInteraction,
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(horizontal = 20.dp, vertical = 24.dp)
+            .testTag("vidtube_update_popup_overlay")
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = colorScheme.surface,
+            border = BorderStroke(1.dp, colorScheme.outlineVariant),
+            tonalElevation = 8.dp,
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 420.dp)
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {}
+                )
+                .testTag("vidtube_update_popup_card")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(crimsonPrimary.copy(alpha = 0.14f))
+                                .border(
+                                    1.dp,
+                                    crimsonPrimary.copy(alpha = 0.45f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = crimsonAccent,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "VidTube Update",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 17.sp
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Installed: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(colorScheme.surfaceContainerHigh)
+                            .testTag("vidtube_update_popup_close_icon")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close update dialog",
+                            tint = colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+                HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.65f))
+                Spacer(modifier = Modifier.height(16.dp))
+
+                when (val popupState = updateUiState.popupState) {
+                    is UpdatePopupState.Checking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp)
+                                .testTag("vidtube_update_state_checking")
+                        ) {
+                            CircularProgressIndicator(
+                                color = crimsonAccent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Text(
+                                text = "Checking for updates...",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.5.sp
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    is UpdatePopupState.UpToDate -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_uptodate")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = ShieldEmerald,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "You're on the latest version (v${BuildConfig.VERSION_NAME})",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.5.sp
+                                ),
+                                color = colorScheme.onSurface,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "VidTube is up to date with the latest ad-free player and audio improvements.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                                color = colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onRetryCheck,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_recheck_button")
+                                ) {
+                                    Text(
+                                        text = "Check Again",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = onDismiss,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_close_button")
+                                ) {
+                                    Text(
+                                        text = "Close",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.UpdateAvailable -> {
+                        val remote = popupState.info
+                        val changelogScroll = rememberScrollState()
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_available")
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = crimsonPrimary.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, crimsonPrimary.copy(alpha = 0.45f)),
+                                modifier = Modifier.testTag("vidtube_update_version_pill")
+                            ) {
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME} -> v${remote.versionName}",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = crimsonAccent,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+
+                            if (remote.publishedAt.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Published: ${remote.publishedAt}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = "What's New",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 180.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colorScheme.surfaceContainerHigh)
+                                    .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                                    .verticalScroll(changelogScroll)
+                                    .padding(12.dp)
+                                    .testTag("vidtube_update_changelog_list")
+                            ) {
+                                remote.changelog.forEach { bullet ->
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "•",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.ExtraBold
+                                            ),
+                                            color = crimsonAccent
+                                        )
+                                        Text(
+                                            text = bullet,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontSize = 13.sp,
+                                                lineHeight = 18.sp
+                                            ),
+                                            color = colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_later_button")
+                                ) {
+                                    Text(
+                                        text = "Later",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = { onStartUpdate(remote) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .testTag("vidtube_update_now_button")
+                                ) {
+                                    Text(
+                                        text = "Update Now",
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.Downloading -> {
+                        val pct = popupState.progressPercent.coerceIn(0, 100)
+                        val progressFraction = pct / 100f
+                        val sizeLabel = if (popupState.totalMb > 0f) {
+                            String.format(
+                                Locale.US,
+                                "%.1f MB / %.1f MB",
+                                popupState.downloadedMb,
+                                popupState.totalMb
+                            )
+                        } else {
+                            String.format(Locale.US, "%.1f MB downloaded", popupState.downloadedMb)
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_downloading")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Downloading v${popupState.info.versionName}...",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "$pct%",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 13.sp
+                                    ),
+                                    color = crimsonAccent
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                progress = { progressFraction },
+                                color = crimsonAccent,
+                                trackColor = colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(CircleShape)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = sizeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            OutlinedButton(
+                                onClick = onCancelDownload,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("vidtube_update_cancel_download_button")
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    color = colorScheme.onSurface,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.NeedInstallPermission -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_permission")
+                        ) {
+                            Text(
+                                text = "Allow App Updates",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.5.sp
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Enable \"Allow from this source\" for VidTube in Android settings so the downloaded v${popupState.info.versionName} update can be installed.",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenUnknownSourcesSettings,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_open_settings_button")
+                                ) {
+                                    Text(
+                                        text = "Open Settings",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        onInstallDownloadedApk(popupState.info, popupState.apkFile)
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_install_after_perm_button")
+                                ) {
+                                    Text(
+                                        text = "Install Now",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.Error -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_error")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = WarningAmber,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Text(
+                                    text = "Update Check Unavailable",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = popupState.message,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_error_close_button")
+                                ) {
+                                    Text(
+                                        text = "Close",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = onRetryCheck,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_error_retry_button")
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun openUrlInBravoOrExternalBrowser(context: Context, rawUrl: String) {
+    val normalizedUrl = if (rawUrl.startsWith("http://", ignoreCase = true) ||
+        rawUrl.startsWith("https://", ignoreCase = true)
+    ) {
+        rawUrl
+    } else {
+        "https://m.youtube.com/watch?v=$rawUrl"
+    }
+    val uri = Uri.parse(normalizedUrl)
+    val bravoBrowserPackage = context.packageName.removeSuffix(".videos")
+    val launchedInBravo = if (bravoBrowserPackage != context.packageName) {
+        runCatching {
+            val bravoIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(bravoBrowserPackage)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(bravoIntent)
+            true
+        }.getOrDefault(false)
+    } else {
+        false
+    }
+    if (!launchedInBravo) {
+        runCatching {
+            val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(browserIntent, "Open video in browser"))
+        }
+    }
+}

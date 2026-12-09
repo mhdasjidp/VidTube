@@ -1,0 +1,5 @@
+Added GitHub Pages self-update button and in-app APK updater popup
+Added Max Audio Quality Lock (48 kHz Opus) with LIVE HI-RES badge
+Added dynamic Max Available video quality (1440p / 4K+ when available)
+Fixed playback auto-resume on quality switch and Background Audio toggle
+Updated targetSdk to 35 for Android 14/15 install compatibility

@@ -1,0 +1,8 @@
+{
+  "name": "VidTube",
+  "description": "Standalone ad-free YouTube video & background audio player for Android with 360p-1080p quality selector, immersive fullscreen, and pause-proof background playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
