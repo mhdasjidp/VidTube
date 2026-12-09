@@ -67,11 +67,373 @@ object YouTubeAdShield {
                 if (typeof window.__vidtubeMaxAudioEnabled !== 'boolean') {
                     window.__vidtubeMaxAudioEnabled = true;
                 }
+                if (typeof window.__vidtubeCaptionsEnabled !== 'boolean') {
+                    window.__vidtubeCaptionsEnabled = false;
+                }
+                if (typeof window.__vidtubeSelectedTrack === 'undefined') {
+                    window.__vidtubeSelectedTrack = null;
+                }
+                if (!Array.isArray(window.__vidtubeCaptionTracks)) {
+                    window.__vidtubeCaptionTracks = [];
+                }
+                if (!Array.isArray(window.__vidtubeCaptionRetryTimers)) {
+                    window.__vidtubeCaptionRetryTimers = [];
+                }
+                if (typeof window.__vidtubePendingCaptionApply !== 'boolean') {
+                    window.__vidtubePendingCaptionApply = false;
+                }
+                if (typeof window.__vidtubeFirstPlayingCaptionEnforced !== 'boolean') {
+                    window.__vidtubeFirstPlayingCaptionEnforced = false;
+                }
                 try {
                     if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.isMaxAudioQualityEnabled === 'function') {
                         window.__vidtubeMaxAudioEnabled = !!window.BravoPlayerBridge.isMaxAudioQualityEnabled();
                     }
                 } catch (_) {}
+
+                function ensureVidtubeCcStyleAndClass() {
+                    try {
+                        var root = document.documentElement;
+                        if (!root) return;
+                        if (window.__vidtubeCaptionsEnabled === true) {
+                            root.classList.remove('vidtube-cc-off');
+                        } else {
+                            root.classList.add('vidtube-cc-off');
+                        }
+                        if (!document.getElementById('vidtube-cc-off-style')) {
+                            var ccStyle = document.createElement('style');
+                            ccStyle.id = 'vidtube-cc-off-style';
+                            ccStyle.textContent = 'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { display: none !important; visibility: hidden !important; opacity: 0 !important; }';
+                            (document.head || root).appendChild(ccStyle);
+                        }
+                    } catch (_) {}
+                }
+
+                ensureVidtubeCcStyleAndClass();
+                window.addEventListener('DOMContentLoaded', ensureVidtubeCcStyleAndClass, { passive: true });
+
+                function clearVidtubeCaptionRetryTimers() {
+                    try {
+                        if (Array.isArray(window.__vidtubeCaptionRetryTimers)) {
+                            for (var i = 0; i < window.__vidtubeCaptionRetryTimers.length; i++) {
+                                clearTimeout(window.__vidtubeCaptionRetryTimers[i]);
+                            }
+                        }
+                    } catch (_) {}
+                    window.__vidtubeCaptionRetryTimers = [];
+                }
+
+                function refreshVidtubeCaptionTracks(playerCandidate) {
+                    var target = playerCandidate || window.bravoPlayer || (typeof document !== 'undefined' && document.getElementById ? document.getElementById('movie_player') : null);
+                    var rawList = null;
+                    if (target && typeof target.getOption === 'function') {
+                        try {
+                            rawList = target.getOption('captions', 'tracklist');
+                        } catch (_) {}
+                        if (!Array.isArray(rawList) || rawList.length === 0) {
+                            try {
+                                rawList = target.getOption('cc', 'tracklist');
+                            } catch (_) {}
+                        }
+                    }
+                    if ((!Array.isArray(rawList) || rawList.length === 0) && target && typeof target.getPlayerResponse === 'function') {
+                        try {
+                            var pr = target.getPlayerResponse();
+                            var renderer = pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer;
+                            var cTracks = renderer && renderer.captionTracks;
+                            if (Array.isArray(cTracks) && cTracks.length > 0) {
+                                rawList = [];
+                                for (var i = 0; i < cTracks.length; i++) {
+                                    var ct = cTracks[i];
+                                    if (!ct || !ct.languageCode) continue;
+                                    var nameTxt = (ct.name && ct.name.simpleText) ||
+                                        (ct.name && Array.isArray(ct.name.runs) && ct.name.runs[0] && ct.name.runs[0].text) ||
+                                        ct.languageCode;
+                                    rawList.push({
+                                        languageCode: String(ct.languageCode),
+                                        languageName: String(nameTxt),
+                                        displayName: String(nameTxt),
+                                        kind: String(ct.kind || ''),
+                                        vss_id: String(ct.vssId || ''),
+                                        is_default: (i === 0)
+                                    });
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                    if ((!Array.isArray(rawList) || rawList.length === 0) && Array.isArray(window.__vidtubeManifestCaptionTracks) && window.__vidtubeManifestCaptionTracks.length > 0) {
+                        rawList = window.__vidtubeManifestCaptionTracks;
+                    }
+                    if (Array.isArray(rawList) && rawList.length > 0) {
+                        var normalized = [];
+                        var seen = Object.create(null);
+                        for (var j = 0; j < rawList.length; j++) {
+                            var t = rawList[j];
+                            if (!t || typeof t !== 'object') continue;
+                            var code = String(t.languageCode || t.language_code || '').trim();
+                            if (!code) continue;
+                            var vss = String(t.vss_id || t.vssId || '').trim();
+                            var kind = String(t.kind || '').trim();
+                            var key = vss || (code + ':' + kind);
+                            if (seen[key]) continue;
+                            seen[key] = true;
+                            normalized.push(t);
+                        }
+                        if (normalized.length > 0) {
+                            window.__vidtubeCaptionTracks = normalized;
+                        }
+                    }
+                    return window.__vidtubeCaptionTracks || [];
+                }
+
+                function resolveVidtubeTargetTrack(tracks, optionalLanguageCode) {
+                    var list = Array.isArray(tracks) ? tracks : [];
+                    if (list.length === 0) return null;
+                    var reqCode = (typeof optionalLanguageCode === 'string') ? optionalLanguageCode.trim() : '';
+                    if (reqCode) {
+                        for (var i = 0; i < list.length; i++) {
+                            var t = list[i];
+                            if (t && (t.languageCode === reqCode || t.vss_id === reqCode || t.vssId === reqCode)) {
+                                return t;
+                            }
+                        }
+                        var reqLower = reqCode.toLowerCase();
+                        for (var j = 0; j < list.length; j++) {
+                            var t2 = list[j];
+                            if (t2 && String(t2.languageCode || '').toLowerCase().indexOf(reqLower) === 0) {
+                                return t2;
+                            }
+                        }
+                    }
+                    if (window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode) {
+                        var prevCode = window.__vidtubeSelectedTrack.languageCode;
+                        var prevVss = window.__vidtubeSelectedTrack.vss_id || window.__vidtubeSelectedTrack.vssId;
+                        for (var k = 0; k < list.length; k++) {
+                            var tk = list[k];
+                            if (tk && ((prevVss && (tk.vss_id === prevVss || tk.vssId === prevVss)) || tk.languageCode === prevCode)) {
+                                return tk;
+                            }
+                        }
+                    }
+                    for (var d = 0; d < list.length; d++) {
+                        var td = list[d];
+                        if (td && (td.is_default === true || td.isDefault === true)) {
+                            return td;
+                        }
+                    }
+                    for (var e = 0; e < list.length; e++) {
+                        var te = list[e];
+                        var lc = String((te && te.languageCode) || '').toLowerCase();
+                        if (lc === 'en' || lc.indexOf('en-') === 0 || lc.indexOf('en_') === 0) {
+                            return te;
+                        }
+                    }
+                    return list[0];
+                }
+
+                function serializeVidtubeCaptionTracksJson(tracks) {
+                    var list = Array.isArray(tracks) ? tracks : [];
+                    var out = [];
+                    for (var i = 0; i < list.length; i++) {
+                        var t = list[i];
+                        if (!t || typeof t !== 'object') continue;
+                        var code = String(t.languageCode || t.language_code || '').trim();
+                        if (!code) continue;
+                        var langName = String(t.languageName || t.language_name || t.displayName || code).trim();
+                        var dispName = String(t.displayName || t.languageName || code).trim();
+                        out.push({
+                            languageCode: code,
+                            languageName: langName,
+                            displayName: dispName,
+                            kind: String(t.kind || ''),
+                            vssId: String(t.vss_id || t.vssId || ''),
+                            isDefault: !!(t.is_default || t.isDefault)
+                        });
+                    }
+                    return JSON.stringify(out);
+                }
+
+                window.__vidtubeNotifyCaptionState = function() {
+                    var tracksJson = serializeVidtubeCaptionTracksJson(window.__vidtubeCaptionTracks);
+                    var activeCode = (window.__vidtubeCaptionsEnabled && window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode)
+                        ? String(window.__vidtubeSelectedTrack.languageCode)
+                        : null;
+                    try {
+                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onCaptionStateChanged === 'function') {
+                            window.BravoPlayerBridge.onCaptionStateChanged(
+                                !!window.__vidtubeCaptionsEnabled,
+                                tracksJson,
+                                activeCode
+                            );
+                        }
+                    } catch (_) {}
+                    try {
+                        if (window.parent && window.parent !== window) {
+                            window.parent.postMessage(JSON.stringify({
+                                __vidtubeCaptionStateReported: true,
+                                enabled: !!window.__vidtubeCaptionsEnabled,
+                                tracksJson: tracksJson,
+                                activeLanguageCode: activeCode
+                            }), '*');
+                        }
+                    } catch (_) {}
+                };
+
+                window.__vidtubeSetCaptions = function(enabled, optionalLanguageCode) {
+                    var wantEnabled = !!enabled;
+                    clearVidtubeCaptionRetryTimers();
+                    window.__vidtubeCaptionsEnabled = wantEnabled;
+                    window.__bravoCaptionsEnabled = wantEnabled;
+                    if (typeof optionalLanguageCode === 'string' && optionalLanguageCode.trim().length > 0) {
+                        window.__vidtubeRequestedLanguageCode = optionalLanguageCode.trim();
+                    }
+
+                    var player = (typeof document !== 'undefined' && document.getElementById ? document.getElementById('movie_player') : null) || window.bravoPlayer;
+
+                    if (!wantEnabled) {
+                        window.__vidtubePendingCaptionApply = false;
+                        ensureVidtubeCcStyleAndClass();
+                        try {
+                            if (document.documentElement) {
+                                document.documentElement.classList.add('vidtube-cc-off');
+                            }
+                        } catch (_) {}
+                        if (player && typeof player.setOption === 'function') {
+                            try { player.setOption('captions', 'track', {}); } catch (_) {}
+                            try { player.setOption('cc', 'track', {}); } catch (_) {}
+                        }
+                        if (window.bravoPlayer && window.bravoPlayer !== player && typeof window.bravoPlayer.setOption === 'function') {
+                            try { window.bravoPlayer.setOption('captions', 'track', {}); } catch (_) {}
+                            try { window.bravoPlayer.setOption('cc', 'track', {}); } catch (_) {}
+                        }
+                        try {
+                            var vidsOff = document.querySelectorAll('video');
+                            for (var vo = 0; vo < vidsOff.length; vo++) {
+                                var ttOff = vidsOff[vo].textTracks;
+                                if (ttOff && ttOff.length > 0) {
+                                    for (var to = 0; to < ttOff.length; to++) {
+                                        ttOff[to].mode = 'disabled';
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                        try {
+                            var subBtnOff = document.querySelector('.ytp-subtitles-button');
+                            if (subBtnOff && subBtnOff.getAttribute('aria-pressed') === 'true') {
+                                subBtnOff.click();
+                            }
+                        } catch (_) {}
+                        refreshVidtubeCaptionTracks(player);
+                        window.__vidtubeNotifyCaptionState();
+                        return;
+                    }
+
+                    // enabled === true:
+                    ensureVidtubeCcStyleAndClass();
+                    try {
+                        if (document.documentElement) {
+                            document.documentElement.classList.remove('vidtube-cc-off');
+                        }
+                    } catch (_) {}
+
+                    var options = [];
+                    if (player && typeof player.getOptions === 'function') {
+                        try { options = player.getOptions() || []; } catch (_) {}
+                    }
+                    var hasCaptionsModule = Array.isArray(options) && (options.indexOf('captions') !== -1 || options.indexOf('cc') !== -1);
+                    if (!hasCaptionsModule && player && typeof player.loadModule === 'function') {
+                        window.__vidtubePendingCaptionApply = true;
+                        try { player.loadModule('captions'); } catch (_) {}
+                        try { player.loadModule('cc'); } catch (_) {}
+                    }
+
+                    function attemptApplyCaptionTrack(isFinalAttempt) {
+                        if (!window.__vidtubeCaptionsEnabled) return;
+                        var activePlayer = (typeof document !== 'undefined' && document.getElementById ? document.getElementById('movie_player') : null) || window.bravoPlayer;
+                        var tracks = refreshVidtubeCaptionTracks(activePlayer);
+                        var desiredCode = (typeof optionalLanguageCode === 'string' && optionalLanguageCode.trim())
+                            ? optionalLanguageCode.trim()
+                            : (window.__vidtubeRequestedLanguageCode || '');
+                        var targetTrack = resolveVidtubeTargetTrack(tracks, desiredCode);
+                        var subBtnOn = null;
+                        try {
+                            subBtnOn = document.querySelector('.ytp-subtitles-button');
+                        } catch (_) {}
+                        var canClickSubBtn = !!(subBtnOn &&
+                            subBtnOn.style && subBtnOn.style.display !== 'none' &&
+                            subBtnOn.getAttribute('aria-disabled') !== 'true');
+
+                        if (canClickSubBtn && subBtnOn.getAttribute('aria-pressed') !== 'true') {
+                            try { subBtnOn.click(); } catch (_) {}
+                        }
+
+                        if (targetTrack) {
+                            window.__vidtubeSelectedTrack = targetTrack;
+                            window.__vidtubePendingCaptionApply = false;
+                            if (activePlayer && typeof activePlayer.setOption === 'function') {
+                                try { activePlayer.setOption('captions', 'track', targetTrack); } catch (_) {}
+                                try { activePlayer.setOption('cc', 'track', targetTrack); } catch (_) {}
+                                try { activePlayer.setOption('captions', 'reload', true); } catch (_) {}
+                            }
+                            if (window.bravoPlayer && window.bravoPlayer !== activePlayer && typeof window.bravoPlayer.setOption === 'function') {
+                                try { window.bravoPlayer.setOption('captions', 'track', targetTrack); } catch (_) {}
+                                try { window.bravoPlayer.setOption('cc', 'track', targetTrack); } catch (_) {}
+                                try { window.bravoPlayer.setOption('captions', 'reload', true); } catch (_) {}
+                            }
+                            try {
+                                var vidsOn = document.querySelectorAll('video');
+                                for (var vi = 0; vi < vidsOn.length; vi++) {
+                                    var ttOn = vidsOn[vi].textTracks;
+                                    if (ttOn && ttOn.length > 0) {
+                                        for (var ti = 0; ti < ttOn.length; ti++) {
+                                            var matchLang = !targetTrack.languageCode || !ttOn[ti].language || ttOn[ti].language === targetTrack.languageCode;
+                                            ttOn[ti].mode = matchLang ? 'showing' : 'disabled';
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                            window.__vidtubeNotifyCaptionState();
+                            return true;
+                        }
+
+                        if (canClickSubBtn && subBtnOn.getAttribute('aria-pressed') === 'true') {
+                            window.__vidtubePendingCaptionApply = false;
+                            window.__vidtubeNotifyCaptionState();
+                            return true;
+                        }
+
+                        var playerHasVideoLoaded = false;
+                        try {
+                            if (activePlayer && typeof activePlayer.getPlayerState === 'function') {
+                                var pst = activePlayer.getPlayerState();
+                                playerHasVideoLoaded = (pst === 1 || pst === 2 || pst === 3);
+                            }
+                        } catch (_) {}
+                        if (isFinalAttempt && playerHasVideoLoaded && (!tracks || tracks.length === 0) && !canClickSubBtn) {
+                            window.__vidtubeCaptionsEnabled = false;
+                            window.__bravoCaptionsEnabled = false;
+                            window.__vidtubePendingCaptionApply = false;
+                            ensureVidtubeCcStyleAndClass();
+                            window.__vidtubeNotifyCaptionState();
+                        }
+                        return false;
+                    }
+
+                    var appliedImmediately = attemptApplyCaptionTrack(false);
+                    if (!appliedImmediately || window.__vidtubePendingCaptionApply) {
+                        var t1 = setTimeout(function() {
+                            attemptApplyCaptionTrack(false);
+                        }, 250);
+                        var t2 = setTimeout(function() {
+                            attemptApplyCaptionTrack(true);
+                        }, 650);
+                        window.__vidtubeCaptionRetryTimers.push(t1, t2);
+                    } else {
+                        window.__vidtubeNotifyCaptionState();
+                    }
+                };
+
+                window.bravoSetCaptions = window.__vidtubeSetCaptions;
 
                 function isBravoBrowserDuplicateSuppressed() {
                     try {
@@ -217,6 +579,24 @@ object YouTubeAdShield {
                                 if (typeof window.__vidtubeArmAutoResume === 'function') {
                                     window.__vidtubeArmAutoResume(payload.delays || [250, 700, 1500], payload.guardDurationMs || 2200);
                                 }
+                            } else if (payload.__vidtubeResetCaptions === true) {
+                                clearVidtubeCaptionRetryTimers();
+                                window.__vidtubeCaptionsEnabled = false;
+                                window.__bravoCaptionsEnabled = false;
+                                window.__vidtubeSelectedTrack = null;
+                                window.__vidtubeRequestedLanguageCode = null;
+                                window.__vidtubeCaptionTracks = [];
+                                window.__vidtubeManifestCaptionTracks = [];
+                                window.__vidtubePendingCaptionApply = false;
+                                window.__vidtubeFirstPlayingCaptionEnforced = false;
+                                ensureVidtubeCcStyleAndClass();
+                                if (typeof window.__vidtubeSetCaptions === 'function') {
+                                    window.__vidtubeSetCaptions(false);
+                                }
+                            } else if (payload.__vidtubeCaptionCommand === true) {
+                                if (typeof window.__vidtubeSetCaptions === 'function') {
+                                    window.__vidtubeSetCaptions(!!payload.enabled, payload.languageCode || null);
+                                }
                             } else if (payload.event === 'command' && typeof payload.func === 'string') {
                                 if (payload.func === 'playVideo') {
                                     window.__bravoUserPaused = false;
@@ -237,6 +617,18 @@ object YouTubeAdShield {
                                     }
                                 } else if (payload.func === 'stopVideo' || payload.func === 'loadVideoById' || payload.func === 'cueVideoById') {
                                     window.__bravoInternalAllowPause = true;
+                                    if (payload.func === 'loadVideoById' || payload.func === 'cueVideoById') {
+                                        clearVidtubeCaptionRetryTimers();
+                                        window.__vidtubeCaptionsEnabled = false;
+                                        window.__bravoCaptionsEnabled = false;
+                                        window.__vidtubeSelectedTrack = null;
+                                        window.__vidtubeRequestedLanguageCode = null;
+                                        window.__vidtubeCaptionTracks = [];
+                                        window.__vidtubeManifestCaptionTracks = [];
+                                        window.__vidtubePendingCaptionApply = false;
+                                        window.__vidtubeFirstPlayingCaptionEnforced = false;
+                                        ensureVidtubeCcStyleAndClass();
+                                    }
                                     setTimeout(function() {
                                         window.__bravoInternalAllowPause = false;
                                     }, 350);
@@ -368,6 +760,32 @@ object YouTubeAdShield {
                         var t = e && e.target;
                         if (t && t.tagName === 'VIDEO' && !isBravoBrowserDuplicateSuppressed()) {
                             window.__bravoInternalAllowPause = false;
+                            ensureVidtubeCcStyleAndClass();
+                            refreshVidtubeCaptionTracks(null);
+                            if (!window.__vidtubeFirstPlayingCaptionEnforced) {
+                                window.__vidtubeFirstPlayingCaptionEnforced = true;
+                                if (typeof window.__vidtubeSetCaptions === 'function') {
+                                    window.__vidtubeSetCaptions(
+                                        window.__vidtubeCaptionsEnabled,
+                                        window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                    );
+                                }
+                                if (window.__vidtubeFirstPlayingOneShotTimer) {
+                                    clearTimeout(window.__vidtubeFirstPlayingOneShotTimer);
+                                }
+                                window.__vidtubeFirstPlayingOneShotTimer = setTimeout(function() {
+                                    window.__vidtubeFirstPlayingOneShotTimer = null;
+                                    refreshVidtubeCaptionTracks(null);
+                                    if (typeof window.__vidtubeSetCaptions === 'function') {
+                                        window.__vidtubeSetCaptions(
+                                            window.__vidtubeCaptionsEnabled,
+                                            window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                        );
+                                    }
+                                }, 600);
+                            } else {
+                                window.__vidtubeNotifyCaptionState();
+                            }
                         }
                     }, true);
                 }
@@ -626,6 +1044,46 @@ object YouTubeAdShield {
                         }
                     }
 
+                    function captureCaptionTracksFromPlayerResponse(obj) {
+                        if (!obj || typeof obj !== 'object') return;
+                        try {
+                            var renderer = obj.captions && obj.captions.playerCaptionsTracklistRenderer;
+                            var cTracks = renderer && renderer.captionTracks;
+                            if (Array.isArray(cTracks)) {
+                                var parsed = [];
+                                var seen = Object.create(null);
+                                for (var i = 0; i < cTracks.length; i++) {
+                                    var ct = cTracks[i];
+                                    if (!ct || !ct.languageCode) continue;
+                                    var code = String(ct.languageCode).trim();
+                                    var vss = String(ct.vssId || '').trim();
+                                    var kind = String(ct.kind || '').trim();
+                                    var key = vss || (code + ':' + kind);
+                                    if (seen[key]) continue;
+                                    seen[key] = true;
+                                    var nameTxt = (ct.name && ct.name.simpleText) ||
+                                        (ct.name && Array.isArray(ct.name.runs) && ct.name.runs[0] && ct.name.runs[0].text) ||
+                                        code;
+                                    parsed.push({
+                                        languageCode: code,
+                                        languageName: String(nameTxt),
+                                        displayName: String(nameTxt),
+                                        kind: kind,
+                                        vss_id: vss,
+                                        is_default: (i === 0)
+                                    });
+                                }
+                                window.__vidtubeManifestCaptionTracks = parsed;
+                                if (!Array.isArray(window.__vidtubeCaptionTracks) || window.__vidtubeCaptionTracks.length === 0) {
+                                    window.__vidtubeCaptionTracks = parsed;
+                                }
+                                if (typeof window.__vidtubeNotifyCaptionState === 'function') {
+                                    window.__vidtubeNotifyCaptionState();
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
                     // 2. Deep targeted stripAds(obj) (depth-limited to avoid main-thread lag)
                     function stripAds(obj, depth) {
                         if (!obj || typeof obj !== 'object') return obj;
@@ -638,6 +1096,9 @@ object YouTubeAdShield {
                             delete obj.adBreakParams;
                             delete obj.adBreakHeartbeatParams;
 
+                            if (obj.captions && typeof obj.captions === 'object') {
+                                captureCaptionTracksFromPlayerResponse(obj);
+                            }
                             if (obj.streamingData && typeof obj.streamingData === 'object') {
                                 filterMaxAudioAdaptiveFormats(obj.streamingData);
                             }
@@ -672,7 +1133,8 @@ object YouTubeAdShield {
                                     text.indexOf('playerAds') !== -1 ||
                                     text.indexOf('adSlots') !== -1 ||
                                     text.indexOf('adBreakParams') !== -1 ||
-                                    text.indexOf('adaptiveFormats') !== -1
+                                    text.indexOf('adaptiveFormats') !== -1 ||
+                                    text.indexOf('captionTracks') !== -1
                                 )) {
                                     return stripAds(parsed, 0);
                                 }

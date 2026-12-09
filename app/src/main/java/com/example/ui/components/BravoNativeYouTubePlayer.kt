@@ -135,7 +135,29 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
+
+data class YouTubeCaptionTrack(
+    val languageCode: String,
+    val languageName: String,
+    val displayName: String,
+    val kind: String = "",
+    val vssId: String = "",
+    val isDefault: Boolean = false
+) {
+    val menuLabel: String
+        get() {
+            val base = displayName.ifBlank { languageName.ifBlank { languageCode } }
+            val isAuto = kind.equals("asr", ignoreCase = true) ||
+                vssId.startsWith("a.", ignoreCase = true)
+            return if (isAuto && !base.contains("auto", ignoreCase = true)) {
+                "$base (Auto)"
+            } else {
+                base
+            }
+        }
+}
 
 data class NativePlayerUiState(
     val activeTabId: String? = null,
@@ -155,6 +177,8 @@ data class NativePlayerUiState(
     val isFullscreen: Boolean = false,
     val isMuted: Boolean = false,
     val captionsEnabled: Boolean = false,
+    val availableCaptionTracks: List<YouTubeCaptionTrack> = emptyList(),
+    val activeCaptionLanguageCode: String? = null,
     val maxAudioQualityEnabled: Boolean = true,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
     val positionMs: Long = 0L,
@@ -164,6 +188,7 @@ data class NativePlayerUiState(
 
 private enum class InTreePlayerMenu {
     NONE,
+    SUBTITLES,
     QUALITY,
     SPEED
 }
@@ -261,13 +286,14 @@ object NativeYouTubePlayerEngine {
         val restoredQuality = YouTubeQualityOption.fromStoredName(savedQualityRaw)
             .let { if (it == YouTubeQualityOption.AUDIO_ONLY) YouTubeQualityOption.Q_360P else it }
         lastNonAudioQuality = restoredQuality
-        val savedCaptions = sp.getBoolean(KEY_CAPTIONS_ENABLED, false)
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = restoredQuality,
             resolvedQualityBadge = restoredQuality.shortBadge,
-            captionsEnabled = savedCaptions,
+            captionsEnabled = false,
+            availableCaptionTracks = emptyList(),
+            activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = savedMaxAudio,
             activeAudioTierBadge = initialAudioBadge
         )
@@ -395,12 +421,26 @@ object NativeYouTubePlayerEngine {
                 }
             }
 
+            if (typeof window.__vidtubeCaptionsEnabled !== 'boolean') {
+                window.__vidtubeCaptionsEnabled = false;
+            }
+            if (typeof window.__vidtubeSelectedTrack === 'undefined') {
+                window.__vidtubeSelectedTrack = null;
+            }
+            if (!Array.isArray(window.__vidtubeCaptionTracks)) {
+                window.__vidtubeCaptionTracks = [];
+            }
+            if (!window.__vidtubeCaptionsEnabled && document.documentElement) {
+                try { document.documentElement.classList.add('vidtube-cc-off'); } catch (_) {}
+            }
+
             if (!window.__bravoDirectWatchIsolated) {
                 window.__bravoDirectWatchIsolated = true;
                 var style = document.createElement('style');
                 style.id = 'bravo-direct-watch-isolation';
                 style.textContent =
                     'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #000 !important; } ' +
+                    'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { display: none !important; visibility: hidden !important; opacity: 0 !important; } ' +
                     'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer, ytm-slim-video-metadata-section-renderer, ' +
                     'ytm-item-section-renderer, ytm-comment-section-renderer, ytm-single-column-watch-next-results-renderer > *:not(.player-container):not(#player-container-id), ' +
                     '.related-chips-slot-wrapper, #header-bar, .watch-below-the-player, ytm-companion-ad-renderer, ytm-promoted-sparkles-web-renderer, ' +
@@ -605,23 +645,61 @@ object NativeYouTubePlayerEngine {
                 } catch (e) {}
             };
 
-            window.bravoSetCaptions = function(enabled) {
-                try {
+            if (typeof window.__vidtubeSetCaptions !== 'function') {
+                window.__vidtubeSetCaptions = function(enabled, optionalLanguageCode) {
+                    var wantEnabled = !!enabled;
+                    window.__vidtubeCaptionsEnabled = wantEnabled;
+                    window.__bravoCaptionsEnabled = wantEnabled;
                     var mp = document.getElementById('movie_player');
-                    if (mp) {
-                        if (!enabled) {
-                            if (typeof mp.unloadModule === 'function') {
-                                mp.unloadModule('captions');
-                                mp.unloadModule('cc');
+                    if (!wantEnabled) {
+                        try {
+                            if (document.documentElement) {
+                                document.documentElement.classList.add('vidtube-cc-off');
                             }
-                            if (typeof mp.setOption === 'function') {
-                                mp.setOption('captions', 'track', {});
-                            }
-                        } else {
-                            if (typeof mp.loadModule === 'function') mp.loadModule('captions');
+                        } catch (e) {}
+                        if (mp && typeof mp.setOption === 'function') {
+                            try { mp.setOption('captions', 'track', {}); } catch (e) {}
+                            try { mp.setOption('cc', 'track', {}); } catch (e) {}
                         }
+                        try {
+                            var vids = document.querySelectorAll('video');
+                            for (var i = 0; i < vids.length; i++) {
+                                var tt = vids[i].textTracks;
+                                if (tt) {
+                                    for (var j = 0; j < tt.length; j++) {
+                                        tt[j].mode = 'disabled';
+                                    }
+                                }
+                            }
+                        } catch (e) {}
+                        try {
+                            var btnOff = document.querySelector('.ytp-subtitles-button');
+                            if (btnOff && btnOff.getAttribute('aria-pressed') === 'true') {
+                                btnOff.click();
+                            }
+                        } catch (e) {}
+                    } else {
+                        try {
+                            if (document.documentElement) {
+                                document.documentElement.classList.remove('vidtube-cc-off');
+                            }
+                        } catch (e) {}
+                        if (mp && typeof mp.loadModule === 'function') {
+                            try { mp.loadModule('captions'); } catch (e) {}
+                        }
+                        try {
+                            var btnOn = document.querySelector('.ytp-subtitles-button');
+                            if (btnOn && btnOn.getAttribute('aria-pressed') !== 'true') {
+                                btnOn.click();
+                            }
+                        } catch (e) {}
                     }
-                } catch (e) {}
+                };
+            }
+            window.bravoSetCaptions = function(enabled, optionalLanguageCode) {
+                if (typeof window.__vidtubeSetCaptions === 'function') {
+                    window.__vidtubeSetCaptions(enabled, optionalLanguageCode);
+                }
             };
 
             window.bravoRecoverVideoSurface = function() {
@@ -693,6 +771,23 @@ object NativeYouTubePlayerEngine {
                     window.__bravoInternalAllowPause = false;
                     window.enforceBravoUnmute();
                     reportDirectWatchQualities();
+                    if (!v.__vidtubeFirstPlayingCaptionEnforced) {
+                        v.__vidtubeFirstPlayingCaptionEnforced = true;
+                        if (typeof window.__vidtubeSetCaptions === 'function') {
+                            window.__vidtubeSetCaptions(
+                                !!window.__vidtubeCaptionsEnabled,
+                                window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                            );
+                        }
+                        setTimeout(function() {
+                            if (typeof window.__vidtubeSetCaptions === 'function') {
+                                window.__vidtubeSetCaptions(
+                                    !!window.__vidtubeCaptionsEnabled,
+                                    window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                );
+                            }
+                        }, 600);
+                    }
                     checkFallbackFirstFrame(v);
                     if (window.BravoPlayerBridge) {
                         window.BravoPlayerBridge.onStateChanged(1);
@@ -861,7 +956,7 @@ object NativeYouTubePlayerEngine {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag;",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1166,6 +1261,65 @@ object NativeYouTubePlayerEngine {
         }
 
         @JavascriptInterface
+        fun onCaptionStateChanged(
+            enabled: Boolean,
+            tracksJson: String,
+            activeLanguageCode: String?
+        ) {
+            mainHandler.post {
+                val parsedTracks = buildList {
+                    runCatching {
+                        val arr = JSONArray(tracksJson.ifBlank { "[]" })
+                        val seenKeys = HashSet<String>()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val code = obj.optString("languageCode").trim()
+                            if (code.isEmpty()) continue
+                            val vssId = obj.optString("vssId").trim()
+                            val kind = obj.optString("kind").trim()
+                            val dedupeKey = if (vssId.isNotEmpty()) vssId else "$code:$kind"
+                            if (!seenKeys.add(dedupeKey)) continue
+                            val langName = obj.optString("languageName").trim().ifEmpty { code }
+                            val dispName = obj.optString("displayName").trim().ifEmpty { langName }
+                            val isDef = obj.optBoolean("isDefault", false)
+                            add(
+                                YouTubeCaptionTrack(
+                                    languageCode = code,
+                                    languageName = langName,
+                                    displayName = dispName,
+                                    kind = kind,
+                                    vssId = vssId,
+                                    isDefault = isDef
+                                )
+                            )
+                        }
+                    }
+                }
+                val current = _state.value
+                val mergedTracks = if (parsedTracks.isNotEmpty()) {
+                    parsedTracks
+                } else {
+                    current.availableCaptionTracks
+                }
+                val resolvedActiveCode = if (enabled) {
+                    activeLanguageCode
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                        ?: current.activeCaptionLanguageCode
+                        ?: mergedTracks.firstOrNull { it.isDefault }?.languageCode
+                        ?: mergedTracks.firstOrNull()?.languageCode
+                } else {
+                    null
+                }
+                _state.value = current.copy(
+                    captionsEnabled = enabled,
+                    availableCaptionTracks = mergedTracks,
+                    activeCaptionLanguageCode = resolvedActiveCode
+                )
+            }
+        }
+
+        @JavascriptInterface
         fun onPlayerError(errorCode: Int) {
             mainHandler.post {
                 // Silent Fallback: on IFrame Error 101, 150, 152, 153, or 5, keep isVideoReadyForDisplay = false
@@ -1248,6 +1402,9 @@ object NativeYouTubePlayerEngine {
             isBuffering = true,
             isVideoReadyForDisplay = false,
             hasFatalPlaybackError = false,
+            captionsEnabled = false,
+            availableCaptionTracks = emptyList(),
+            activeCaptionLanguageCode = null,
             positionMs = 0L,
             durationMs = 0L
         )
@@ -1313,6 +1470,7 @@ object NativeYouTubePlayerEngine {
             val targetYtLevel = mapOptionToYtQuality(desiredQuality)
             val quotedYtQuality = JSONObject.quote(targetYtLevel)
             val captionsEnabled = _state.value.captionsEnabled
+            val activeLangJs = _state.value.activeCaptionLanguageCode?.let { JSONObject.quote(it) } ?: "null"
             internalAllowPause = false
             webView.userExplicitlyPaused = false
             webView.ensureAwakeAndVisible()
@@ -1328,8 +1486,10 @@ object NativeYouTubePlayerEngine {
                     if (window.bravoSetMuted) {
                         window.bravoSetMuted($userMutedForVideo);
                     }
-                    if (window.bravoSetCaptions) {
-                        window.bravoSetCaptions($captionsEnabled);
+                    if (window.__vidtubeSetCaptions) {
+                        window.__vidtubeSetCaptions($captionsEnabled, $activeLangJs);
+                    } else if (window.bravoSetCaptions) {
+                        window.bravoSetCaptions($captionsEnabled, $activeLangJs);
                     }
                 })();
                 """.trimIndent(),
@@ -1343,7 +1503,7 @@ object NativeYouTubePlayerEngine {
 
         // Synchronous 0ms state update BEFORE triggering any WebView command:
         // Increment monotonic playbackRequestId, set isVideoReadyForDisplay = false,
-        // update videoId/stream, and reset positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false.
+        // update videoId/stream, and reset captionsEnabled = false, positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false.
         currentPlaybackRequestId += 1L
         val reqId = currentPlaybackRequestId
         internalAllowPause = true
@@ -1359,6 +1519,9 @@ object NativeYouTubePlayerEngine {
             availableYtQualityLevels = emptyList(),
             isAudioOnlyMode = isAudioOnly,
             isMuted = false,
+            captionsEnabled = false,
+            availableCaptionTracks = emptyList(),
+            activeCaptionLanguageCode = null,
             isPlaying = false,
             isBuffering = true,
             isVideoReadyForDisplay = false,
@@ -1479,7 +1642,7 @@ object NativeYouTubePlayerEngine {
         val quotedQuality = JSONObject.quote(preferredQuality)
         return """
             <!DOCTYPE html>
-            <html>
+            <html class="vidtube-cc-off">
             <head>
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
@@ -1492,6 +1655,12 @@ object NativeYouTubePlayerEngine {
                         height: 100% !important;
                         overflow: hidden !important;
                         background: #000 !important;
+                    }
+                    html.vidtube-cc-off .ytp-caption-window-container,
+                    html.vidtube-cc-off .caption-window {
+                        display: none !important;
+                        visibility: hidden !important;
+                        opacity: 0 !important;
                     }
                     #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container, iframe {
                         position: fixed !important;
@@ -1603,7 +1772,13 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeQualityResumeTimers = [];
                     window.__vidtubeQualityResumeGuardUntil = 0;
                     window.__isAppInBackground = false;
-                    window.__bravoCaptionsEnabled = $initialCaptionsEnabled;
+                    window.__vidtubeCaptionsEnabled = false;
+                    window.__bravoCaptionsEnabled = false;
+                    window.__vidtubeSelectedTrack = null;
+                    window.__vidtubeCaptionTracks = [];
+                    window.__vidtubePendingCaptionApply = false;
+                    window.__vidtubeCaptionRetryTimers = [];
+                    window.__vidtubeFirstPlayingCaptionEnforced = false;
                     window.__vidtubeMaxAudioEnabled = $initialMaxAudioEnabled;
                     window.__bravoInitialPlayUnmutedForVideo = false;
                     window.__bravoFirstFrameFired = false;
@@ -1611,6 +1786,43 @@ object NativeYouTubePlayerEngine {
                     window.__bravoPlayTapRetry = 0;
                     window.bravoPlayer = null;
                     var firstFrameCheckTimer = null;
+                    try {
+                        if (document.documentElement) {
+                            document.documentElement.classList.add('vidtube-cc-off');
+                        }
+                    } catch (_) {}
+
+                    window.addEventListener('message', function(ev) {
+                        if (!ev || !ev.data) return;
+                        try {
+                            var data = (typeof ev.data === 'string' && ev.data.charAt(0) === '{')
+                                ? JSON.parse(ev.data)
+                                : ev.data;
+                            if (data && data.__vidtubeCaptionStateReported === true) {
+                                if (typeof data.tracksJson === 'string' && data.tracksJson.length > 2) {
+                                    try {
+                                        var parsedFromIframe = JSON.parse(data.tracksJson);
+                                        if (Array.isArray(parsedFromIframe) && parsedFromIframe.length > 0) {
+                                            window.__vidtubeCaptionTracks = parsedFromIframe;
+                                        }
+                                    } catch (_) {}
+                                }
+                                if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onCaptionStateChanged === 'function') {
+                                    var mergedJson = (Array.isArray(window.__vidtubeCaptionTracks) && window.__vidtubeCaptionTracks.length > 0)
+                                        ? JSON.stringify(window.__vidtubeCaptionTracks)
+                                        : (data.tracksJson || '[]');
+                                    var activeLang = window.__vidtubeCaptionsEnabled
+                                        ? (data.activeLanguageCode || (window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode) || null)
+                                        : null;
+                                    window.BravoPlayerBridge.onCaptionStateChanged(
+                                        !!window.__vidtubeCaptionsEnabled,
+                                        mergedJson,
+                                        activeLang
+                                    );
+                                }
+                            }
+                        } catch (_) {}
+                    });
 
                     function syncMaxAudioToIframes(maxAudioEnabled) {
                         window.__vidtubeMaxAudioEnabled = maxAudioEnabled !== false;
@@ -1905,27 +2117,260 @@ object NativeYouTubePlayerEngine {
                         } catch (e) {}
                     };
 
-                    window.bravoSetCaptions = function(enabled) {
-                        window.__bravoCaptionsEnabled = !!enabled;
-                        var p = window.bravoPlayer;
-                        if (!p) return;
-                        if (!window.__bravoCaptionsEnabled) {
-                            try { p.unloadModule('captions'); } catch (e) {}
-                            try { p.unloadModule('cc'); } catch (e) {}
-                            try { p.setOption('captions', 'track', {}); } catch (e) {}
-                        } else {
-                            try { p.loadModule('captions'); } catch (e) {}
-                            try { p.loadModule('cc'); } catch (e) {}
-                            setTimeout(function() {
+                    function clearWrapperCaptionRetryTimers() {
+                        if (Array.isArray(window.__vidtubeCaptionRetryTimers)) {
+                            for (var i = 0; i < window.__vidtubeCaptionRetryTimers.length; i++) {
+                                clearTimeout(window.__vidtubeCaptionRetryTimers[i]);
+                            }
+                        }
+                        window.__vidtubeCaptionRetryTimers = [];
+                    }
+
+                    function postCaptionCommandToIframes(payload) {
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify(payload);
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    function refreshWrapperCaptionTracks(p) {
+                        var targetPlayer = p || window.bravoPlayer;
+                        if (targetPlayer && typeof targetPlayer.getOption === 'function') {
+                            var raw = null;
+                            try {
+                                raw = targetPlayer.getOption('captions', 'tracklist');
+                            } catch (e) {}
+                            if (!Array.isArray(raw) || raw.length === 0) {
                                 try {
-                                    var tracks = p.getOption('captions', 'tracklist') || p.getOption('cc', 'tracklist');
-                                    if (tracks && tracks.length > 0) {
-                                        p.setOption('captions', 'track', tracks[0]);
+                                    raw = targetPlayer.getOption('cc', 'tracklist');
+                                } catch (e2) {}
+                            }
+                            if (Array.isArray(raw) && raw.length > 0) {
+                                window.__vidtubeCaptionTracks = raw;
+                            }
+                        }
+                        return Array.isArray(window.__vidtubeCaptionTracks) ? window.__vidtubeCaptionTracks : [];
+                    }
+
+                    function resolveWrapperTargetTrack(tracks, optionalLanguageCode) {
+                        var list = Array.isArray(tracks) ? tracks : [];
+                        if (list.length === 0) return null;
+                        if (typeof optionalLanguageCode === 'string' && optionalLanguageCode.trim().length > 0) {
+                            var wanted = optionalLanguageCode.trim().toLowerCase();
+                            for (var i = 0; i < list.length; i++) {
+                                var tr = list[i];
+                                if (tr && String(tr.languageCode || '').toLowerCase() === wanted) {
+                                    return tr;
+                                }
+                            }
+                            for (var j = 0; j < list.length; j++) {
+                                var tr2 = list[j];
+                                if (tr2 && String(tr2.languageCode || '').toLowerCase().indexOf(wanted) === 0) {
+                                    return tr2;
+                                }
+                            }
+                        }
+                        if (window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode) {
+                            var prevCode = String(window.__vidtubeSelectedTrack.languageCode).toLowerCase();
+                            var prevVss = String(window.__vidtubeSelectedTrack.vss_id || window.__vidtubeSelectedTrack.vssId || '');
+                            for (var k = 0; k < list.length; k++) {
+                                var tk = list[k];
+                                if (!tk) continue;
+                                var tkVss = String(tk.vss_id || tk.vssId || '');
+                                if (prevVss && tkVss && prevVss === tkVss) {
+                                    return tk;
+                                }
+                                if (String(tk.languageCode || '').toLowerCase() === prevCode) {
+                                    return tk;
+                                }
+                            }
+                        }
+                        for (var d = 0; d < list.length; d++) {
+                            var td = list[d];
+                            if (td && (td.is_default === true || td.isDefault === true)) {
+                                return td;
+                            }
+                        }
+                        for (var e = 0; e < list.length; e++) {
+                            var te = list[e];
+                            var lc = String((te && te.languageCode) || '').toLowerCase();
+                            if (lc === 'en' || lc.indexOf('en-') === 0 || lc.indexOf('en_') === 0) {
+                                return te;
+                            }
+                        }
+                        return list[0];
+                    }
+
+                    function serializeWrapperCaptionTracks(tracks) {
+                        var list = Array.isArray(tracks) ? tracks : [];
+                        var out = [];
+                        for (var i = 0; i < list.length; i++) {
+                            var t = list[i];
+                            if (!t || typeof t !== 'object') continue;
+                            var code = String(t.languageCode || t.language_code || '').trim();
+                            if (!code) continue;
+                            var langName = String(t.languageName || t.language_name || t.displayName || code).trim();
+                            var dispName = String(t.displayName || t.languageName || code).trim();
+                            out.push({
+                                languageCode: code,
+                                languageName: langName,
+                                displayName: dispName,
+                                kind: String(t.kind || ''),
+                                vssId: String(t.vss_id || t.vssId || ''),
+                                isDefault: !!(t.is_default || t.isDefault)
+                            });
+                        }
+                        return JSON.stringify(out);
+                    }
+
+                    function notifyKotlinCaptionState() {
+                        if (!window.BravoPlayerBridge || typeof window.BravoPlayerBridge.onCaptionStateChanged !== 'function') return;
+                        try {
+                            var tracksJson = serializeWrapperCaptionTracks(window.__vidtubeCaptionTracks);
+                            var activeCode = (window.__vidtubeCaptionsEnabled && window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode)
+                                ? String(window.__vidtubeSelectedTrack.languageCode)
+                                : null;
+                            window.BravoPlayerBridge.onCaptionStateChanged(
+                                !!window.__vidtubeCaptionsEnabled,
+                                tracksJson,
+                                activeCode
+                            );
+                        } catch (e) {}
+                    }
+
+                    window.__vidtubeSetCaptions = function(enabled, optionalLanguageCode) {
+                        var wantEnabled = !!enabled;
+                        clearWrapperCaptionRetryTimers();
+                        window.__vidtubeCaptionsEnabled = wantEnabled;
+                        window.__bravoCaptionsEnabled = wantEnabled;
+                        if (typeof optionalLanguageCode === 'string' && optionalLanguageCode.trim().length > 0) {
+                            window.__vidtubeRequestedLanguageCode = optionalLanguageCode.trim();
+                        }
+
+                        var p = window.bravoPlayer;
+
+                        if (!wantEnabled) {
+                            window.__vidtubePendingCaptionApply = false;
+                            try {
+                                if (document.documentElement) {
+                                    document.documentElement.classList.add('vidtube-cc-off');
+                                }
+                            } catch (e) {}
+                            postCaptionCommandToIframes({
+                                __vidtubeCaptionCommand: true,
+                                enabled: false,
+                                languageCode: null
+                            });
+                            if (p && typeof p.setOption === 'function') {
+                                try { p.setOption('captions', 'track', {}); } catch (e) {}
+                                try { p.setOption('cc', 'track', {}); } catch (e2) {}
+                            }
+                            try {
+                                var vidsOff = document.querySelectorAll('video');
+                                for (var i = 0; i < vidsOff.length; i++) {
+                                    var tt = vidsOff[i].textTracks;
+                                    if (tt) {
+                                        for (var j = 0; j < tt.length; j++) {
+                                            tt[j].mode = 'disabled';
+                                        }
                                     }
-                                } catch (e) {}
+                                }
+                            } catch (e) {}
+                            refreshWrapperCaptionTracks(p);
+                            notifyKotlinCaptionState();
+                            return;
+                        }
+
+                        // wantEnabled === true:
+                        try {
+                            if (document.documentElement) {
+                                document.documentElement.classList.remove('vidtube-cc-off');
+                            }
+                        } catch (e) {}
+                        postCaptionCommandToIframes({
+                            __vidtubeCaptionCommand: true,
+                            enabled: true,
+                            languageCode: optionalLanguageCode || (window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode) || null
+                        });
+
+                        if (p) {
+                            var opts = [];
+                            if (typeof p.getOptions === 'function') {
+                                try { opts = p.getOptions() || []; } catch (e) {}
+                            }
+                            var hasCaptionsOpt = Array.isArray(opts) && (opts.indexOf('captions') !== -1 || opts.indexOf('cc') !== -1);
+                            if (!hasCaptionsOpt && typeof p.loadModule === 'function') {
+                                window.__vidtubePendingCaptionApply = true;
+                                try { p.loadModule('captions'); } catch (e) {}
+                                try { p.loadModule('cc'); } catch (e2) {}
+                            }
+                        }
+
+                        function applyTrackSelection(isFinalAttempt) {
+                            if (!window.__vidtubeCaptionsEnabled) return false;
+                            var activeP = window.bravoPlayer;
+                            var tracks = refreshWrapperCaptionTracks(activeP);
+                            var desiredCode = (typeof optionalLanguageCode === 'string' && optionalLanguageCode.trim())
+                                ? optionalLanguageCode.trim()
+                                : (window.__vidtubeRequestedLanguageCode || '');
+                            var targetTrack = resolveWrapperTargetTrack(tracks, desiredCode);
+                            if (targetTrack) {
+                                window.__vidtubeSelectedTrack = targetTrack;
+                                window.__vidtubePendingCaptionApply = false;
+                                if (activeP && typeof activeP.setOption === 'function') {
+                                    try { activeP.setOption('captions', 'track', targetTrack); } catch (e) {}
+                                    try { activeP.setOption('cc', 'track', targetTrack); } catch (e2) {}
+                                }
+                                postCaptionCommandToIframes({
+                                    __vidtubeCaptionCommand: true,
+                                    enabled: true,
+                                    languageCode: targetTrack.languageCode || desiredCode || null
+                                });
+                                notifyKotlinCaptionState();
+                                return true;
+                            }
+                            if (isFinalAttempt && (!tracks || tracks.length === 0)) {
+                                var pst = (activeP && typeof activeP.getPlayerState === 'function') ? activeP.getPlayerState() : -1;
+                                if (pst === 1 || pst === 2 || pst === 3) {
+                                    window.__vidtubeCaptionsEnabled = false;
+                                    window.__bravoCaptionsEnabled = false;
+                                    window.__vidtubePendingCaptionApply = false;
+                                    try {
+                                        if (document.documentElement) {
+                                            document.documentElement.classList.add('vidtube-cc-off');
+                                        }
+                                    } catch (e) {}
+                                    postCaptionCommandToIframes({
+                                        __vidtubeCaptionCommand: true,
+                                        enabled: false,
+                                        languageCode: null
+                                    });
+                                    notifyKotlinCaptionState();
+                                }
+                            }
+                            return false;
+                        }
+
+                        var appliedNow = applyTrackSelection(false);
+                        if (!appliedNow || window.__vidtubePendingCaptionApply) {
+                            var rt1 = setTimeout(function() {
+                                applyTrackSelection(false);
                             }, 250);
+                            var rt2 = setTimeout(function() {
+                                applyTrackSelection(true);
+                            }, 650);
+                            window.__vidtubeCaptionRetryTimers.push(rt1, rt2);
+                        } else {
+                            notifyKotlinCaptionState();
                         }
                     };
+
+                    window.bravoSetCaptions = window.__vidtubeSetCaptions;
 
                     window.bravoSetQuality = function(level) {
                         window.__bravoPreferredQuality = level || 'medium';
@@ -2004,6 +2449,19 @@ object NativeYouTubePlayerEngine {
                         window.__bravoLastPlayTapMs = 0;
                         window.__bravoPlayTapRetry = 0;
                         window.__vidtubeAvailableLevels = [];
+                        window.__vidtubeCaptionsEnabled = false;
+                        window.__bravoCaptionsEnabled = false;
+                        window.__vidtubeSelectedTrack = null;
+                        window.__vidtubeCaptionTracks = [];
+                        window.__vidtubePendingCaptionApply = false;
+                        window.__vidtubeFirstPlayingCaptionEnforced = false;
+                        clearWrapperCaptionRetryTimers();
+                        try {
+                            if (document.documentElement) {
+                                document.documentElement.classList.add('vidtube-cc-off');
+                            }
+                        } catch (e) {}
+                        postCaptionCommandToIframes({ __vidtubeResetCaptions: true });
                         clearFirstFrameWatcher();
                         clearQualityResumeTimers();
                         // Briefly set __bravoInternalAllowPause = true to silence outgoing video's audio cleanly
@@ -2023,6 +2481,7 @@ object NativeYouTubePlayerEngine {
                                 suggestedQuality: initialSuggested
                             });
                             applyPreferredQualityToPlayer(p, pref, false);
+                            window.__vidtubeSetCaptions(false);
                             window.enforceBravoUnmute();
                             startFirstFrameWatcher();
                         }
@@ -2070,10 +2529,21 @@ object NativeYouTubePlayerEngine {
                                         if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0) {
                                             event.target.setPlaybackRate(window.__bravoPlaybackRate);
                                         }
-                                        window.bravoSetCaptions(window.__bravoCaptionsEnabled);
+                                        window.__vidtubeSetCaptions(
+                                            window.__vidtubeCaptionsEnabled,
+                                            window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                        );
                                         event.target.playVideo();
                                         startFirstFrameWatcher();
                                     } catch (e) {}
+                                },
+                                onApiChange: function(event) {
+                                    var targetP = (event && event.target) ? event.target : window.bravoPlayer;
+                                    refreshWrapperCaptionTracks(targetP);
+                                    window.__vidtubeSetCaptions(
+                                        window.__vidtubeCaptionsEnabled,
+                                        window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                    );
                                 },
                                 onStateChange: function(event) {
                                     if (event.data === 1 || event.data === 3) {
@@ -2127,8 +2597,22 @@ object NativeYouTubePlayerEngine {
                                             window.__bravoInitialPlayUnmutedForVideo = true;
                                             applyPreferredQualityToPlayer(event.target, window.__bravoPreferredQuality, false);
                                         }
-                                        if (!window.__bravoCaptionsEnabled) {
-                                            window.bravoSetCaptions(false);
+                                        refreshWrapperCaptionTracks(event.target);
+                                        if (!window.__vidtubeFirstPlayingCaptionEnforced) {
+                                            window.__vidtubeFirstPlayingCaptionEnforced = true;
+                                            var enforceVideoId = window.__bravoCurrentVideoId;
+                                            window.__vidtubeSetCaptions(
+                                                window.__vidtubeCaptionsEnabled,
+                                                window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                            );
+                                            setTimeout(function() {
+                                                if (window.__bravoCurrentVideoId !== enforceVideoId) return;
+                                                refreshWrapperCaptionTracks(event.target);
+                                                window.__vidtubeSetCaptions(
+                                                    window.__vidtubeCaptionsEnabled,
+                                                    window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
+                                                );
+                                            }, 600);
                                         }
                                         try {
                                             var curQ = event.target.getPlaybackQuality();
@@ -2258,11 +2742,39 @@ object NativeYouTubePlayerEngine {
     }
 
     fun toggleCaptions() {
-        val nextCaptions = !_state.value.captionsEnabled
-        _state.value = _state.value.copy(captionsEnabled = nextCaptions)
-        prefs?.edit()?.putBoolean(KEY_CAPTIONS_ENABLED, nextCaptions)?.apply()
+        val current = _state.value
+        val nextCaptions = !current.captionsEnabled
+        setCaptionsEnabled(
+            enabled = nextCaptions,
+            languageCode = current.activeCaptionLanguageCode
+        )
+    }
+
+    fun setCaptionsEnabled(enabled: Boolean, languageCode: String? = null) {
+        val current = _state.value
+        val resolvedLang = if (enabled) {
+            languageCode?.takeIf { it.isNotBlank() }
+                ?: current.activeCaptionLanguageCode
+                ?: current.availableCaptionTracks.firstOrNull { it.isDefault }?.languageCode
+                ?: current.availableCaptionTracks.firstOrNull()?.languageCode
+        } else {
+            null
+        }
+        _state.value = current.copy(
+            captionsEnabled = enabled,
+            activeCaptionLanguageCode = resolvedLang
+        )
+        val langJs = resolvedLang?.let { JSONObject.quote(it) } ?: "null"
         playerWebView?.evaluateJavascript(
-            "if (window.bravoSetCaptions) window.bravoSetCaptions($nextCaptions);",
+            """
+            (function() {
+                if (typeof window.__vidtubeSetCaptions === 'function') {
+                    window.__vidtubeSetCaptions($enabled, $langJs);
+                } else if (typeof window.bravoSetCaptions === 'function') {
+                    window.bravoSetCaptions($enabled, $langJs);
+                }
+            })();
+            """.trimIndent(),
             null
         )
     }
@@ -2570,7 +3082,9 @@ object NativeYouTubePlayerEngine {
             resolvedQualityBadge = current.selectedQuality.shortBadge,
             playbackSpeed = current.playbackSpeed,
             isMuted = false,
-            captionsEnabled = current.captionsEnabled,
+            captionsEnabled = false,
+            availableCaptionTracks = emptyList(),
+            activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = current.maxAudioQualityEnabled,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
         )
@@ -3121,16 +3635,27 @@ fun BravoNativeYouTubePlayer(
                             }
 
                             // CC (Subtitles) Toggle Pill — OFF by default
+                            val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (playerState.captionsEnabled) playerPillActiveEmerald else playerPillFill,
+                                color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (playerState.captionsEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                    if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
                                 ),
                                 modifier = Modifier
                                     .clickable {
                                         lastInteractionTick = System.currentTimeMillis()
+                                        if (!playerState.captionsEnabled &&
+                                            playerState.isVideoReadyForDisplay &&
+                                            playerState.availableCaptionTracks.isEmpty()
+                                        ) {
+                                            activeInTreeMenu = if (subtitlesMenuOpen) {
+                                                InTreePlayerMenu.NONE
+                                            } else {
+                                                InTreePlayerMenu.SUBTITLES
+                                            }
+                                        }
                                         NativeYouTubePlayerEngine.toggleCaptions()
                                     }
                                     .testTag("native_yt_cc_button")
@@ -3150,8 +3675,14 @@ fun BravoNativeYouTubePlayer(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Spacer(modifier = Modifier.width(3.dp))
+                                    val activeLang = playerState.activeCaptionLanguageCode
+                                    val ccPillLabel = if (playerState.captionsEnabled && !activeLang.isNullOrBlank()) {
+                                        "CC • ${activeLang.uppercase()}"
+                                    } else {
+                                        "CC"
+                                    }
                                     Text(
-                                        text = "CC",
+                                        text = ccPillLabel,
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontFamily = JetBrainsMonoFontFamily,
                                             fontWeight = FontWeight.Bold,
@@ -3342,6 +3873,7 @@ fun BravoNativeYouTubePlayer(
                             ) {
                                 Text(
                                     text = when (activeInTreeMenu) {
+                                        InTreePlayerMenu.SUBTITLES -> "Subtitles (CC)"
                                         InTreePlayerMenu.QUALITY -> "Video Quality"
                                         InTreePlayerMenu.SPEED -> "Playback Speed"
                                         InTreePlayerMenu.NONE -> ""
@@ -3410,10 +3942,183 @@ fun BravoNativeYouTubePlayer(
                         }
 
                         Spacer(modifier = Modifier.height(6.dp))
+                        // In-Tree Tab Switcher: Subtitles | Quality | Speed
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(
+                                InTreePlayerMenu.SUBTITLES to "Subtitles",
+                                InTreePlayerMenu.QUALITY to "Quality",
+                                InTreePlayerMenu.SPEED to "Speed"
+                            ).forEach { (menuTab, tabTitle) ->
+                                val isTabSelected = activeInTreeMenu == menuTab
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = if (isTabSelected) {
+                                        Color(0xCC11161F)
+                                    } else {
+                                        playerPanelChipUnselected
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isTabSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            lastInteractionTick = System.currentTimeMillis()
+                                            activeInTreeMenu = menuTab
+                                        }
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = tabTitle,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
+                                                fontSize = 10.sp
+                                            ),
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
                         HorizontalDivider(color = Color.White.copy(alpha = 0.16f))
                         Spacer(modifier = Modifier.height(6.dp))
 
                         when (activeInTreeMenu) {
+                            InTreePlayerMenu.SUBTITLES -> {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0xCC11161F), RoundedCornerShape(10.dp))
+                                        .padding(6.dp)
+                                ) {
+                                    val isOffSelected = !playerState.captionsEnabled
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isOffSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isOffSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                lastInteractionTick = System.currentTimeMillis()
+                                                NativeYouTubePlayerEngine.setCaptionsEnabled(false)
+                                            }
+                                            .testTag("native_yt_subtitle_off_option")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                        ) {
+                                            Text(
+                                                text = "Off",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    fontSize = 11.sp
+                                                ),
+                                                color = Color.White
+                                            )
+                                            if (isOffSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (playerState.availableCaptionTracks.isEmpty()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = Color(0xCC11161F),
+                                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("native_yt_no_subtitles_notice")
+                                        ) {
+                                            Text(
+                                                text = "No subtitles available for this video",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    } else {
+                                        playerState.availableCaptionTracks.forEach { track ->
+                                            val isTrackSelected = playerState.captionsEnabled &&
+                                                (playerState.activeCaptionLanguageCode.equals(track.languageCode, ignoreCase = true) ||
+                                                    (playerState.activeCaptionLanguageCode == null && track == playerState.availableCaptionTracks.first()))
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isTrackSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isTrackSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        lastInteractionTick = System.currentTimeMillis()
+                                                        NativeYouTubePlayerEngine.setCaptionsEnabled(
+                                                            enabled = true,
+                                                            languageCode = track.languageCode
+                                                        )
+                                                    }
+                                                    .testTag("native_yt_subtitle_track_${track.languageCode}")
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                                ) {
+                                                    Text(
+                                                        text = track.menuLabel,
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontFamily = JetBrainsMonoFontFamily,
+                                                            fontWeight = if (isTrackSelected) FontWeight.Bold else FontWeight.Medium,
+                                                            fontSize = 11.sp
+                                                        ),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = Color.White
+                                                    )
+                                                    if (isTrackSelected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             InTreePlayerMenu.QUALITY -> {
                                 // Dynamic 2-column chip grid: Max Available (showing highest tier), Auto, and all levels from getAvailableQualityLevels()
                                 val allOptions = YouTubeQualityOption.resolveDynamicMenuOptions(
