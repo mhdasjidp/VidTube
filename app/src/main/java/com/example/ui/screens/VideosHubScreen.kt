@@ -124,13 +124,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.BuildConfig
+import com.example.browser.CommentSortOrder
 import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoFeedItem
+import com.example.browser.YouTubeAuthManager
+import com.example.browser.YouTubeAuthState
+import com.example.browser.YouTubeCommentItem
 import com.example.browser.YouTubeFeedRepository
 import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.ui.components.BravoNativeYouTubePlayer
+import com.example.ui.components.CommentRepliesUiState
 import com.example.ui.components.NativeYouTubePlayerEngine
+import com.example.ui.components.VidTubeCommentsPreviewCard
+import com.example.ui.components.VidTubeInTreeCommentsPanel
+import com.example.ui.components.VidTubeOptionalAccountCardOverlay
+import com.example.ui.components.VidTubeOptionalGoogleSignInOverlay
+import com.example.ui.components.VidTubeTopBarAccountButton
+import com.example.ui.components.VideoCommentsUiState
 import com.example.ui.theme.GlassBorderSubtle
 import com.example.ui.theme.GlassPillBg
 import com.example.ui.theme.IceCyan
@@ -179,6 +190,7 @@ fun VideosHubScreen(
     val coroutineScope = rememberCoroutineScope()
     val nativePlayerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
+    val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
         if (isStandaloneVideosApp) {
             openUrlInBravoOrExternalBrowser(context, url)
@@ -206,10 +218,23 @@ fun VideosHubScreen(
     var isLoadingRelated by remember { mutableStateOf(false) }
     var extractionJob by remember { mutableStateOf<Job?>(null) }
 
+    // Native Video Comments state (works in both Guest Mode and Signed-In Mode)
+    var commentsUiState by remember { mutableStateOf(VideoCommentsUiState()) }
+    var isCommentsPanelOpen by remember { mutableStateOf(false) }
+    var commentsJob by remember { mutableStateOf<Job?>(null) }
+    var commentsPaginationJob by remember { mutableStateOf<Job?>(null) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(Unit) {
+        YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
+    }
+
+    LaunchedEffect(authState.isSignedIn) {
+        if (!authState.isSignedIn && selectedCategory.isPersonalSection) {
+            selectedCategory = VideoFeedCategory.ALL
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -296,6 +321,156 @@ fun VideosHubScreen(
         }
     }
 
+    fun loadInitialCommentsForVideo(
+        videoId: String,
+        sortOrder: CommentSortOrder = CommentSortOrder.TOP,
+        explicitSortToken: String? = null
+    ) {
+        commentsJob?.cancel()
+        commentsPaginationJob?.cancel()
+        val prevState = commentsUiState
+        val keepSortTokens = prevState.videoId == videoId
+        commentsUiState = VideoCommentsUiState(
+            videoId = videoId,
+            isLoadingInitial = true,
+            sortOrder = sortOrder,
+            totalCountText = if (keepSortTokens) prevState.totalCountText else "",
+            topCommentsToken = if (keepSortTokens) prevState.topCommentsToken else null,
+            newestCommentsToken = if (keepSortTokens) prevState.newestCommentsToken else null
+        )
+        commentsJob = coroutineScope.launch {
+            val result = YouTubeFeedRepository.fetchVideoComments(
+                videoId = videoId,
+                sortOrder = sortOrder,
+                explicitContinuationToken = explicitSortToken,
+                knownTotalCountText = if (keepSortTokens) prevState.totalCountText else "",
+                knownTopToken = if (keepSortTokens) prevState.topCommentsToken else null,
+                knownNewestToken = if (keepSortTokens) prevState.newestCommentsToken else null
+            )
+            if (activeWatchItem?.videoId != videoId) return@launch
+            result.onSuccess { page ->
+                commentsUiState = commentsUiState.copy(
+                    isLoadingInitial = false,
+                    comments = page.comments,
+                    totalCountText = page.totalCountText.ifBlank { commentsUiState.totalCountText },
+                    topCommentsToken = page.topCommentsToken ?: commentsUiState.topCommentsToken,
+                    newestCommentsToken = page.newestCommentsToken ?: commentsUiState.newestCommentsToken,
+                    nextContinuationToken = page.nextContinuationToken,
+                    commentsDisabled = page.commentsDisabled,
+                    errorMessage = null
+                )
+            }.onFailure {
+                commentsUiState = commentsUiState.copy(
+                    isLoadingInitial = false,
+                    errorMessage = "Unable to load comments right now."
+                )
+            }
+        }
+    }
+
+    fun loadMoreCommentsForActiveVideo() {
+        val currentState = commentsUiState
+        val token = currentState.nextContinuationToken
+        val targetVideoId = currentState.videoId
+        if (currentState.isLoadingInitial || currentState.isLoadingMore || token.isNullOrBlank()) return
+        commentsPaginationJob?.cancel()
+        commentsUiState = currentState.copy(isLoadingMore = true)
+        commentsPaginationJob = coroutineScope.launch {
+            val result = YouTubeFeedRepository.fetchVideoComments(
+                videoId = targetVideoId,
+                sortOrder = currentState.sortOrder,
+                explicitContinuationToken = token,
+                knownTotalCountText = currentState.totalCountText,
+                knownTopToken = currentState.topCommentsToken,
+                knownNewestToken = currentState.newestCommentsToken
+            )
+            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            result.onSuccess { page ->
+                val existingIds = commentsUiState.comments.map { it.commentId }.toHashSet()
+                val appended = page.comments.filter { it.commentId !in existingIds }
+                commentsUiState = commentsUiState.copy(
+                    isLoadingMore = false,
+                    comments = commentsUiState.comments + appended,
+                    nextContinuationToken = page.nextContinuationToken,
+                    totalCountText = page.totalCountText.ifBlank { commentsUiState.totalCountText }
+                )
+            }.onFailure {
+                commentsUiState = commentsUiState.copy(isLoadingMore = false)
+            }
+        }
+    }
+
+    fun toggleRepliesForComment(comment: YouTubeCommentItem) {
+        val targetVideoId = commentsUiState.videoId
+        val existing = commentsUiState.repliesByCommentId[comment.commentId]
+        if (existing != null && existing.replies.isNotEmpty()) {
+            val toggled = existing.copy(isExpanded = !existing.isExpanded)
+            commentsUiState = commentsUiState.copy(
+                repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to toggled)
+            )
+            return
+        }
+        val token = comment.repliesContinuationToken ?: return
+        val loadingState = CommentRepliesUiState(isExpanded = true, isLoading = true)
+        commentsUiState = commentsUiState.copy(
+            repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to loadingState)
+        )
+        coroutineScope.launch {
+            val result = YouTubeFeedRepository.fetchCommentReplies(token)
+            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            result.onSuccess { page ->
+                val loadedState = CommentRepliesUiState(
+                    isExpanded = true,
+                    isLoading = false,
+                    replies = page.replies,
+                    nextContinuationToken = page.nextContinuationToken
+                )
+                commentsUiState = commentsUiState.copy(
+                    repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to loadedState)
+                )
+            }.onFailure {
+                val failedState = CommentRepliesUiState(
+                    isExpanded = true,
+                    isLoading = false,
+                    errorText = "Unable to load replies."
+                )
+                commentsUiState = commentsUiState.copy(
+                    repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to failedState)
+                )
+            }
+        }
+    }
+
+    fun loadMoreRepliesForComment(comment: YouTubeCommentItem, nextToken: String) {
+        val targetVideoId = commentsUiState.videoId
+        val existing = commentsUiState.repliesByCommentId[comment.commentId] ?: return
+        if (existing.isLoading || nextToken.isBlank()) return
+        commentsUiState = commentsUiState.copy(
+            repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to existing.copy(isLoading = true))
+        )
+        coroutineScope.launch {
+            val result = YouTubeFeedRepository.fetchCommentReplies(nextToken)
+            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            val latest = commentsUiState.repliesByCommentId[comment.commentId] ?: existing
+            result.onSuccess { page ->
+                val existingIds = latest.replies.map { it.commentId }.toHashSet()
+                val appended = page.replies.filter { it.commentId !in existingIds }
+                val updated = latest.copy(
+                    isLoading = false,
+                    replies = latest.replies + appended,
+                    nextContinuationToken = page.nextContinuationToken
+                )
+                commentsUiState = commentsUiState.copy(
+                    repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to updated)
+                )
+            }.onFailure {
+                commentsUiState = commentsUiState.copy(
+                    repliesByCommentId = commentsUiState.repliesByCommentId + (comment.commentId to latest.copy(isLoading = false))
+                )
+            }
+        }
+    }
+
     fun startNativeVideoPlayback(item: VideoFeedItem, audioOnly: Boolean = false) {
         val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
         val desiredOverrideQuality = when {
@@ -321,6 +496,10 @@ fun VideosHubScreen(
         extractionFailureReason = ""
         extractionJob?.cancel()
 
+        // Cancel stale comment coroutines and reset comments state when switching videos
+        isCommentsPanelOpen = false
+        loadInitialCommentsForVideo(videoId = item.videoId, sortOrder = CommentSortOrder.TOP)
+
         if (audioOnly) {
             onShowStatusNotice("Starting background audio: ${item.title}")
         }
@@ -342,18 +521,26 @@ fun VideosHubScreen(
     }
 
     // Handle hardware Back inside Videos Hub:
-    // 0. If the in-tree Update Popup is open, dismiss it
+    // 0. If the in-tree Update Popup or Account Card is open, dismiss it
     // 1. If ExoPlayer is fullscreen, BravoNativeYouTubePlayer handles exiting fullscreen
-    // 2. If Watch Sheet is expanded, collapse it to Mini-Player (or close if failed)
-    // 3. If activeSearchQuery is non-empty, clear search back to category feed
-    // 4. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
+    // 2. If in-tree Comments Panel is open inside Watch Sheet, close Comments Panel first
+    // 3. If Watch Sheet is expanded, collapse it to Mini-Player (or close if failed)
+    // 4. If activeSearchQuery is non-empty, clear search back to category feed
+    // 5. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
     BackHandler(
         enabled = !nativePlayerState.isFullscreen &&
-            (updateUiState.isPopupVisible || !isStandaloneVideosApp || isWatchSheetExpanded || activeSearchQuery.isNotEmpty())
+            !authState.isSignInWebViewVisible &&
+            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
                 UpdateChecker.closeUpdatePopup()
+            }
+            authState.isAccountCardVisible -> {
+                YouTubeAuthManager.closeAccountCard()
+            }
+            isCommentsPanelOpen && isWatchSheetExpanded -> {
+                isCommentsPanelOpen = false
             }
             isWatchSheetExpanded -> {
                 if (isExtractionFailedDrm) {
@@ -405,12 +592,18 @@ fun VideosHubScreen(
                 onOpenUpdatePopup = {
                     focusManager.clearFocus()
                     UpdateChecker.openUpdatePopup()
+                },
+                authState = authState,
+                onOpenAccountCard = {
+                    focusManager.clearFocus()
+                    YouTubeAuthManager.openAccountCard()
                 }
             )
 
-            // 2. Horizontal Category Chips Row (Shorts, All, Trending, Music, Gaming, News, Tech, Education)
+            // 2. Horizontal Category Chips Row (Guest: public chips only; Signed In: reveals Home, Subscriptions, History, Watch Later, Liked)
             VideosCategoryChipsRow(
                 selectedCategory = selectedCategory,
+                isSignedIn = authState.isSignedIn,
                 hasCustomSearch = activeSearchQuery.isNotEmpty(),
                 onSelectCategory = { category ->
                     focusManager.clearFocus()
@@ -584,11 +777,50 @@ fun VideosHubScreen(
                 extractionFailureReason = extractionFailureReason,
                 relatedVideos = relatedVideos,
                 isLoadingRelated = isLoadingRelated,
+                commentsState = commentsUiState,
+                isCommentsPanelOpen = isCommentsPanelOpen,
+                onOpenCommentsPanel = {
+                    isCommentsPanelOpen = true
+                    if (commentsUiState.comments.isEmpty() && !commentsUiState.isLoadingInitial && !commentsUiState.commentsDisabled) {
+                        loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
+                    }
+                },
+                onCloseCommentsPanel = {
+                    isCommentsPanelOpen = false
+                },
+                onSelectCommentSort = { nextSort ->
+                    val explicitToken = when (nextSort) {
+                        CommentSortOrder.TOP -> commentsUiState.topCommentsToken
+                        CommentSortOrder.NEWEST -> commentsUiState.newestCommentsToken
+                    }
+                    loadInitialCommentsForVideo(
+                        videoId = currentVideo.videoId,
+                        sortOrder = nextSort,
+                        explicitSortToken = explicitToken
+                    )
+                },
+                onLoadMoreComments = {
+                    loadMoreCommentsForActiveVideo()
+                },
+                onToggleCommentReplies = { comment ->
+                    toggleRepliesForComment(comment)
+                },
+                onLoadMoreCommentReplies = { comment, nextToken ->
+                    loadMoreRepliesForComment(comment, nextToken)
+                },
+                onRetryLoadComments = {
+                    loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
+                },
                 onMinimizeToMiniPlayer = {
+                    isCommentsPanelOpen = false
                     isWatchSheetExpanded = false
                 },
                 onClosePlayer = {
                     extractionJob?.cancel()
+                    commentsJob?.cancel()
+                    commentsPaginationJob?.cancel()
+                    isCommentsPanelOpen = false
+                    commentsUiState = VideoCommentsUiState()
                     NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
                     activeWatchItem = null
                     isWatchSheetExpanded = false
@@ -601,6 +833,10 @@ fun VideosHubScreen(
                 },
                 onOpenInBrowserTab = { vid ->
                     extractionJob?.cancel()
+                    commentsJob?.cancel()
+                    commentsPaginationJob?.cancel()
+                    isCommentsPanelOpen = false
+                    commentsUiState = VideoCommentsUiState()
                     NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
                     activeWatchItem = null
                     isWatchSheetExpanded = false
@@ -641,6 +877,10 @@ fun VideosHubScreen(
                     onTogglePlayPause = { NativeYouTubePlayerEngine.togglePlayPause() },
                     onClose = {
                         extractionJob?.cancel()
+                        commentsJob?.cancel()
+                        commentsPaginationJob?.cancel()
+                        isCommentsPanelOpen = false
+                        commentsUiState = VideoCommentsUiState()
                         NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
                         activeWatchItem = null
                     }
@@ -648,7 +888,53 @@ fun VideosHubScreen(
             }
         }
 
-        // 6. In-Tree Self-Update Modal Overlay Popup (no Popup/DropdownMenu window issues)
+        // 6. In-Tree Optional Guest-First Account Card Overlay (never ModalBottomSheet/Popup)
+        if (authState.isAccountCardVisible) {
+            VidTubeOptionalAccountCardOverlay(
+                authState = authState,
+                onDismiss = { YouTubeAuthManager.closeAccountCard() },
+                onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
+                onSelectPersonalCategory = { category ->
+                    YouTubeAuthManager.closeAccountCard()
+                    if (isWatchSheetExpanded) {
+                        isCommentsPanelOpen = false
+                        isWatchSheetExpanded = false
+                    }
+                    if (activeSearchQuery.isNotEmpty()) {
+                        searchInput = ""
+                        activeSearchQuery = ""
+                    }
+                    selectedCategory = category
+                    loadFeed(category = category, query = "", forceRefresh = true)
+                },
+                onSignOut = {
+                    YouTubeAuthManager.signOut {
+                        val fallbackCat = VideoFeedCategory.ALL
+                        selectedCategory = fallbackCat
+                        loadFeed(category = fallbackCat, query = activeSearchQuery, forceRefresh = true)
+                        onShowStatusNotice("Signed out — Browsing in Guest Mode")
+                    }
+                }
+            )
+        }
+
+        // 7. Isolated Temporary In-Tree Google Sign-In WebView Overlay (separate from BackgroundAwareWebView)
+        if (authState.isSignInWebViewVisible) {
+            VidTubeOptionalGoogleSignInOverlay(
+                onCancelStayGuest = {
+                    YouTubeAuthManager.cancelOptionalSignInFlow()
+                },
+                onSignInCompleted = {
+                    YouTubeAuthManager.onSignInSuccessDetected {
+                        selectedCategory = VideoFeedCategory.HOME
+                        loadFeed(category = VideoFeedCategory.HOME, query = "", forceRefresh = true)
+                        onShowStatusNotice("Signed in — Personalized YouTube feed active")
+                    }
+                }
+            )
+        }
+
+        // 8. In-Tree Self-Update Modal Overlay Popup (no Popup/DropdownMenu window issues)
         if (updateUiState.isPopupVisible) {
             VidTubeUpdatePopupOverlay(
                 updateUiState = updateUiState,
@@ -683,7 +969,9 @@ private fun VideosHubTopBar(
     isDarkTheme: Boolean = true,
     onToggleTheme: () -> Unit = {},
     isUpdateAvailable: Boolean = false,
-    onOpenUpdatePopup: () -> Unit = {}
+    onOpenUpdatePopup: () -> Unit = {},
+    authState: YouTubeAuthState = YouTubeAuthState(),
+    onOpenAccountCard: () -> Unit = {}
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val searchPlaceholderText = if (isStandaloneVideosApp) "Search VidTube..." else "Search videos..."
@@ -750,7 +1038,7 @@ private fun VideosHubTopBar(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     // Compact Theme Toggle (Dark / Light) Pill Button
                     Surface(
@@ -764,7 +1052,7 @@ private fun VideosHubTopBar(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         ) {
                             Icon(
                                 imageVector = if (isDarkTheme) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
@@ -772,7 +1060,7 @@ private fun VideosHubTopBar(
                                 tint = colorScheme.primary,
                                 modifier = Modifier.size(17.dp)
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isDarkTheme) "Dark" else "Light",
                                 style = MaterialTheme.typography.labelMedium.copy(
@@ -784,7 +1072,13 @@ private fun VideosHubTopBar(
                         }
                     }
 
-                    // Update Action Button directly beside Dark Mode toggle with Crimson notification dot
+                    // Unobtrusive Guest-First Optional Account Icon Button beside Dark Mode and Update buttons
+                    VidTubeTopBarAccountButton(
+                        authState = authState,
+                        onClick = onOpenAccountCard
+                    )
+
+                    // Update Action Button directly beside Dark Mode & Account toggle with Crimson notification dot
                     Box(contentAlignment = Alignment.TopEnd) {
                         Surface(
                             shape = CircleShape,
@@ -978,10 +1272,14 @@ private fun VideosHubTopBar(
 @Composable
 private fun VideosCategoryChipsRow(
     selectedCategory: VideoFeedCategory,
+    isSignedIn: Boolean,
     hasCustomSearch: Boolean,
     onSelectCategory: (VideoFeedCategory) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val visibleCategories = remember(isSignedIn) {
+        VideoFeedCategory.visibleCategories(isSignedIn = isSignedIn)
+    }
     LazyRow(
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -990,7 +1288,10 @@ private fun VideosCategoryChipsRow(
             .background(colorScheme.surface)
             .testTag("videos_category_chips_row")
     ) {
-        items(VideoFeedCategory.entries) { category ->
+        items(
+            items = visibleCategories,
+            key = { it.name }
+        ) { category ->
             val isSelected = !hasCustomSearch && category == selectedCategory
             val bgColor = if (isSelected) colorScheme.primary else colorScheme.surfaceVariant
             val contentColor = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface
@@ -1358,6 +1659,15 @@ private fun NativeVideoWatchOverlay(
     extractionFailureReason: String,
     relatedVideos: List<VideoFeedItem>,
     isLoadingRelated: Boolean,
+    commentsState: VideoCommentsUiState,
+    isCommentsPanelOpen: Boolean,
+    onOpenCommentsPanel: () -> Unit,
+    onCloseCommentsPanel: () -> Unit,
+    onSelectCommentSort: (CommentSortOrder) -> Unit,
+    onLoadMoreComments: () -> Unit,
+    onToggleCommentReplies: (YouTubeCommentItem) -> Unit,
+    onLoadMoreCommentReplies: (YouTubeCommentItem, String) -> Unit,
+    onRetryLoadComments: () -> Unit,
     onMinimizeToMiniPlayer: () -> Unit,
     onClosePlayer: () -> Unit,
     onSelectRelatedVideo: (VideoFeedItem) -> Unit,
@@ -1375,7 +1685,8 @@ private fun NativeVideoWatchOverlay(
     }
 
     // Zero-Detach Root Box:
-    // - Layer 1 (Background/Feed): Column containing a 16:9 top Spacer + video title + "Up Next" list (rendered when !isFullscreen && isExpanded)
+    // - Layer 1 (Background/Feed): Column containing a 16:9 top Spacer + video title + Comments Preview Card + "Up Next" list
+    //   (or the in-tree Comments Panel anchored below the 16:9 Spacer when isCommentsPanelOpen == true)
     // - Layer 2 (Permanent Player Container): Direct child of the root Box whose modifier switches smoothly
     //   between Modifier.align(Alignment.TopCenter).fillMaxWidth().aspectRatio(16f / 9f) (portrait) and Modifier.fillMaxSize() (fullscreen).
     Box(
@@ -1388,7 +1699,7 @@ private fun NativeVideoWatchOverlay(
             Modifier.size(1.dp)
         }
     ) {
-        // Layer 1 (Background/Feed): Column with 16:9 top Spacer + video title + "Up Next" list (only rendered when !isFullscreen && isExpanded)
+        // Layer 1 (Background/Feed): Column with 16:9 top Spacer + video title + Comments + "Up Next" list (only rendered when !isFullscreen && isExpanded)
         if (!playerState.isFullscreen && isExpanded) {
             Column(
                 modifier = Modifier
@@ -1402,214 +1713,238 @@ private fun NativeVideoWatchOverlay(
                         .aspectRatio(16f / 9f)
                 )
 
-                LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                ) {
-                    // Video Title, Channel & Action Bar
-                    item {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(colorScheme.surface)
-                                .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.Top,
-                                modifier = Modifier.fillMaxWidth()
+                if (isCommentsPanelOpen) {
+                    // In-Tree Compose Comments Panel anchored directly below the active 16:9 player
+                    VidTubeInTreeCommentsPanel(
+                        commentsState = commentsState,
+                        onClosePanel = onCloseCommentsPanel,
+                        onSelectSortOrder = onSelectCommentSort,
+                        onLoadMoreComments = onLoadMoreComments,
+                        onToggleReplies = onToggleCommentReplies,
+                        onLoadMoreReplies = onLoadMoreCommentReplies,
+                        onRetryInitial = onRetryLoadComments,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        // Video Title, Channel, Action Bar & Comments Preview Card
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(colorScheme.surface)
+                                    .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                                    .padding(12.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.title,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 16.5.sp,
-                                            lineHeight = 22.sp
-                                        ),
-                                        color = colorScheme.onSurface
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    val metaLine = buildString {
-                                        if (item.viewCountText.isNotBlank()) append(item.viewCountText)
-                                        if (item.publishedTimeText.isNotBlank()) {
-                                            if (isNotEmpty()) append("  •  ")
-                                            append(item.publishedTimeText)
-                                        }
-                                        val subLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) {
-                                            "PLAY • STREAM • AD-FREE"
-                                        } else {
-                                            "RAW AD-FREE"
-                                        }
-                                        if (isNotEmpty()) append("  •  ")
-                                        append(subLabel)
-                                    }
-                                    Text(
-                                        text = metaLine,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colorScheme.primary
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(8.dp))
-
-                                // Minimize to Mini-Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
-                                IconButton(
-                                    onClick = onMinimizeToMiniPlayer,
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(CircleShape)
-                                        .background(colorScheme.surfaceVariant)
-                                        .border(1.dp, colorScheme.outline, CircleShape)
-                                        .testTag("watch_minimize_button")
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "Minimize to mini-player",
-                                        tint = colorScheme.onSurface,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(6.dp))
-
-                                // Close Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
-                                IconButton(
-                                    onClick = onClosePlayer,
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(CircleShape)
-                                        .background(colorScheme.surfaceVariant)
-                                        .border(1.dp, colorScheme.outline, CircleShape)
-                                        .testTag("watch_close_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Close player",
-                                        tint = colorScheme.onSurface,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            // Channel Row
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                ChannelAvatarBadge(
-                                    avatarUrl = item.channelAvatarUrl,
-                                    channelName = item.channelName,
-                                    sizeDp = 34
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = item.channelName,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            // Horizontal Quick Action Pills (Audio Mode, Share, Copy Link, Open in Browser Tab)
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                item {
-                                    val isAudioMode = playerState.isAudioOnlyMode
-                                    WatchActionPill(
-                                        icon = Icons.Rounded.Headphones,
-                                        label = if (isAudioMode) "Audio Only: ON" else "Background Audio",
-                                        active = isAudioMode,
-                                        onClick = {
-                                            val nextOpt = if (isAudioMode) {
-                                                NativeYouTubePlayerEngine.getLastNonAudioQuality()
-                                            } else {
-                                                YouTubeQualityOption.AUDIO_ONLY
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 16.5.sp,
+                                                lineHeight = 22.sp
+                                            ),
+                                            color = colorScheme.onSurface
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        val metaLine = buildString {
+                                            if (item.viewCountText.isNotBlank()) append(item.viewCountText)
+                                            if (item.publishedTimeText.isNotBlank()) {
+                                                if (isNotEmpty()) append("  •  ")
+                                                append(item.publishedTimeText)
                                             }
-                                            NativeYouTubePlayerEngine.selectQuality(
-                                                context = context,
-                                                option = nextOpt,
-                                                coolEcoMode = coolEcoMode
-                                            )
-                                            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
-                                            NativeYouTubePlayerEngine.triggerBoundedResumeCheck("[200, 600]")
+                                            val subLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) {
+                                                "PLAY • STREAM • AD-FREE"
+                                            } else {
+                                                "RAW AD-FREE"
+                                            }
+                                            if (isNotEmpty()) append("  •  ")
+                                            append(subLabel)
                                         }
+                                        Text(
+                                            text = metaLine,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colorScheme.primary
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.width(8.dp))
+
+                                    // Minimize to Mini-Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
+                                    IconButton(
+                                        onClick = onMinimizeToMiniPlayer,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(colorScheme.surfaceVariant)
+                                            .border(1.dp, colorScheme.outline, CircleShape)
+                                            .testTag("watch_minimize_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Minimize to mini-player",
+                                            tint = colorScheme.onSurface,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.width(6.dp))
+
+                                    // Close Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
+                                    IconButton(
+                                        onClick = onClosePlayer,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(colorScheme.surfaceVariant)
+                                            .border(1.dp, colorScheme.outline, CircleShape)
+                                            .testTag("watch_close_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Close player",
+                                            tint = colorScheme.onSurface,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                // Channel Row
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    ChannelAvatarBadge(
+                                        avatarUrl = item.channelAvatarUrl,
+                                        channelName = item.channelName,
+                                        sizeDp = 34
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = item.channelName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
-                                item {
-                                    WatchActionPill(
-                                        icon = Icons.Rounded.Share,
-                                        label = "Share",
-                                        onClick = { onShareVideo(item) }
-                                    )
-                                }
-                                item {
-                                    WatchActionPill(
-                                        icon = Icons.Rounded.ContentCopy,
-                                        label = "Copy Link",
-                                        onClick = { onCopyLink(item.videoId) }
-                                    )
-                                }
-                                item {
-                                    WatchActionPill(
-                                        icon = Icons.Rounded.OpenInBrowser,
-                                        label = "Open in Browser Tab",
-                                        onClick = { onOpenInBrowserTab(item.videoId) }
-                                    )
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                // Horizontal Quick Action Pills (Audio Mode, Share, Copy Link, Open in Browser Tab)
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    item {
+                                        val isAudioMode = playerState.isAudioOnlyMode
+                                        WatchActionPill(
+                                            icon = Icons.Rounded.Headphones,
+                                            label = if (isAudioMode) "Audio Only: ON" else "Background Audio",
+                                            active = isAudioMode,
+                                            onClick = {
+                                                val nextOpt = if (isAudioMode) {
+                                                    NativeYouTubePlayerEngine.getLastNonAudioQuality()
+                                                } else {
+                                                    YouTubeQualityOption.AUDIO_ONLY
+                                                }
+                                                NativeYouTubePlayerEngine.selectQuality(
+                                                    context = context,
+                                                    option = nextOpt,
+                                                    coolEcoMode = coolEcoMode
+                                                )
+                                                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+                                                NativeYouTubePlayerEngine.triggerBoundedResumeCheck("[200, 600]")
+                                            }
+                                        )
+                                    }
+                                    item {
+                                        WatchActionPill(
+                                            icon = Icons.Rounded.Share,
+                                            label = "Share",
+                                            onClick = { onShareVideo(item) }
+                                        )
+                                    }
+                                    item {
+                                        WatchActionPill(
+                                            icon = Icons.Rounded.ContentCopy,
+                                            label = "Copy Link",
+                                            onClick = { onCopyLink(item.videoId) }
+                                        )
+                                    }
+                                    item {
+                                        WatchActionPill(
+                                            icon = Icons.Rounded.OpenInBrowser,
+                                            label = "Open in Browser Tab",
+                                            onClick = { onOpenInBrowserTab(item.videoId) }
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
 
-                        Text(
-                            text = "UP NEXT (AD-FREE)",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp
-                            ),
-                            color = colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 2.dp)
-                        )
-                    }
+                            // Sleek Comments Preview Card below video title/channel info (above "Up Next")
+                            VidTubeCommentsPreviewCard(
+                                commentsState = commentsState,
+                                onOpenCommentsPanel = onOpenCommentsPanel
+                            )
 
-                    if (isLoadingRelated && relatedVideos.isEmpty()) {
-                        items(3) {
-                            VideoCardShimmerItem()
-                        }
-                    } else {
-                        items(
-                            items = relatedVideos,
-                            key = { "related_${it.videoId}" }
-                        ) { nextVideo ->
-                            VidMateVideoCard(
-                                item = nextVideo,
-                                onPlayVideo = { onSelectRelatedVideo(nextVideo) },
-                                onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
-                                onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
-                                onCopyLink = { onCopyLink(nextVideo.videoId) },
-                                onShareVideo = { onShareVideo(nextVideo) }
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Text(
+                                text = "UP NEXT (AD-FREE)",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp
+                                ),
+                                color = colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 2.dp)
                             )
                         }
-                    }
 
-                    item {
-                        VidTubeAboutVersionFooter()
+                        if (isLoadingRelated && relatedVideos.isEmpty()) {
+                            items(3) {
+                                VideoCardShimmerItem()
+                            }
+                        } else {
+                            items(
+                                items = relatedVideos,
+                                key = { "related_${it.videoId}" }
+                            ) { nextVideo ->
+                                VidMateVideoCard(
+                                    item = nextVideo,
+                                    onPlayVideo = { onSelectRelatedVideo(nextVideo) },
+                                    onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
+                                    onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
+                                    onCopyLink = { onCopyLink(nextVideo.videoId) },
+                                    onShareVideo = { onShareVideo(nextVideo) }
+                                )
+                            }
+                        }
+
+                        item {
+                            VidTubeAboutVersionFooter()
+                        }
                     }
                 }
             }
