@@ -1,1 +1,4 @@
-- Updated the in-app updater to display strictly the latest version's release notes without repeating previous updates
+- Reduced watch header button sizes and spacing to eliminate overlapping
+- Added smooth swipe-down to minimize and tap-to-maximize animations for video playback
+- Added fluid GPU-accelerated animations for panels, overlays, and tab transitions
+- Simplified signed-in feed tabs to show only Home, Subscriptions, History, Watch Later, and Liked

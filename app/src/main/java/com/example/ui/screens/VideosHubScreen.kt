@@ -7,22 +7,36 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.lerp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -212,6 +226,8 @@ fun VideosHubScreen(
     // Active Watch Sheet state inside Videos Hub
     var activeWatchItem by remember { mutableStateOf<VideoFeedItem?>(null) }
     var isWatchSheetExpanded by remember { mutableStateOf(false) }
+    val playerExpandFraction = remember { Animatable(1f) }
+    val miniDismissFraction = remember { Animatable(0f) }
     var isExtractionFailedDrm by remember { mutableStateOf(false) }
     var extractionFailureReason by remember { mutableStateOf("") }
     var relatedVideos by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
@@ -226,13 +242,55 @@ fun VideosHubScreen(
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    fun animateWatchSheetTo(expanded: Boolean) {
+        isWatchSheetExpanded = expanded
+        if (!expanded) {
+            isCommentsPanelOpen = false
+        }
+        NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        coroutineScope.launch {
+            playerExpandFraction.animateTo(
+                targetValue = if (expanded) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.86f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        }
+    }
+
+    fun dismissActivePlayerAnimated(afterClose: (() -> Unit)? = null) {
+        extractionJob?.cancel()
+        commentsJob?.cancel()
+        commentsPaginationJob?.cancel()
+        isCommentsPanelOpen = false
+        coroutineScope.launch {
+            if (!isWatchSheetExpanded) {
+                miniDismissFraction.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+                )
+            }
+            commentsUiState = VideoCommentsUiState()
+            NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
+            activeWatchItem = null
+            isWatchSheetExpanded = false
+            miniDismissFraction.snapTo(0f)
+            playerExpandFraction.snapTo(1f)
+            afterClose?.invoke()
+        }
+    }
+
     LaunchedEffect(Unit) {
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
     }
 
     LaunchedEffect(authState.isSignedIn) {
-        if (!authState.isSignedIn && selectedCategory.isPersonalSection) {
+        if (authState.isSignedIn && !selectedCategory.isPersonalSection) {
+            selectedCategory = VideoFeedCategory.HOME
+        } else if (!authState.isSignedIn && selectedCategory.isPersonalSection) {
             selectedCategory = VideoFeedCategory.ALL
         }
     }
@@ -242,7 +300,7 @@ fun VideosHubScreen(
             if (activeWatchItem?.videoId == failedVideoId) {
                 extractionFailureReason = reason
                 isExtractionFailedDrm = true
-                isWatchSheetExpanded = true
+                animateWatchSheetTo(true)
             }
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -495,6 +553,10 @@ fun VideosHubScreen(
         isExtractionFailedDrm = false
         extractionFailureReason = ""
         extractionJob?.cancel()
+        coroutineScope.launch {
+            miniDismissFraction.snapTo(0f)
+            playerExpandFraction.snapTo(if (audioOnly) 0f else 1f)
+        }
 
         // Cancel stale comment coroutines and reset comments state when switching videos
         isCommentsPanelOpen = false
@@ -524,13 +586,13 @@ fun VideosHubScreen(
     // 0. If the in-tree Update Popup or Account Card is open, dismiss it
     // 1. If ExoPlayer is fullscreen, BravoNativeYouTubePlayer handles exiting fullscreen
     // 2. If in-tree Comments Panel is open inside Watch Sheet, close Comments Panel first
-    // 3. If Watch Sheet is expanded, collapse it to Mini-Player (or close if failed)
+    // 3. If Watch Sheet is expanded, smoothly spring-minimize it to Mini-Player (or close if failed)
     // 4. If activeSearchQuery is non-empty, clear search back to category feed
     // 5. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
     BackHandler(
         enabled = !nativePlayerState.isFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || playerExpandFraction.value > 0.5f || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
@@ -539,14 +601,15 @@ fun VideosHubScreen(
             authState.isAccountCardVisible -> {
                 YouTubeAuthManager.closeAccountCard()
             }
-            isCommentsPanelOpen && isWatchSheetExpanded -> {
+            isCommentsPanelOpen && (isWatchSheetExpanded || playerExpandFraction.value > 0.5f) -> {
                 isCommentsPanelOpen = false
             }
-            isWatchSheetExpanded -> {
+            isWatchSheetExpanded || playerExpandFraction.value > 0.5f -> {
                 if (isExtractionFailedDrm) {
-                    activeWatchItem = null
+                    dismissActivePlayerAnimated()
+                } else {
+                    animateWatchSheetTo(false)
                 }
-                isWatchSheetExpanded = false
             }
             activeSearchQuery.isNotEmpty() -> {
                 searchInput = ""
@@ -623,139 +686,149 @@ fun VideosHubScreen(
             ) {
                 val isTabletGrid = maxWidth >= 600.dp
 
-                when {
-                    isLoadingInitial -> {
-                        VideosShimmerSkeletonList(isTabletGrid = isTabletGrid)
-                    }
+                AnimatedContent(
+                    targetState = Triple(selectedCategory, isLoadingInitial, feedError != null && feedItems.isEmpty()),
+                    transitionSpec = {
+                        fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
+                            fadeOut(tween(130, easing = FastOutSlowInEasing))
+                    },
+                    label = "vidtube_feed_section_transition",
+                    modifier = Modifier.fillMaxSize()
+                ) { (_, loadingState, errorState) ->
+                    when {
+                        loadingState -> {
+                            VideosShimmerSkeletonList(isTabletGrid = isTabletGrid)
+                        }
 
-                    feedError != null && feedItems.isEmpty() -> {
-                        VideosOfflineRetryState(
-                            message = feedError ?: "Unable to load videos",
-                            onRetry = { loadFeed(forceRefresh = true) }
-                        )
-                    }
+                        errorState -> {
+                            VideosOfflineRetryState(
+                                message = feedError ?: "Unable to load videos",
+                                onRetry = { loadFeed(forceRefresh = true) }
+                            )
+                        }
 
-                    else -> {
-                        if (isTabletGrid) {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 310.dp),
-                                contentPadding = PaddingValues(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = 8.dp,
-                                    bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
-                                ),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(18.dp),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag("videos_hub_tablet_grid")
-                            ) {
-                                itemsIndexed(
-                                    items = feedItems,
-                                    key = { _, item -> item.videoId }
-                                ) { index, item ->
-                                    if (index >= feedItems.size - 4 && continuationToken != null && !isLoadingMore) {
-                                        LaunchedEffect(feedItems.size, continuationToken) {
-                                            loadMorePage()
+                        else -> {
+                            if (isTabletGrid) {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(minSize = 310.dp),
+                                    contentPadding = PaddingValues(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 8.dp,
+                                        bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                    ),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag("videos_hub_tablet_grid")
+                                ) {
+                                    itemsIndexed(
+                                        items = feedItems,
+                                        key = { _, item -> item.videoId }
+                                    ) { index, item ->
+                                        if (index >= feedItems.size - 4 && continuationToken != null && !isLoadingMore) {
+                                            LaunchedEffect(feedItems.size, continuationToken) {
+                                                loadMorePage()
+                                            }
+                                        }
+                                        VidMateVideoCard(
+                                            item = item,
+                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                            onOpenInBrowserTab = {
+                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                            },
+                                            onCopyLink = {
+                                                copyYouTubeLink(context, item.videoId)
+                                                onShowStatusNotice("Copied YouTube link to clipboard")
+                                            },
+                                            onShareVideo = {
+                                                shareYouTubeVideo(context, item)
+                                            }
+                                        )
+                                    }
+
+                                    if (isLoadingMore) {
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 16.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    color = IceCyan,
+                                                    strokeWidth = 2.5.dp,
+                                                    modifier = Modifier.size(28.dp)
+                                                )
+                                            }
                                         }
                                     }
-                                    VidMateVideoCard(
-                                        item = item,
-                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                        onOpenInBrowserTab = {
-                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                        },
-                                        onCopyLink = {
-                                            copyYouTubeLink(context, item.videoId)
-                                            onShowStatusNotice("Copied YouTube link to clipboard")
-                                        },
-                                        onShareVideo = {
-                                            shareYouTubeVideo(context, item)
-                                        }
-                                    )
-                                }
 
-                                if (isLoadingMore) {
                                     item(span = { GridItemSpan(maxLineSpan) }) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 16.dp)
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = IceCyan,
-                                                strokeWidth = 2.5.dp,
-                                                modifier = Modifier.size(28.dp)
-                                            )
-                                        }
+                                        VidTubeAboutVersionFooter()
                                     }
                                 }
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(
+                                        start = 14.dp,
+                                        end = 14.dp,
+                                        top = 6.dp,
+                                        bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag("videos_hub_phone_list")
+                                ) {
+                                    itemsIndexed(
+                                        items = feedItems,
+                                        key = { _, item -> item.videoId }
+                                    ) { index, item ->
+                                        if (index >= feedItems.size - 3 && continuationToken != null && !isLoadingMore) {
+                                            LaunchedEffect(feedItems.size, continuationToken) {
+                                                loadMorePage()
+                                            }
+                                        }
+                                        VidMateVideoCard(
+                                            item = item,
+                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                            onOpenInBrowserTab = {
+                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                            },
+                                            onCopyLink = {
+                                                copyYouTubeLink(context, item.videoId)
+                                                onShowStatusNotice("Copied YouTube link to clipboard")
+                                            },
+                                            onShareVideo = {
+                                                shareYouTubeVideo(context, item)
+                                            }
+                                        )
+                                    }
 
-                                item(span = { GridItemSpan(maxLineSpan) }) {
-                                    VidTubeAboutVersionFooter()
-                                }
-                            }
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(
-                                    start = 14.dp,
-                                    end = 14.dp,
-                                    top = 6.dp,
-                                    bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(18.dp),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag("videos_hub_phone_list")
-                            ) {
-                                itemsIndexed(
-                                    items = feedItems,
-                                    key = { _, item -> item.videoId }
-                                ) { index, item ->
-                                    if (index >= feedItems.size - 3 && continuationToken != null && !isLoadingMore) {
-                                        LaunchedEffect(feedItems.size, continuationToken) {
-                                            loadMorePage()
+                                    if (isLoadingMore) {
+                                        item {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 16.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    color = IceCyan,
+                                                    strokeWidth = 2.5.dp,
+                                                    modifier = Modifier.size(26.dp)
+                                                )
+                                            }
                                         }
                                     }
-                                    VidMateVideoCard(
-                                        item = item,
-                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                        onOpenInBrowserTab = {
-                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                        },
-                                        onCopyLink = {
-                                            copyYouTubeLink(context, item.videoId)
-                                            onShowStatusNotice("Copied YouTube link to clipboard")
-                                        },
-                                        onShareVideo = {
-                                            shareYouTubeVideo(context, item)
-                                        }
-                                    )
-                                }
 
-                                if (isLoadingMore) {
                                     item {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 16.dp)
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = IceCyan,
-                                                strokeWidth = 2.5.dp,
-                                                modifier = Modifier.size(26.dp)
-                                            )
-                                        }
+                                        VidTubeAboutVersionFooter()
                                     }
-                                }
-
-                                item {
-                                    VidTubeAboutVersionFooter()
                                 }
                             }
                         }
@@ -767,11 +840,14 @@ fun VideosHubScreen(
             VidTubeCompactVersionFooterBar()
         }
 
-        // 4. Zero-Detach Permanent Watch View Sheet (never wrapped in AnimatedVisibility so AndroidView never detaches)
+        // 4. Zero-Detach Permanent Watch View & Morphing Mini-Player Sheet
+        //    (Single BackgroundAwareWebView / AndroidView stays mounted across Fullscreen, Expanded Watch, and Minimized Mini-Player!)
         activeWatchItem?.let { currentVideo ->
             NativeVideoWatchOverlay(
                 item = currentVideo,
                 isExpanded = isWatchSheetExpanded,
+                playerExpandFraction = playerExpandFraction,
+                miniDismissFraction = miniDismissFraction,
                 coolEcoMode = coolEcoMode,
                 isExtractionFailedDrm = isExtractionFailedDrm,
                 extractionFailureReason = extractionFailureReason,
@@ -812,18 +888,13 @@ fun VideosHubScreen(
                     loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
                 },
                 onMinimizeToMiniPlayer = {
-                    isCommentsPanelOpen = false
-                    isWatchSheetExpanded = false
+                    animateWatchSheetTo(false)
+                },
+                onExpandFromMiniPlayer = {
+                    animateWatchSheetTo(true)
                 },
                 onClosePlayer = {
-                    extractionJob?.cancel()
-                    commentsJob?.cancel()
-                    commentsPaginationJob?.cancel()
-                    isCommentsPanelOpen = false
-                    commentsUiState = VideoCommentsUiState()
-                    NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
-                    activeWatchItem = null
-                    isWatchSheetExpanded = false
+                    dismissActivePlayerAnimated()
                 },
                 onSelectRelatedVideo = { nextItem ->
                     startNativeVideoPlayback(nextItem, audioOnly = false)
@@ -832,15 +903,9 @@ fun VideosHubScreen(
                     startNativeVideoPlayback(nextItem, audioOnly = true)
                 },
                 onOpenInBrowserTab = { vid ->
-                    extractionJob?.cancel()
-                    commentsJob?.cancel()
-                    commentsPaginationJob?.cancel()
-                    isCommentsPanelOpen = false
-                    commentsUiState = VideoCommentsUiState()
-                    NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
-                    activeWatchItem = null
-                    isWatchSheetExpanded = false
-                    handleOpenInBrowser("https://m.youtube.com/watch?v=$vid")
+                    dismissActivePlayerAnimated {
+                        handleOpenInBrowser("https://m.youtube.com/watch?v=$vid")
+                    }
                 },
                 onCopyLink = { vid ->
                     copyYouTubeLink(context, vid)
@@ -852,53 +917,32 @@ fun VideosHubScreen(
             )
         }
 
-        // 5. Floating Docked Mini-Player Bar when playing in background / minimized while browsing feed
-        val showMiniPlayer = activeWatchItem != null &&
-            !isWatchSheetExpanded &&
-            (nativePlayerState.activeTabId == VIDEOS_HUB_VIRTUAL_TAB_ID) &&
-            (nativePlayerState.stream != null || nativePlayerState.isExtracting)
-
+        // 5. In-Tree Optional Guest-First Account Card Overlay (GPU fadeIn + scaleIn spring animation)
         AnimatedVisibility(
-            visible = showMiniPlayer,
-            enter = fadeIn(tween(160)) + slideInVertically(tween(180)) { it },
-            exit = fadeOut(tween(140)) + slideOutVertically(tween(160)) { it },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+            visible = authState.isAccountCardVisible,
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+            exit = fadeOut(tween(140)) +
+                scaleOut(
+                    targetScale = 0.95f,
+                    animationSpec = tween(140)
+                ),
+            modifier = Modifier.fillMaxSize()
         ) {
-            activeWatchItem?.let { currentVideo ->
-                VideosMiniPlayerBar(
-                    item = currentVideo,
-                    isPlaying = nativePlayerState.isPlaying,
-                    isBuffering = nativePlayerState.isBuffering || nativePlayerState.isExtracting,
-                    isAudioOnly = nativePlayerState.isAudioOnlyMode,
-                    onExpand = { isWatchSheetExpanded = true },
-                    onTogglePlayPause = { NativeYouTubePlayerEngine.togglePlayPause() },
-                    onClose = {
-                        extractionJob?.cancel()
-                        commentsJob?.cancel()
-                        commentsPaginationJob?.cancel()
-                        isCommentsPanelOpen = false
-                        commentsUiState = VideoCommentsUiState()
-                        NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
-                        activeWatchItem = null
-                    }
-                )
-            }
-        }
-
-        // 6. In-Tree Optional Guest-First Account Card Overlay (never ModalBottomSheet/Popup)
-        if (authState.isAccountCardVisible) {
             VidTubeOptionalAccountCardOverlay(
                 authState = authState,
                 onDismiss = { YouTubeAuthManager.closeAccountCard() },
                 onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
                 onSelectPersonalCategory = { category ->
                     YouTubeAuthManager.closeAccountCard()
-                    if (isWatchSheetExpanded) {
-                        isCommentsPanelOpen = false
-                        isWatchSheetExpanded = false
+                    if (isWatchSheetExpanded || playerExpandFraction.value > 0.5f) {
+                        animateWatchSheetTo(false)
                     }
                     if (activeSearchQuery.isNotEmpty()) {
                         searchInput = ""
@@ -918,8 +962,13 @@ fun VideosHubScreen(
             )
         }
 
-        // 7. Isolated Temporary In-Tree Google Sign-In WebView Overlay (separate from BackgroundAwareWebView)
-        if (authState.isSignInWebViewVisible) {
+        // 6. Isolated Temporary In-Tree Google Sign-In WebView Overlay (separate from BackgroundAwareWebView)
+        AnimatedVisibility(
+            visible = authState.isSignInWebViewVisible,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 6 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(160)) { it / 6 },
+            modifier = Modifier.fillMaxSize()
+        ) {
             VidTubeOptionalGoogleSignInOverlay(
                 onCancelStayGuest = {
                     YouTubeAuthManager.cancelOptionalSignInFlow()
@@ -934,8 +983,24 @@ fun VideosHubScreen(
             )
         }
 
-        // 8. In-Tree Self-Update Modal Overlay Popup (no Popup/DropdownMenu window issues)
-        if (updateUiState.isPopupVisible) {
+        // 7. In-Tree Self-Update Modal Overlay Popup (GPU fadeIn + scaleIn spring animation)
+        AnimatedVisibility(
+            visible = updateUiState.isPopupVisible,
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+            exit = fadeOut(tween(140)) +
+                scaleOut(
+                    targetScale = 0.95f,
+                    animationSpec = tween(140)
+                ),
+            modifier = Modifier.fillMaxSize()
+        ) {
             VidTubeUpdatePopupOverlay(
                 updateUiState = updateUiState,
                 onDismiss = { UpdateChecker.closeUpdatePopup() },
@@ -1038,7 +1103,7 @@ private fun VideosHubTopBar(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     // Compact Theme Toggle (Dark / Light) Pill Button
                     Surface(
@@ -1058,7 +1123,7 @@ private fun VideosHubTopBar(
                                 imageVector = if (isDarkTheme) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
                                 contentDescription = if (isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
                                 tint = colorScheme.primary,
-                                modifier = Modifier.size(17.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
@@ -1072,13 +1137,13 @@ private fun VideosHubTopBar(
                         }
                     }
 
-                    // Unobtrusive Guest-First Optional Account Icon Button beside Dark Mode and Update buttons
+                    // Unobtrusive Guest-First Optional Account Icon Button beside Dark Mode and Update buttons (34.dp)
                     VidTubeTopBarAccountButton(
                         authState = authState,
                         onClick = onOpenAccountCard
                     )
 
-                    // Update Action Button directly beside Dark Mode & Account toggle with Crimson notification dot
+                    // Update Action Button directly beside Dark Mode & Account toggle with Crimson notification dot (34.dp)
                     Box(contentAlignment = Alignment.TopEnd) {
                         Surface(
                             shape = CircleShape,
@@ -1088,7 +1153,7 @@ private fun VideosHubTopBar(
                                 color = if (isUpdateAvailable) Color(0xFFFF0000) else colorScheme.outlineVariant
                             ),
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onOpenUpdatePopup)
                                 .testTag("videos_top_update_button")
@@ -1105,7 +1170,7 @@ private fun VideosHubTopBar(
                                         "Check for app updates"
                                     },
                                     tint = if (isUpdateAvailable) Color(0xFFFF0000) else colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
@@ -1123,21 +1188,22 @@ private fun VideosHubTopBar(
                         }
                     }
 
-                    // Refresh Feed Action Button
-                    IconButton(
-                        onClick = onRefresh,
+                    // Refresh Feed Action Button (34.dp circular button with 8.dp separation)
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
                             .background(colorScheme.surfaceContainerHigh)
                             .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                            .clickable(onClick = onRefresh)
                             .testTag("videos_refresh_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh VidTube feed",
                             tint = colorScheme.onSurface,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
@@ -1293,16 +1359,30 @@ private fun VideosCategoryChipsRow(
             key = { it.name }
         ) { category ->
             val isSelected = !hasCustomSearch && category == selectedCategory
-            val bgColor = if (isSelected) colorScheme.primary else colorScheme.surfaceVariant
-            val contentColor = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface
+            val bgColor by animateColorAsState(
+                targetValue = if (isSelected) colorScheme.primary else colorScheme.surfaceVariant,
+                animationSpec = tween(180, easing = FastOutSlowInEasing),
+                label = "category_chip_bg_${category.name}"
+            )
+            val contentColor by animateColorAsState(
+                targetValue = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface,
+                animationSpec = tween(180, easing = FastOutSlowInEasing),
+                label = "category_chip_fg_${category.name}"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (isSelected) colorScheme.primary else colorScheme.outlineVariant,
+                animationSpec = tween(180, easing = FastOutSlowInEasing),
+                label = "category_chip_border_${category.name}"
+            )
 
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = bgColor,
                 border = BorderStroke(
                     width = 1.dp,
-                    color = if (isSelected) colorScheme.primary else colorScheme.outlineVariant
+                    color = borderColor
                 ),
+                tonalElevation = if (isSelected) 3.dp else 0.dp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .clickable { onSelectCategory(category) }
@@ -1646,14 +1726,20 @@ private fun ChannelAvatarBadge(
 }
 
 /**
- * Full Native Watch Sheet / View rendered when a user taps any video card in the Videos Hub.
- * Docks [BravoNativeYouTubePlayer] at the top (zero WebView loading, zero ads) and renders
- * the video's metadata, quick actions, and scrollable "Up Next" native video list underneath.
+ * Full Native Watch Sheet & Interactive Spring-Morphing Mini-Player Overlay.
+ *
+ * CRITICAL ZERO-DETACH INVARIANT:
+ * - Keeps the single [BravoNativeYouTubePlayer] (`BackgroundAwareWebView` / `AndroidView`) permanently
+ *   mounted inside the same Layer 2 `Box` across Fullscreen, Expanded Watch (`playerExpandFraction == 1f`),
+ *   Interactive Vertical Drag (`0f..1f`), and Docked Floating Mini-Player (`playerExpandFraction == 0f`).
+ * - Never destroys, recreates, or moves the `AndroidView` between two Composable branches, and never pauses playback.
  */
 @Composable
 private fun NativeVideoWatchOverlay(
     item: VideoFeedItem,
     isExpanded: Boolean,
+    playerExpandFraction: Animatable<Float, *>,
+    miniDismissFraction: Animatable<Float, *>,
     coolEcoMode: Boolean,
     isExtractionFailedDrm: Boolean,
     extractionFailureReason: String,
@@ -1669,6 +1755,7 @@ private fun NativeVideoWatchOverlay(
     onLoadMoreCommentReplies: (YouTubeCommentItem, String) -> Unit,
     onRetryLoadComments: () -> Unit,
     onMinimizeToMiniPlayer: () -> Unit,
+    onExpandFromMiniPlayer: () -> Unit,
     onClosePlayer: () -> Unit,
     onSelectRelatedVideo: (VideoFeedItem) -> Unit,
     onPlayRelatedAudioOnly: (VideoFeedItem) -> Unit,
@@ -1677,6 +1764,8 @@ private fun NativeVideoWatchOverlay(
     onShareVideo: (VideoFeedItem) -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
     val colorScheme = MaterialTheme.colorScheme
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
 
@@ -1684,27 +1773,113 @@ private fun NativeVideoWatchOverlay(
         NativeYouTubePlayerEngine.setFullscreen(false)
     }
 
-    // Zero-Detach Root Box:
-    // - Layer 1 (Background/Feed): Column containing a 16:9 top Spacer + video title + Comments Preview Card + "Up Next" list
-    //   (or the in-tree Comments Panel anchored below the 16:9 Spacer when isCommentsPanelOpen == true)
-    // - Layer 2 (Permanent Player Container): Direct child of the root Box whose modifier switches smoothly
-    //   between Modifier.align(Alignment.TopCenter).fillMaxWidth().aspectRatio(16f / 9f) (portrait) and Modifier.fillMaxSize() (fullscreen).
-    Box(
-        modifier = if (isExpanded || playerState.isFullscreen) {
-            Modifier
-                .fillMaxSize()
-                .background(if (playerState.isFullscreen) Color.Black else colorScheme.background)
-                .testTag("videos_watch_overlay")
-        } else {
-            Modifier.size(1.dp)
-        }
+    val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
+    val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (playerState.isFullscreen || expandFraction > 0.05f) {
+                    Modifier.testTag("videos_watch_overlay")
+                } else {
+                    Modifier
+                }
+            )
     ) {
-        // Layer 1 (Background/Feed): Column with 16:9 top Spacer + video title + Comments + "Up Next" list (only rendered when !isFullscreen && isExpanded)
-        if (!playerState.isFullscreen && isExpanded) {
+        val containerWidth = maxWidth
+        val containerHeight = maxHeight
+        val expandedPlayerHeight = containerWidth * (9f / 16f)
+        val miniBarHorizontalMargin = 12.dp
+        val miniBarBottomMargin = 38.dp
+        val miniBarHeight = 64.dp
+        val miniPlayerVideoWidth = 112.dp
+        val miniPlayerVideoHeight = 64.dp
+        val miniBarTopY = (containerHeight - miniBarHeight - miniBarBottomMargin).coerceAtLeast(0.dp)
+        val maxVerticalDragPx = with(density) { miniBarTopY.toPx().coerceAtLeast(1f) }
+        val dismissSlidePx = with(density) { 72.dp.toPx() }
+
+        fun handleVerticalDragDelta(deltaPx: Float) {
+            if (playerState.isFullscreen) return
+            val deltaFraction = -deltaPx / maxVerticalDragPx
+            val nextFraction = (playerExpandFraction.value + deltaFraction).coerceIn(0f, 1f)
+            coroutineScope.launch {
+                playerExpandFraction.snapTo(nextFraction)
+            }
+            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        }
+
+        fun handleVerticalDragEnd(velocityPxPerSec: Float) {
+            if (playerState.isFullscreen) return
+            val currentFraction = playerExpandFraction.value
+            val shouldMinimize = if (isExpanded) {
+                velocityPxPerSec > 480f || currentFraction < 0.72f
+            } else {
+                !(velocityPxPerSec < -420f || currentFraction > 0.28f)
+            }
+            if (shouldMinimize) {
+                onMinimizeToMiniPlayer()
+            } else {
+                onExpandFromMiniPlayer()
+            }
+        }
+
+        val headerSwipeModifier = if (!playerState.isFullscreen) {
+            Modifier.pointerInput(playerState.isFullscreen, isExpanded) {
+                var lastDragTimeMs = 0L
+                var estimatedVelocityY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        lastDragTimeMs = System.currentTimeMillis()
+                        estimatedVelocityY = 0f
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        val now = System.currentTimeMillis()
+                        val dt = (now - lastDragTimeMs).coerceAtLeast(1L)
+                        val instantVel = (dragAmount / dt.toFloat()) * 1000f
+                        estimatedVelocityY = estimatedVelocityY * 0.45f + instantVel * 0.55f
+                        lastDragTimeMs = now
+                        handleVerticalDragDelta(dragAmount)
+                    },
+                    onDragEnd = {
+                        handleVerticalDragEnd(estimatedVelocityY)
+                    },
+                    onDragCancel = {
+                        handleVerticalDragEnd(0f)
+                    }
+                )
+            }
+        } else {
+            Modifier
+        }
+
+        // Layer 0 (Watch Backdrop + Watch Content Below Player):
+        // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
+        if (!playerState.isFullscreen && expandFraction > 0.01f) {
+            val contentAlpha = ((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f)
+            val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
+
+            // Subtle backdrop reveal of the home feed behind the watch sheet during swipe-down
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = expandFraction }
+                    .background(colorScheme.background)
+                    .clickable(
+                        enabled = expandFraction > 0.5f,
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consume background taps while expanded */ }
+            )
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(colorScheme.background)
+                    .graphicsLayer {
+                        alpha = contentAlpha
+                        translationY = contentTranslationYPx
+                    }
             ) {
                 // 16:9 top Spacer reserving exact space for Layer 2's permanent player container
                 Spacer(
@@ -1713,29 +1888,22 @@ private fun NativeVideoWatchOverlay(
                         .aspectRatio(16f / 9f)
                 )
 
-                if (isCommentsPanelOpen) {
-                    // In-Tree Compose Comments Panel anchored directly below the active 16:9 player
-                    VidTubeInTreeCommentsPanel(
-                        commentsState = commentsState,
-                        onClosePanel = onCloseCommentsPanel,
-                        onSelectSortOrder = onSelectCommentSort,
-                        onLoadMoreComments = onLoadMoreComments,
-                        onToggleReplies = onToggleCommentReplies,
-                        onLoadMoreReplies = onLoadMoreCommentReplies,
-                        onRetryInitial = onRetryLoadComments,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                } else {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    // Scrollable Watch Metadata, Comments Preview & "Up Next" List
                     LazyColumn(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = if (isCommentsPanelOpen) 0f else 1f
+                            }
                     ) {
-                        // Video Title, Channel, Action Bar & Comments Preview Card
+                        // Video Title, Channel, Compact 32.dp Non-Overlapping Header Buttons, Action Bar & Comments Preview Card
                         item {
                             Column(
                                 modifier = Modifier
@@ -1743,6 +1911,7 @@ private fun NativeVideoWatchOverlay(
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(colorScheme.surface)
                                     .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+                                    .then(headerSwipeModifier)
                                     .padding(12.dp)
                             ) {
                                 Row(
@@ -1781,44 +1950,50 @@ private fun NativeVideoWatchOverlay(
                                         )
                                     }
 
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Spacer(modifier = Modifier.width(12.dp))
 
-                                    // Minimize to Mini-Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
-                                    IconButton(
-                                        onClick = onMinimizeToMiniPlayer,
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(colorScheme.surfaceVariant)
-                                            .border(1.dp, colorScheme.outline, CircleShape)
-                                            .testTag("watch_minimize_button")
+                                    // Compact 32.dp Circular Minimize & Close Buttons with 8.dp separation (zero overlapping borders)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Minimize to mini-player",
-                                            tint = colorScheme.onSurface,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
+                                        // Minimize to Mini-Player Button (32.dp diameter, 18.dp icon)
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .background(colorScheme.surfaceVariant)
+                                                .border(1.dp, colorScheme.outline, CircleShape)
+                                                .clickable(onClick = onMinimizeToMiniPlayer)
+                                                .testTag("watch_minimize_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Minimize to mini-player",
+                                                tint = colorScheme.onSurface,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
 
-                                    Spacer(modifier = Modifier.width(6.dp))
-
-                                    // Close Player Button (high-contrast surfaceVariant + onSurface in Dark & Light modes)
-                                    IconButton(
-                                        onClick = onClosePlayer,
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(CircleShape)
-                                            .background(colorScheme.surfaceVariant)
-                                            .border(1.dp, colorScheme.outline, CircleShape)
-                                            .testTag("watch_close_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Close player",
-                                            tint = colorScheme.onSurface,
-                                            modifier = Modifier.size(19.dp)
-                                        )
+                                        // Close Player Button (32.dp diameter, 16.dp icon)
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .background(colorScheme.surfaceVariant)
+                                                .border(1.dp, colorScheme.outline, CircleShape)
+                                                .clickable(onClick = onClosePlayer)
+                                                .testTag("watch_close_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Close player",
+                                                tint = colorScheme.onSurface,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
 
@@ -1946,30 +2121,197 @@ private fun NativeVideoWatchOverlay(
                             VidTubeAboutVersionFooter()
                         }
                     }
+
+                    // In-Tree Compose Comments Panel anchored directly below the active 16:9 player
+                    // Animated with GPU slideInVertically + fadeIn / slideOutVertically + fadeOut
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isCommentsPanelOpen,
+                        enter = slideInVertically(
+                            animationSpec = spring(
+                                dampingRatio = 0.86f,
+                                stiffness = Spring.StiffnessMedium
+                            ),
+                            initialOffsetY = { it / 5 }
+                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(150, easing = FastOutSlowInEasing),
+                            targetOffsetY = { it / 5 }
+                        ) + fadeOut(tween(140)),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        VidTubeInTreeCommentsPanel(
+                            commentsState = commentsState,
+                            onClosePanel = onCloseCommentsPanel,
+                            onSelectSortOrder = onSelectCommentSort,
+                            onLoadMoreComments = onLoadMoreComments,
+                            onToggleReplies = onToggleCommentReplies,
+                            onLoadMoreReplies = onLoadMoreCommentReplies,
+                            onRetryInitial = onRetryLoadComments,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }
 
-        // Layer 2 (Permanent Player Container): Direct child of the root Box — never detaches, never hits 0x0,
-        // and never moves inside/outside a Column or if(isFullscreen) branch!
-        val playerBoxModifier = when {
-            playerState.isFullscreen -> {
-                Modifier
-                    .fillMaxSize()
-                    .background(Color.Black)
+        // Layer 1 (Docked Mini-Player Bar Container & Crossfaded Metadata):
+        // Smoothly crossfades in as playerExpandFraction approaches 0f and fades out as it expands toward 1f.
+        if (!playerState.isFullscreen && expandFraction < 0.98f) {
+            val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
+            val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
+            val miniMetadataAlpha = (((miniProgress - 0.18f) / 0.82f) * (1f - dismissProgress)).coerceIn(0f, 1f)
+            val currentCardX = lerp(0.dp, miniBarHorizontalMargin, miniProgress)
+            val currentCardY = lerp(0.dp, miniBarTopY, miniProgress)
+            val currentCardWidth = lerp(containerWidth, containerWidth - (miniBarHorizontalMargin * 2), miniProgress)
+            val currentCardHeight = lerp(expandedPlayerHeight, miniBarHeight, miniProgress)
+            val currentCardCorner = lerp(0.dp, 14.dp, miniProgress)
+
+            Surface(
+                shape = RoundedCornerShape(currentCardCorner),
+                color = colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, colorScheme.outline),
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .offset(x = currentCardX, y = currentCardY)
+                    .size(width = currentCardWidth, height = currentCardHeight)
+                    .graphicsLayer {
+                        alpha = miniCardAlpha
+                        translationY = dismissProgress * dismissSlidePx
+                    }
+                    .clip(RoundedCornerShape(currentCardCorner))
+                    .then(headerSwipeModifier)
+                    .clickable(enabled = expandFraction < 0.5f) {
+                        onExpandFromMiniPlayer()
+                    }
+                    .testTag("videos_mini_player_bar")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = miniPlayerVideoWidth + 10.dp,
+                            end = 10.dp,
+                            top = 6.dp,
+                            bottom = 6.dp
+                        )
+                        .graphicsLayer { alpha = miniMetadataAlpha }
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp
+                            ),
+                            color = colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (playerState.isAudioOnlyMode) {
+                                "${item.channelName} • Background Audio"
+                            } else {
+                                item.channelName
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (playerState.isAudioOnlyMode) {
+                                colorScheme.primary
+                            } else {
+                                colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    // Compact 32.dp Circular Play/Pause & Close Buttons with 8.dp separation
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val isBuffering = playerState.isBuffering || playerState.isExtracting
+                        if (isBuffering) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = colorScheme.primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        } else {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(colorScheme.surfaceVariant)
+                                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                    .clickable {
+                                        NativeYouTubePlayerEngine.togglePlayPause()
+                                    }
+                                    .testTag("mini_player_play_pause_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                    tint = colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(colorScheme.surfaceVariant)
+                                .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                .clickable(onClick = onClosePlayer)
+                                .testTag("mini_player_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close mini-player",
+                                tint = colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
             }
-            isExpanded -> {
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .background(Color.Black)
-            }
-            else -> {
-                Modifier
-                    .align(Alignment.BottomStart)
-                    .size(1.dp)
-            }
+        }
+
+        // Layer 2 (Permanent Player Container): Direct child of the root BoxWithConstraints — never detaches,
+        // never hits 0x0, and smoothly interpolates between Fullscreen, Expanded 16:9 top player (1f),
+        // and the left 16:9 video window of the docked Mini-Player bar (0f)!
+        val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
+        val playerOffsetX = lerp(0.dp, miniBarHorizontalMargin, miniProgress)
+        val playerOffsetY = lerp(0.dp, miniBarTopY, miniProgress)
+        val playerWidth = lerp(containerWidth, miniPlayerVideoWidth, miniProgress)
+        val playerHeight = lerp(expandedPlayerHeight, miniPlayerVideoHeight, miniProgress)
+        val playerCornerRadius = lerp(0.dp, 14.dp, miniProgress)
+
+        val playerBoxModifier = if (playerState.isFullscreen) {
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        } else {
+            Modifier
+                .offset(x = playerOffsetX, y = playerOffsetY)
+                .size(width = playerWidth, height = playerHeight)
+                .graphicsLayer {
+                    alpha = (1f - dismissProgress).coerceIn(0f, 1f)
+                    translationY = dismissProgress * dismissSlidePx
+                }
+                .clip(RoundedCornerShape(playerCornerRadius))
+                .background(Color.Black)
         }
 
         Box(
@@ -1982,7 +2324,17 @@ private fun NativeVideoWatchOverlay(
                 onSwitchToWebPlayer = { vid ->
                     onOpenInBrowserTab(vid)
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                isCompactMiniMode = !playerState.isFullscreen && expandFraction < 0.72f,
+                onPortraitVerticalDragDelta = { deltaPx ->
+                    handleVerticalDragDelta(deltaPx)
+                },
+                onPortraitVerticalDragEnd = { velocityY ->
+                    handleVerticalDragEnd(velocityY)
+                },
+                onCompactMiniPlayerTap = {
+                    onExpandFromMiniPlayer()
+                }
             )
         }
     }
@@ -1996,9 +2348,19 @@ private fun WatchActionPill(
     onClick: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val pillBg by animateColorAsState(
+        targetValue = if (active) colorScheme.primary else colorScheme.surfaceVariant,
+        animationSpec = tween(170, easing = FastOutSlowInEasing),
+        label = "watch_action_pill_bg"
+    )
+    val pillFg by animateColorAsState(
+        targetValue = if (active) colorScheme.onPrimary else colorScheme.onSurface,
+        animationSpec = tween(170, easing = FastOutSlowInEasing),
+        label = "watch_action_pill_fg"
+    )
     Surface(
         shape = CircleShape,
-        color = if (active) colorScheme.primary else colorScheme.surfaceVariant,
+        color = pillBg,
         border = BorderStroke(
             width = 1.dp,
             color = if (active) colorScheme.primary else colorScheme.outlineVariant
@@ -2014,135 +2376,15 @@ private fun WatchActionPill(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (active) colorScheme.onPrimary else colorScheme.onSurface,
+                tint = pillFg,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (active) colorScheme.onPrimary else colorScheme.onSurface
+                color = pillFg
             )
-        }
-    }
-}
-
-@Composable
-private fun VideosMiniPlayerBar(
-    item: VideoFeedItem,
-    isPlaying: Boolean,
-    isBuffering: Boolean,
-    isAudioOnly: Boolean,
-    onExpand: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onClose: () -> Unit
-) {
-    val context = LocalContext.current
-    val colorScheme = MaterialTheme.colorScheme
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, colorScheme.outline),
-        shadowElevation = 12.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onExpand)
-            .testTag("videos_mini_player_bar")
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .width(76.dp)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colorScheme.surfaceVariant)
-            ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(item.thumbnailUrl)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (isAudioOnly) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xCC000000))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = "Audio only",
-                            tint = Color(0xFF34D399),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.width(10.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.5.sp
-                    ),
-                    color = colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (isAudioOnly) "${item.channelName} • Background Audio" else item.channelName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isAudioOnly) colorScheme.primary else colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (isBuffering) {
-                CircularProgressIndicator(
-                    color = colorScheme.primary,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier
-                        .padding(horizontal = 8.dp)
-                        .size(22.dp)
-                )
-            } else {
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = colorScheme.onSurface,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Close mini-player",
-                    tint = colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
         }
     }
 }

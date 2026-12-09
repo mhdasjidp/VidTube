@@ -23,15 +23,23 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -3135,7 +3143,11 @@ fun BravoNativeYouTubePlayer(
     tabId: String,
     coolEcoMode: Boolean,
     onSwitchToWebPlayer: (videoId: String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isCompactMiniMode: Boolean = false,
+    onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
+    onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
+    onCompactMiniPlayerTap: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
@@ -3293,52 +3305,95 @@ fun BravoNativeYouTubePlayer(
                         )
                     )
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color(0xFF10B981).copy(alpha = 0.22f),
-                        border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.55f)),
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = "Audio Only Mode",
-                                tint = Color(0xFF34D399),
-                                modifier = Modifier.size(28.dp)
+                if (isCompactMiniMode) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = "Audio Only Mode",
+                        tint = Color(0xFF34D399),
+                        modifier = Modifier.size(22.dp)
+                    )
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xFF10B981).copy(alpha = 0.22f),
+                            border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.55f)),
+                            modifier = Modifier.size(56.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Audio Only Mode",
+                                    tint = Color(0xFF34D399),
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Background Audio Active • Screen-Off Ready",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFF34D399)
+                        )
+                        playerState.stream?.let { s ->
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = s.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 24.dp)
                             )
                         }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Background Audio Active • Screen-Off Ready",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFF34D399)
-                    )
-                    playerState.stream?.let { s ->
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = s.title,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 24.dp)
-                        )
                     }
                 }
             }
         }
 
-        // 3. Transparent Tap-Anywhere Gesture Catcher over the video container
+        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen so fullscreen gestures never conflict)
+        val portraitVerticalSwipeModifier = if (!playerState.isFullscreen && onPortraitVerticalDragDelta != null) {
+            Modifier.pointerInput(playerState.isFullscreen, isCompactMiniMode) {
+                var lastDragTimeMs = 0L
+                var estimatedVelocityY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        lastDragTimeMs = System.currentTimeMillis()
+                        estimatedVelocityY = 0f
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        val now = System.currentTimeMillis()
+                        val dt = (now - lastDragTimeMs).coerceAtLeast(1L)
+                        val instantVel = (dragAmount / dt.toFloat()) * 1000f
+                        estimatedVelocityY = estimatedVelocityY * 0.45f + instantVel * 0.55f
+                        lastDragTimeMs = now
+                        onPortraitVerticalDragDelta(dragAmount)
+                    },
+                    onDragEnd = {
+                        onPortraitVerticalDragEnd?.invoke(estimatedVelocityY)
+                    },
+                    onDragCancel = {
+                        onPortraitVerticalDragEnd?.invoke(0f)
+                    }
+                )
+            }
+        } else {
+            Modifier
+        }
+
+        // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .then(portraitVerticalSwipeModifier)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) {
-                    if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+                    if (isCompactMiniMode) {
+                        onCompactMiniPlayerTap?.invoke()
+                    } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
                         activeInTreeMenu = InTreePlayerMenu.NONE
                     } else {
                         controlsVisible = !controlsVisible
@@ -3358,17 +3413,21 @@ fun BravoNativeYouTubePlayer(
         val playerPanelSurface = Color(0xEE11161F)
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
-        // 4. Native Bravo Video Controls Overlay (shown once video is ready or when user taps)
-        AnimatedVisibility(
-            visible = (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode) &&
-                playerState.isVideoReadyForDisplay,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(160)),
-            modifier = Modifier.fillMaxSize()
-        ) {
+        // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
+        val shouldShowFullControls = !isCompactMiniMode &&
+            (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode) &&
+            playerState.isVideoReadyForDisplay
+        val controlsOverlayAlpha by animateFloatAsState(
+            targetValue = if (shouldShowFullControls) 1f else 0f,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "bravo_controls_overlay_alpha"
+        )
+
+        if (controlsOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer { alpha = controlsOverlayAlpha }
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
@@ -3378,7 +3437,9 @@ fun BravoNativeYouTubePlayer(
                             )
                         )
                     )
+                    .then(portraitVerticalSwipeModifier)
                     .clickable(
+                        enabled = shouldShowFullControls,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
@@ -3816,12 +3877,25 @@ fun BravoNativeYouTubePlayer(
             }
         }
 
-        // 5. In-Tree Compose Box Overlay Panel for Video Quality & Playback Speed
+        // 5. In-Tree Compose Box Overlay Panel for Video Quality, Subtitles & Playback Speed
         //    (Zero separate Android PopupWindow/Dialog — status bar NEVER pops out and video alignment NEVER shifts!)
         AnimatedVisibility(
-            visible = activeInTreeMenu != InTreePlayerMenu.NONE && playerState.isVideoReadyForDisplay,
-            enter = fadeIn(tween(140)),
-            exit = fadeOut(tween(140)),
+            visible = !isCompactMiniMode &&
+                activeInTreeMenu != InTreePlayerMenu.NONE &&
+                playerState.isVideoReadyForDisplay,
+            enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+            exit = fadeOut(tween(140)) +
+                scaleOut(
+                    targetScale = 0.95f,
+                    animationSpec = tween(140)
+                ),
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(8f)
@@ -3953,17 +4027,20 @@ fun BravoNativeYouTubePlayer(
                                 InTreePlayerMenu.SPEED to "Speed"
                             ).forEach { (menuTab, tabTitle) ->
                                 val isTabSelected = activeInTreeMenu == menuTab
+                                val tabBgColor by animateColorAsState(
+                                    targetValue = if (isTabSelected) Color(0xCC11161F) else playerPanelChipUnselected,
+                                    animationSpec = tween(160, easing = FastOutSlowInEasing),
+                                    label = "player_menu_tab_bg"
+                                )
+                                val tabBorderColor by animateColorAsState(
+                                    targetValue = if (isTabSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f),
+                                    animationSpec = tween(160, easing = FastOutSlowInEasing),
+                                    label = "player_menu_tab_border"
+                                )
                                 Surface(
                                     shape = RoundedCornerShape(7.dp),
-                                    color = if (isTabSelected) {
-                                        Color(0xCC11161F)
-                                    } else {
-                                        playerPanelChipUnselected
-                                    },
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isTabSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
-                                    ),
+                                    color = tabBgColor,
+                                    border = BorderStroke(1.dp, tabBorderColor),
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(7.dp))
@@ -4374,24 +4451,32 @@ fun BravoNativeYouTubePlayer(
                     .testTag("bravo_video_loading_curtain")
             ) {
                 if (!playerState.hasFatalPlaybackError) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
+                    if (isCompactMiniMode) {
                         CircularProgressIndicator(
                             color = Color(0xFF34D399),
-                            strokeWidth = 2.75.dp,
-                            modifier = Modifier.size(38.dp)
+                            strokeWidth = 2.25.dp,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "Starting video...",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 12.5.sp
-                            ),
-                            color = Color(0xFFCBD5E1)
-                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF34D399),
+                                strokeWidth = 2.75.dp,
+                                modifier = Modifier.size(38.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Starting video...",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 12.5.sp
+                                ),
+                                color = Color(0xFFCBD5E1)
+                            )
+                        }
                     }
                 } else {
                     // Clean Bravo-styled fallback overlay ONLY if both IFrame and fallback fail after 12 seconds

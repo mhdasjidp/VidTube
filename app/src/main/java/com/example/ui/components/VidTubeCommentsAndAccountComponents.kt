@@ -10,7 +10,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -141,7 +144,7 @@ fun VidTubeTopBarAccountButton(
             color = if (authState.isSignedIn) colorScheme.primary.copy(alpha = 0.7f) else colorScheme.outlineVariant
         ),
         modifier = modifier
-            .size(36.dp)
+            .size(34.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick)
             .testTag("videos_top_account_button")
@@ -1063,20 +1066,32 @@ fun VidTubeInTreeCommentsPanel(
                         }
                     }
 
-                    // Top / Newest Sort Pills
+                    // Top / Newest Sort Pills + Compact 32.dp Close Button with 8.dp separation
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         CommentSortOrder.entries.forEach { order ->
                             val isSelected = commentsState.sortOrder == order
+                            val pillBg by animateColorAsState(
+                                targetValue = if (isSelected) colorScheme.primary else colorScheme.surfaceContainerHigh,
+                                animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                label = "comment_sort_pill_bg"
+                            )
+                            val pillContent by animateColorAsState(
+                                targetValue = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface,
+                                animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                label = "comment_sort_pill_fg"
+                            )
+                            val pillBorder by animateColorAsState(
+                                targetValue = if (isSelected) colorScheme.primary else colorScheme.outlineVariant,
+                                animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                label = "comment_sort_pill_border"
+                            )
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (isSelected) colorScheme.primary else colorScheme.surfaceContainerHigh,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected) colorScheme.primary else colorScheme.outlineVariant
-                                ),
+                                color = pillBg,
+                                border = BorderStroke(1.dp, pillBorder),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
@@ -1092,28 +1107,27 @@ fun VidTubeInTreeCommentsPanel(
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                                         fontSize = 12.sp
                                     ),
-                                    color = if (isSelected) colorScheme.onPrimary else colorScheme.onSurface,
+                                    color = pillContent,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(2.dp))
-
-                        IconButton(
-                            onClick = onClosePanel,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(CircleShape)
                                 .background(colorScheme.surfaceContainerHigh)
                                 .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                .clickable(onClick = onClosePanel)
                                 .testTag("comments_panel_close_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Close comments",
                                 tint = colorScheme.onSurface,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }

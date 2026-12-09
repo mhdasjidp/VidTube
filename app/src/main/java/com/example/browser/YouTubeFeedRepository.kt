@@ -93,13 +93,21 @@ enum class VideoFeedCategory(
 
     companion object {
         /**
-         * Strict Guest-First Filter:
-         * - When signed out (`isSignedIn == false`), returns ONLY public categories (zero locked tabs or login nags).
-         * - When signed in (`isSignedIn == true`), includes personal sections (`Home`, `Subscriptions`, `History`, `Watch Later`, `Liked`).
+         * Strict Guest-First & Signed-In Tab Filter:
+         * - When signed out (`isSignedIn == false`), returns ONLY public guest categories (zero locked tabs or login nags).
+         * - When signed in (`isSignedIn == true`), returns STRICTLY the 5 personal sections in order:
+         *   1. Home (`FEwhat_to_watch`), 2. Subscriptions (`FEsubscriptions`), 3. History (`FEhistory`),
+         *   4. Watch Later (`VLWL`), 5. Liked (`VLLL`).
          */
         fun visibleCategories(isSignedIn: Boolean): List<VideoFeedCategory> {
             return if (isSignedIn) {
-                entries
+                listOf(
+                    HOME,
+                    SUBSCRIPTIONS,
+                    HISTORY,
+                    WATCH_LATER,
+                    LIKED
+                )
             } else {
                 entries.filter { !it.isPersonalSection }
             }
