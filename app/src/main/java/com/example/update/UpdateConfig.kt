@@ -1,8 +1,8 @@
 package com.example.update
 
-const val GITHUB_OWNER = "YOUR_GITHUB_USERNAME"
-const val GITHUB_REPO = "YOUR_REPO_NAME"
-val UPDATE_JSON_URL = "https://$GITHUB_OWNER.github.io/$GITHUB_REPO/update.json"
+const val GITHUB_OWNER = "mhdasjidp"
+const val GITHUB_REPO = "VidTube"
+const val UPDATE_JSON_URL = "https://$GITHUB_OWNER.github.io/$GITHUB_REPO/update.json"
 
 object UpdateConfig {
     val githubOwner: String
