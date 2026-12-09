@@ -1,11 +1,8 @@
 {
-  "versionCode": 23,
-  "versionName": "1.0.23",
-  "publishedAt": "2026-12-09T15:05:27Z",
+  "versionCode": 26,
+  "versionName": "1.0.26",
+  "publishedAt": "2026-12-09T16:38:35Z",
   "changelog": [
-    "Added native video comments and expandable replies with Top and Newest sorting",
-    "Added optional Google Sign-In for personalized Home, Subscriptions, History, Watch Later, and Liked feeds (Guest Mode stays default)",
-    "Fixed subtitles (CC) appearing by default when OFF and fixed toggling subtitles back ON reliably",
-    "Automated per-update \"What's New\" release notes directly from AI Studio builds with scrollable update popup"
+    "Updated the in-app updater to display strictly the latest version's release notes without repeating previous updates"
   ]
 }

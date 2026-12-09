@@ -232,7 +232,7 @@ object UpdateChecker {
             changelog = if (changelogList.isNotEmpty()) {
                 changelogList
             } else {
-                listOf("Latest fixes and improvements in v$versionName")
+                listOf("Bug fixes and stability improvements in v$versionName")
             },
             publishedAt = publishedAt
         )

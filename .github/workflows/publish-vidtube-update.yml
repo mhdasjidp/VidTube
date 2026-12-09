@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Build GitHub Pages artifact (_site/update.json, APK, and index.html)
         env:
@@ -39,6 +41,7 @@ jobs:
           import os
           import re
           import shutil
+          import subprocess
           import sys
 
           apk_src = os.path.join("exported_apk", "VidTube-latest.apk")
@@ -46,25 +49,29 @@ jobs:
               print("ERROR: exported_apk/VidTube-latest.apk is missing or empty.", file=sys.stderr)
               sys.exit(1)
 
-          version_code = None
-          version_name = None
-          changelog_lines = []
+          def normalize_bullets(raw_list):
+              result = []
+              if isinstance(raw_list, list):
+                  for item in raw_list:
+                      cleaned = re.sub(r"^[-*•]+\s*", "", str(item).strip()).strip()
+                      if cleaned:
+                          result.append(cleaned)
+              return result
 
+          current_data = {}
           snapshot_path = os.path.join("exported_apk", "apk-version.json")
           if os.path.isfile(snapshot_path):
               try:
                   with open(snapshot_path, "r", encoding="utf-8") as f:
-                      snap = json.load(f)
-                      version_code = int(snap.get("versionCode", 0))
-                      version_name = str(snap.get("versionName", "")).strip()
-                      raw_changelog = snap.get("changelog")
-                      if isinstance(raw_changelog, list):
-                          for item in raw_changelog:
-                              cleaned = str(item).strip()
-                              if cleaned:
-                                  changelog_lines.append(cleaned)
+                      loaded = json.load(f)
+                      if isinstance(loaded, dict):
+                          current_data = loaded
               except Exception as exc:
                   print(f"Warning: could not parse {snapshot_path}: {exc}")
+
+          version_code = int(current_data.get("versionCode", 0) or 0)
+          version_name = str(current_data.get("versionName", "") or "").strip()
+          current_changelog = normalize_bullets(current_data.get("changelog"))
 
           if not version_code or not version_name:
               props = {}
@@ -82,18 +89,116 @@ jobs:
               version_code = max(1, next_code - 1)
               version_name = f"{major}.{minor}.{max(0, next_patch - 1)}"
 
-          if not changelog_lines and os.path.isfile("changelog.txt"):
-              with open("changelog.txt", "r", encoding="utf-8") as f:
-                  for raw in f:
-                      stripped = raw.strip()
-                      if not stripped or stripped.startswith("#"):
-                          continue
-                      cleaned = re.sub(r"^[-*•]+\s*", "", stripped).strip()
-                      if cleaned:
-                          changelog_lines.append(cleaned)
+          current_data["versionCode"] = version_code
+          current_data["versionName"] = version_name
+          current_data["changelog"] = current_changelog
 
-          if not changelog_lines:
-              changelog_lines = [f"Latest fixes and improvements in v{version_name}"]
+          prev_data = None
+          try:
+              git_prev = subprocess.run(
+                  ["git", "show", "HEAD~1:exported_apk/apk-version.json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if git_prev.returncode == 0 and git_prev.stdout.strip():
+                  parsed_prev = json.loads(git_prev.stdout)
+                  if isinstance(parsed_prev, dict):
+                      prev_data = {
+                          "versionCode": int(parsed_prev.get("versionCode", 0) or 0),
+                          "versionName": str(parsed_prev.get("versionName", "") or "").strip(),
+                          "changelog": normalize_bullets(parsed_prev.get("changelog")),
+                      }
+          except Exception as exc:
+              print(f"Info: previous exported_apk/apk-version.json not available: {exc}")
+
+          def extract_meaningful_commit_bullets():
+              generic_patterns = [
+                  r"^add files via upload$",
+                  r"^update vidtube-latest\.apk$",
+                  r"^update apk-version\.json$",
+                  r"^update changelog\.txt$",
+                  r"^update version\.properties$",
+                  r"^create vidtube-latest\.apk$",
+                  r"^merge\b.*",
+                  r"^initial commit$",
+              ]
+              bullets = []
+              try:
+                  git_log = subprocess.run(
+                      ["git", "log", "-1", "--pretty=%B"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if git_log.returncode == 0 and git_log.stdout.strip():
+                      for raw_line in git_log.stdout.splitlines():
+                          stripped = raw_line.strip()
+                          if not stripped or stripped.startswith("#"):
+                              continue
+                          cleaned = re.sub(r"^[-*•]+\s*", "", stripped).strip()
+                          if not cleaned:
+                              continue
+                          if any(re.match(pat, cleaned, flags=re.IGNORECASE) for pat in generic_patterns):
+                              continue
+                          if cleaned.lower().startswith("co-authored-by:") or cleaned.lower().startswith("signed-off-by:"):
+                              continue
+                          bullets.append(cleaned)
+              except Exception as exc:
+                  print(f"Warning: could not read git commit message: {exc}")
+              return bullets
+
+          def read_top_section_changelog_txt():
+              bullets = []
+              seen_section_headers = 0
+              if os.path.isfile("changelog.txt"):
+                  with open("changelog.txt", "r", encoding="utf-8") as f:
+                      for raw in f:
+                          stripped = raw.strip()
+                          if not stripped:
+                              continue
+                          if stripped.startswith("##"):
+                              seen_section_headers += 1
+                              if seen_section_headers >= 2 or bullets:
+                                  break
+                              continue
+                          if stripped.startswith("#"):
+                              continue
+                          cleaned = re.sub(r"^[-*•]+\s*", "", stripped).strip()
+                          if cleaned:
+                              bullets.append(cleaned)
+              return bullets
+
+          is_recycled_from_previous_release = (
+              prev_data is not None
+              and current_data["versionCode"] > prev_data["versionCode"]
+              and bool(current_data["changelog"])
+              and current_data["changelog"] == prev_data["changelog"]
+          )
+
+          if is_recycled_from_previous_release:
+              print(
+                  f"Detected recycled changelog from v{prev_data['versionName']} "
+                  f"(build {prev_data['versionCode']}) on newer build {current_data['versionCode']}. "
+                  "Discarding previous release notes."
+              )
+              changelog_lines = extract_meaningful_commit_bullets()
+              if not changelog_lines:
+                  changelog_lines = [f"Bug fixes and stability improvements in v{version_name}"]
+          else:
+              changelog_lines = list(current_data["changelog"])
+              if not changelog_lines:
+                  candidate_txt = read_top_section_changelog_txt()
+                  if (
+                      prev_data is not None
+                      and current_data["versionCode"] > prev_data["versionCode"]
+                      and candidate_txt == prev_data["changelog"]
+                  ):
+                      changelog_lines = extract_meaningful_commit_bullets()
+                  else:
+                      changelog_lines = candidate_txt
+              if not changelog_lines:
+                  changelog_lines = [f"Bug fixes and stability improvements in v{version_name}"]
 
           apk_url = "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/VidTube-latest.apk"
           published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

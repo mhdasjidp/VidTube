@@ -248,17 +248,31 @@ tasks.register<ExportVidTubeApkTask>("exportVidTubeApk") {
 
       val changelogFile = rootDirFile.resolve("changelog.txt")
       val changelogBullets = if (changelogFile.exists()) {
-        changelogFile.readLines(Charsets.UTF_8)
-          .map { it.trim() }
-          .filter { it.isNotEmpty() && !it.startsWith("#") }
-          .map { line ->
-            line.replace(Regex("^[-*•]+\\s*"), "").trim()
+        val topSectionBullets = mutableListOf<String>()
+        var seenSectionHeaders = 0
+        for (rawLine in changelogFile.readLines(Charsets.UTF_8)) {
+          val trimmed = rawLine.trim()
+          if (trimmed.isEmpty()) continue
+          if (trimmed.startsWith("##")) {
+            seenSectionHeaders++
+            if (seenSectionHeaders >= 2 || topSectionBullets.isNotEmpty()) {
+              break
+            }
+            continue
           }
-          .filter { it.isNotEmpty() }
+          if (trimmed.startsWith("#")) {
+            continue
+          }
+          val cleaned = trimmed.replace(Regex("^[-*•]+\\s*"), "").trim()
+          if (cleaned.isNotEmpty()) {
+            topSectionBullets.add(cleaned)
+          }
+        }
+        topSectionBullets
       } else {
         emptyList()
       }.ifEmpty {
-        listOf("Latest fixes and improvements in v$compiledVersionName")
+        listOf("Bug fixes and stability improvements in v$compiledVersionName")
       }
 
       fun escapeJsonString(raw: String): String {
