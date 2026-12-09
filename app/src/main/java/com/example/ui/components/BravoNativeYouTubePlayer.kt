@@ -96,6 +96,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -104,6 +105,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -122,7 +124,9 @@ import androidx.webkit.WebViewFeature
 import com.example.MediaPlaybackService
 import com.example.browser.BackgroundAwareWebView
 import com.example.browser.ExtractedYouTubeStream
+import com.example.browser.VideoFeedItem
 import com.example.browser.YouTubeQualityOption
+import com.example.browser.YouTubeStreamExtractor
 import com.example.privacy.AdBlockerEngine
 import com.example.privacy.YouTubeAdShield
 import com.example.ui.theme.GlassBorderSubtle
@@ -270,6 +274,14 @@ object NativeYouTubePlayerEngine {
 
     var onPlaybackFailureFallbackToWeb: ((tabId: String, videoId: String) -> Unit)? = null
     var onVideosHubPlaybackExhausted: ((videoId: String, reason: String) -> Unit)? = null
+    var onActiveVideoChangedListener: ((item: VideoFeedItem, isNewVideo: Boolean) -> Unit)? = null
+
+    @Volatile
+    private var upNextCandidates: List<VideoFeedItem> = emptyList()
+
+    fun updateUpNextCandidates(items: List<VideoFeedItem>) {
+        upNextCandidates = items
+    }
 
     private val _state = MutableStateFlow(NativePlayerUiState())
     val state: StateFlow<NativePlayerUiState> = _state.asStateFlow()
@@ -278,7 +290,7 @@ object NativeYouTubePlayerEngine {
 
     private val transparentPosterBitmap: Bitmap by lazy {
         Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
-            eraseColor(android.graphics.Color.TRANSPARENT)
+            eraseColor(android.graphics.Color.parseColor("#0B0E14"))
         }
     }
 
@@ -447,7 +459,7 @@ object NativeYouTubePlayerEngine {
                 var style = document.createElement('style');
                 style.id = 'bravo-direct-watch-isolation';
                 style.textContent =
-                    'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #000 !important; } ' +
+                    'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #0B0E14 !important; } ' +
                     'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { display: none !important; visibility: hidden !important; opacity: 0 !important; } ' +
                     'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer, ytm-slim-video-metadata-section-renderer, ' +
                     'ytm-item-section-renderer, ytm-comment-section-renderer, ytm-single-column-watch-next-results-renderer > *:not(.player-container):not(#player-container-id), ' +
@@ -579,6 +591,38 @@ object NativeYouTubePlayerEngine {
                 } catch (e) {
                     return [];
                 }
+            }
+
+            function reportDirectWatchActiveVideo() {
+                try {
+                    var mp = document.getElementById('movie_player');
+                    var vid = '';
+                    var title = '';
+                    var author = '';
+                    if (mp && typeof mp.getVideoData === 'function') {
+                        var vd = mp.getVideoData();
+                        if (vd) {
+                            vid = String(vd.video_id || '').trim();
+                            title = String(vd.title || '').trim();
+                            author = String(vd.author || '').trim();
+                        }
+                    }
+                    if (!vid) {
+                        var m = String(location.search || '').match(/[?&]v=([a-zA-Z0-9_-]{10,12})/);
+                        if (m && m[1]) vid = m[1];
+                    }
+                    if (!vid) return;
+                    if (!title && document.title) {
+                        title = String(document.title).replace(/\s*-\s*YouTube$/i, '').trim();
+                    }
+                    var sig = vid + '|' + title + '|' + author;
+                    if (window.__bravoLastDirectVideoSig === sig) return;
+                    window.__bravoLastDirectVideoSig = sig;
+                    window.__bravoExpectedVideoId = vid;
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onActiveVideoChanged === 'function') {
+                        window.BravoPlayerBridge.onActiveVideoChanged(vid, title, author);
+                    }
+                } catch (e) {}
             }
 
             window.bravoTriggerBoundedResume = function(delaysMs) {
@@ -779,6 +823,7 @@ object NativeYouTubePlayerEngine {
                     window.__bravoInternalAllowPause = false;
                     window.enforceBravoUnmute();
                     reportDirectWatchQualities();
+                    reportDirectWatchActiveVideo();
                     if (!v.__vidtubeFirstPlayingCaptionEnforced) {
                         v.__vidtubeFirstPlayingCaptionEnforced = true;
                         if (typeof window.__vidtubeSetCaptions === 'function') {
@@ -877,7 +922,7 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
@@ -1013,7 +1058,7 @@ object NativeYouTubePlayerEngine {
             return existing
         }
         val frame = FrameLayout(context.applicationContext).apply {
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1149,11 +1194,29 @@ object NativeYouTubePlayerEngine {
                             syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
                         }
                     }
-                    2, 0 -> {
+                    2 -> {
                         webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                         syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                     }
+                    0 -> {
+                        val didAdvance = tryAutoPlayNextCandidateOnMain()
+                        if (!didAdvance) {
+                            webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
+                            syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
+                        }
+                    }
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun onActiveVideoChanged(videoId: String, title: String, author: String) {
+            mainHandler.post {
+                handleActiveVideoChangedOnMain(
+                    rawVideoId = videoId,
+                    rawTitle = title,
+                    rawAuthor = author
+                )
             }
         }
 
@@ -1339,6 +1402,111 @@ object NativeYouTubePlayerEngine {
                 }
             }
         }
+    }
+
+    private fun handleActiveVideoChangedOnMain(
+        rawVideoId: String,
+        rawTitle: String,
+        rawAuthor: String
+    ) {
+        val cleanVideoId = rawVideoId.trim()
+        if (cleanVideoId.isEmpty()) return
+
+        val current = _state.value
+        val existingStream = current.stream
+        val isNewVideo = current.videoId != null && current.videoId != cleanVideoId
+        val matchedCandidate = upNextCandidates.firstOrNull { it.videoId == cleanVideoId }
+
+        val resolvedTitle = rawTitle.trim().takeIf { it.isNotBlank() }
+            ?: matchedCandidate?.title?.takeIf { it.isNotBlank() }
+            ?: (if (!isNewVideo) existingStream?.title else null)
+            ?: "YouTube Video"
+        val resolvedAuthor = rawAuthor.trim().takeIf { it.isNotBlank() }
+            ?: matchedCandidate?.channelName?.takeIf { it.isNotBlank() }
+            ?: (if (!isNewVideo) existingStream?.author else null)
+            ?: "YouTube"
+        val resolvedThumbnail = matchedCandidate?.thumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: (if (!isNewVideo) existingStream?.thumbnailUrl?.takeIf { it.isNotBlank() } else null)
+            ?: "https://i.ytimg.com/vi/$cleanVideoId/hqdefault.jpg"
+
+        val metadataChanged = isNewVideo ||
+            existingStream == null ||
+            existingStream.videoId != cleanVideoId ||
+            (rawTitle.isNotBlank() && existingStream.title != resolvedTitle) ||
+            (rawAuthor.isNotBlank() && existingStream.author != resolvedAuthor)
+
+        if (!metadataChanged) return
+
+        currentLoadedVideoId = cleanVideoId
+        val updatedStream = (existingStream ?: ExtractedYouTubeStream(
+            videoId = cleanVideoId,
+            title = resolvedTitle,
+            author = resolvedAuthor,
+            thumbnailUrl = resolvedThumbnail
+        )).copy(
+            videoId = cleanVideoId,
+            title = resolvedTitle,
+            author = resolvedAuthor,
+            thumbnailUrl = resolvedThumbnail
+        )
+
+        _state.value = current.copy(
+            videoId = cleanVideoId,
+            stream = updatedStream,
+            hasFatalPlaybackError = false
+        )
+
+        val resolvedFeedItem = matchedCandidate?.copy(
+            title = resolvedTitle,
+            channelName = resolvedAuthor,
+            thumbnailUrl = resolvedThumbnail
+        ) ?: VideoFeedItem(
+            videoId = cleanVideoId,
+            title = resolvedTitle,
+            channelName = resolvedAuthor,
+            channelAvatarUrl = "",
+            thumbnailUrl = resolvedThumbnail,
+            durationText = "",
+            viewCountText = "",
+            publishedTimeText = ""
+        )
+
+        runCatching {
+            onActiveVideoChangedListener?.invoke(resolvedFeedItem, isNewVideo)
+        }
+
+        val fullTitle = "$resolvedTitle • $resolvedAuthor"
+        playerWebView?.androidMediaBridge?.onMediaStateChanged(_state.value.isPlaying, fullTitle)
+        syncForegroundService(isPlaying = _state.value.isPlaying, overrideTitle = resolvedTitle)
+    }
+
+    private fun tryAutoPlayNextCandidateOnMain(): Boolean {
+        val current = _state.value
+        val currentVid = current.videoId ?: currentLoadedVideoId
+        val nextItem = upNextCandidates.firstOrNull {
+            it.videoId.isNotBlank() && it.videoId != currentVid
+        } ?: return false
+        val ctx = appContext ?: return false
+        val tabId = current.activeTabId ?: return false
+        val nextStream = YouTubeStreamExtractor.buildFromFeedItem(nextItem)
+
+        playExtractedStream(
+            context = ctx,
+            tabId = tabId,
+            stream = nextStream,
+            coolEcoMode = lastCoolEcoMode,
+            overrideQuality = if (current.isAudioOnlyMode) YouTubeQualityOption.AUDIO_ONLY else current.selectedQuality
+        )
+        commitPendingWebViewLoad(
+            context = ctx,
+            requestId = currentPlaybackRequestId,
+            coolEcoMode = lastCoolEcoMode
+        )
+        runCatching {
+            onActiveVideoChangedListener?.invoke(nextItem, true)
+        }
+        syncForegroundService(isPlaying = true, overrideTitle = nextItem.title)
+        return true
     }
 
     /**
@@ -1662,7 +1830,7 @@ object NativeYouTubePlayerEngine {
                         width: 100% !important;
                         height: 100% !important;
                         overflow: hidden !important;
-                        background: #000 !important;
+                        background: #0B0E14 !important;
                     }
                     html.vidtube-cc-off .ytp-caption-window-container,
                     html.vidtube-cc-off .caption-window {
@@ -1972,6 +2140,28 @@ object NativeYouTubePlayerEngine {
                             }
                         } catch (e) {}
                         return true;
+                    }
+
+                    function reportActiveVideoMetadata(p) {
+                        try {
+                            var targetPlayer = p || window.bravoPlayer;
+                            if (!targetPlayer || typeof targetPlayer.getVideoData !== 'function') return;
+                            var d = targetPlayer.getVideoData();
+                            if (!d || !d.video_id) return;
+                            var vid = String(d.video_id || '').trim();
+                            if (!vid) return;
+                            var title = String(d.title || '').trim();
+                            var author = String(d.author || '').trim();
+                            var sig = vid + '|' + title + '|' + author;
+                            if (window.__bravoLastReportedVideoSig === sig) return;
+                            window.__bravoLastReportedVideoSig = sig;
+                            if (vid !== window.__bravoCurrentVideoId) {
+                                window.__bravoCurrentVideoId = vid;
+                            }
+                            if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onActiveVideoChanged === 'function') {
+                                window.BravoPlayerBridge.onActiveVideoChanged(vid, title, author);
+                            }
+                        } catch (e) {}
                     }
 
                     function clearFirstFrameWatcher() {
@@ -2533,6 +2723,7 @@ object NativeYouTubePlayerEngine {
                                     try {
                                         window.enforceBravoUnmute();
                                         reportAvailableQualities(event.target);
+                                        reportActiveVideoMetadata(event.target);
                                         applyPreferredQualityToPlayer(event.target, window.__bravoPreferredQuality, false);
                                         if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0) {
                                             event.target.setPlaybackRate(window.__bravoPlaybackRate);
@@ -2556,6 +2747,7 @@ object NativeYouTubePlayerEngine {
                                 onStateChange: function(event) {
                                     if (event.data === 1 || event.data === 3) {
                                         syncPauseFlagsToIframes(false, false);
+                                        reportActiveVideoMetadata(event.target);
                                     }
                                     if ((event.data === 2 || event.data === 5 || event.data === 3) &&
                                         Date.now() < window.__vidtubeQualityResumeGuardUntil &&
@@ -2601,6 +2793,7 @@ object NativeYouTubePlayerEngine {
                                         window.enforceBravoUnmute();
                                         startFirstFrameWatcher();
                                         reportAvailableQualities(event.target);
+                                        reportActiveVideoMetadata(event.target);
                                         if (!window.__bravoInitialPlayUnmutedForVideo) {
                                             window.__bravoInitialPlayUnmutedForVideo = true;
                                             applyPreferredQualityToPlayer(event.target, window.__bravoPreferredQuality, false);
@@ -2963,6 +3156,9 @@ object NativeYouTubePlayerEngine {
                 var v = document.querySelector('video');
                 if (window.bravoPlayer && typeof window.bravoPlayer.getCurrentTime === 'function') {
                     try {
+                        if (typeof reportActiveVideoMetadata === 'function') {
+                            reportActiveVideoMetadata(window.bravoPlayer);
+                        }
                         if (typeof window.bravoPlayer.getVideoData === 'function') {
                             var d = window.bravoPlayer.getVideoData();
                             if (d && d.video_id && window.__bravoCurrentVideoId) {
@@ -3120,12 +3316,18 @@ object NativeYouTubePlayerEngine {
         val stream = s.stream ?: return
         val tabId = s.activeTabId.orEmpty()
         val resolvedTitle = overrideTitle?.takeIf { it.isNotBlank() }
-            ?: "${stream.title} • ${stream.author}"
+            ?: stream.title.ifBlank { "Background Media" }
+        val resolvedAuthor = stream.author
+        val resolvedThumbnail = stream.thumbnailUrl.ifBlank {
+            "https://i.ytimg.com/vi/${stream.videoId}/hqdefault.jpg"
+        }
         MediaPlaybackService.startOrUpdate(
             context = ctx,
             tabId = tabId,
             title = resolvedTitle,
-            isPlaying = isPlaying
+            isPlaying = isPlaying,
+            author = resolvedAuthor,
+            thumbnailUrl = resolvedThumbnail
         )
     }
 }
@@ -3351,35 +3553,64 @@ fun BravoNativeYouTubePlayer(
             }
         }
 
-        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen so fullscreen gestures never conflict)
-        val portraitVerticalSwipeModifier = if (!playerState.isFullscreen && onPortraitVerticalDragDelta != null) {
-            Modifier.pointerInput(playerState.isFullscreen, isCompactMiniMode) {
-                var lastDragTimeMs = 0L
-                var estimatedVelocityY = 0f
+        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen, uses pointerInput(Unit) + rememberUpdatedState + try/finally)
+        val currentIsFullscreen by rememberUpdatedState(playerState.isFullscreen)
+        val currentIsCompactMiniMode by rememberUpdatedState(isCompactMiniMode)
+        val currentDragDeltaCallback by rememberUpdatedState(onPortraitVerticalDragDelta)
+        val currentDragEndCallback by rememberUpdatedState(onPortraitVerticalDragEnd)
+        val currentMiniTapCallback by rememberUpdatedState(onCompactMiniPlayerTap)
+
+        val portraitVerticalSwipeModifier = Modifier.pointerInput(Unit) {
+            val velocityTracker = VelocityTracker()
+            var isDraggingNow = false
+            var lastVelocityY = 0f
+            try {
                 detectVerticalDragGestures(
                     onDragStart = {
-                        lastDragTimeMs = System.currentTimeMillis()
-                        estimatedVelocityY = 0f
+                        if (currentIsFullscreen || currentDragDeltaCallback == null) return@detectVerticalDragGestures
+                        velocityTracker.resetTracking()
+                        isDraggingNow = true
+                        lastVelocityY = 0f
                     },
                     onVerticalDrag = { change, dragAmount ->
+                        val deltaCb = currentDragDeltaCallback
+                        if (currentIsFullscreen || deltaCb == null) return@detectVerticalDragGestures
+                        isDraggingNow = true
                         change.consume()
-                        val now = System.currentTimeMillis()
-                        val dt = (now - lastDragTimeMs).coerceAtLeast(1L)
-                        val instantVel = (dragAmount / dt.toFloat()) * 1000f
-                        estimatedVelocityY = estimatedVelocityY * 0.45f + instantVel * 0.55f
-                        lastDragTimeMs = now
-                        onPortraitVerticalDragDelta(dragAmount)
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        val trackedVel = velocityTracker.calculateVelocity().y
+                        if (trackedVel.isFinite()) {
+                            lastVelocityY = trackedVel
+                        }
+                        if (dragAmount.isFinite()) {
+                            deltaCb(dragAmount)
+                        }
                     },
                     onDragEnd = {
-                        onPortraitVerticalDragEnd?.invoke(estimatedVelocityY)
+                        if (isDraggingNow) {
+                            isDraggingNow = false
+                            val trackedVel = velocityTracker.calculateVelocity().y
+                            val finalVel = if (trackedVel.isFinite() && kotlin.math.abs(trackedVel) > 1f) {
+                                trackedVel
+                            } else {
+                                lastVelocityY
+                            }
+                            currentDragEndCallback?.invoke(finalVel)
+                        }
                     },
                     onDragCancel = {
-                        onPortraitVerticalDragEnd?.invoke(0f)
+                        if (isDraggingNow) {
+                            isDraggingNow = false
+                            currentDragEndCallback?.invoke(lastVelocityY)
+                        }
                     }
                 )
+            } finally {
+                if (isDraggingNow) {
+                    isDraggingNow = false
+                    currentDragEndCallback?.invoke(lastVelocityY)
+                }
             }
-        } else {
-            Modifier
         }
 
         // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
@@ -3391,8 +3622,8 @@ fun BravoNativeYouTubePlayer(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) {
-                    if (isCompactMiniMode) {
-                        onCompactMiniPlayerTap?.invoke()
+                    if (currentIsCompactMiniMode) {
+                        currentMiniTapCallback?.invoke()
                     } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
                         activeInTreeMenu = InTreePlayerMenu.NONE
                     } else {

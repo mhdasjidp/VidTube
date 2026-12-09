@@ -1,11 +1,11 @@
 {
-  "versionCode": 29,
-  "versionName": "1.0.29",
-  "publishedAt": "2026-12-09T17:11:11Z",
+  "versionCode": 36,
+  "versionName": "1.0.36",
+  "publishedAt": "2026-12-09T18:55:11Z",
   "changelog": [
-    "Reduced watch header button sizes and spacing to eliminate overlapping",
-    "Added smooth swipe-down to minimize and tap-to-maximize animations for video playback",
-    "Added fluid GPU-accelerated animations for panels, overlays, and tab transitions",
-    "Simplified signed-in feed tabs to show only Home, Subscriptions, History, Watch Later, and Liked"
+    "Fixed white blank box appearing on the minimized mini-player",
+    "Eliminated swipe-down stutter and fixed drag gestures getting stuck mid-screen",
+    "Synced watch screen, mini-player, comments, and media notification metadata automatically when the next video plays",
+    "Fixed build and stability issues across player gestures and background metadata sync"
   ]
 }

@@ -33,8 +33,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.lerp
 import androidx.compose.foundation.layout.Arrangement
@@ -113,6 +115,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -176,7 +179,9 @@ import com.example.update.UpdatePopupState
 import com.example.update.UpdateUiState
 import java.util.Locale
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 const val VIDEOS_HUB_VIRTUAL_TAB_ID = "__bravo_videos_hub__"
 
@@ -243,20 +248,27 @@ fun VideosHubScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     fun animateWatchSheetTo(expanded: Boolean) {
+        val target = if (expanded) 1f else 0f
         isWatchSheetExpanded = expanded
         if (!expanded) {
             isCommentsPanelOpen = false
         }
         NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         coroutineScope.launch {
-            playerExpandFraction.animateTo(
-                targetValue = if (expanded) 1f else 0f,
-                animationSpec = spring(
-                    dampingRatio = 0.86f,
-                    stiffness = Spring.StiffnessMediumLow
+            try {
+                playerExpandFraction.animateTo(
+                    targetValue = target,
+                    animationSpec = spring(
+                        dampingRatio = 0.86f,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
                 )
-            )
-            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+            } finally {
+                withContext(NonCancellable) {
+                    playerExpandFraction.snapTo(target)
+                }
+                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+            }
         }
     }
 
@@ -292,90 +304,6 @@ fun VideosHubScreen(
             selectedCategory = VideoFeedCategory.HOME
         } else if (!authState.isSignedIn && selectedCategory.isPersonalSection) {
             selectedCategory = VideoFeedCategory.ALL
-        }
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = { failedVideoId, reason ->
-            if (activeWatchItem?.videoId == failedVideoId) {
-                extractionFailureReason = reason
-                isExtractionFailedDrm = true
-                animateWatchSheetTo(true)
-            }
-        }
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
-                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume()
-                val currentPopupState = UpdateChecker.state.value.popupState
-                if (currentPopupState is UpdatePopupState.NeedInstallPermission &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    context.packageManager.canRequestPackageInstalls()
-                ) {
-                    UpdateChecker.installDownloadedApkOrPromptPermission(
-                        context = context,
-                        info = currentPopupState.info,
-                        apkFile = currentPopupState.apkFile
-                    )
-                }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            if (NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted != null) {
-                NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = null
-            }
-        }
-    }
-
-    fun loadFeed(
-        category: VideoFeedCategory = selectedCategory,
-        query: String = activeSearchQuery,
-        forceRefresh: Boolean = false
-    ) {
-        coroutineScope.launch {
-            isLoadingInitial = true
-            feedError = null
-            val result = YouTubeFeedRepository.fetchFeed(
-                category = category,
-                searchQuery = query,
-                continuationToken = null,
-                forceRefresh = forceRefresh
-            )
-            result.onSuccess { page ->
-                feedItems = page.items
-                continuationToken = page.continuationToken
-                if (page.items.isEmpty()) {
-                    feedError = "No videos found for this filter."
-                }
-            }.onFailure {
-                feedError = "Unable to load videos. Check your connection and try again."
-            }
-            isLoadingInitial = false
-        }
-    }
-
-    fun loadMorePage() {
-        val token = continuationToken
-        if (isLoadingInitial || isLoadingMore || token.isNullOrBlank()) return
-        coroutineScope.launch {
-            isLoadingMore = true
-            val result = YouTubeFeedRepository.fetchFeed(
-                category = selectedCategory,
-                searchQuery = activeSearchQuery,
-                continuationToken = token,
-                forceRefresh = false
-            )
-            result.onSuccess { page ->
-                if (page.items.isNotEmpty()) {
-                    val existingIds = feedItems.map { it.videoId }.toHashSet()
-                    val appended = page.items.filter { it.videoId !in existingIds }
-                    feedItems = feedItems + appended
-                }
-                continuationToken = page.continuationToken
-            }
-            isLoadingMore = false
         }
     }
 
@@ -423,6 +351,137 @@ fun VideosHubScreen(
                     errorMessage = "Unable to load comments right now."
                 )
             }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = { failedVideoId, reason ->
+            if (activeWatchItem?.videoId == failedVideoId) {
+                extractionFailureReason = reason
+                isExtractionFailedDrm = true
+                animateWatchSheetTo(true)
+            }
+        }
+        NativeYouTubePlayerEngine.onActiveVideoChangedListener = { nextItem, isNewVideo ->
+            val currentItem = activeWatchItem
+            if (currentItem != null) {
+                val mergedItem = if (currentItem.videoId == nextItem.videoId) {
+                    currentItem.copy(
+                        title = nextItem.title.ifBlank { currentItem.title },
+                        channelName = nextItem.channelName.ifBlank { currentItem.channelName },
+                        thumbnailUrl = nextItem.thumbnailUrl.ifBlank { currentItem.thumbnailUrl }
+                    )
+                } else {
+                    relatedVideos.firstOrNull { it.videoId == nextItem.videoId }
+                        ?: feedItems.firstOrNull { it.videoId == nextItem.videoId }
+                        ?: nextItem
+                }
+                activeWatchItem = mergedItem
+                if (isNewVideo) {
+                    isExtractionFailedDrm = false
+                    extractionFailureReason = ""
+                    loadInitialCommentsForVideo(
+                        videoId = mergedItem.videoId,
+                        sortOrder = CommentSortOrder.TOP
+                    )
+                    coroutineScope.launch {
+                        isLoadingRelated = true
+                        val fetchedRelated = YouTubeFeedRepository.fetchRelatedVideos(
+                            videoId = mergedItem.videoId,
+                            fallbackTitle = mergedItem.title,
+                            fallbackChannel = mergedItem.channelName
+                        )
+                        relatedVideos = fetchedRelated
+                        NativeYouTubePlayerEngine.updateUpNextCandidates(
+                            fetchedRelated.ifEmpty { feedItems }
+                        )
+                        isLoadingRelated = false
+                    }
+                }
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume()
+                val currentPopupState = UpdateChecker.state.value.popupState
+                if (currentPopupState is UpdatePopupState.NeedInstallPermission &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    context.packageManager.canRequestPackageInstalls()
+                ) {
+                    UpdateChecker.installDownloadedApkOrPromptPermission(
+                        context = context,
+                        info = currentPopupState.info,
+                        apkFile = currentPopupState.apkFile
+                    )
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted != null) {
+                NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = null
+            }
+            if (NativeYouTubePlayerEngine.onActiveVideoChangedListener != null) {
+                NativeYouTubePlayerEngine.onActiveVideoChangedListener = null
+            }
+        }
+    }
+
+    fun loadFeed(
+        category: VideoFeedCategory = selectedCategory,
+        query: String = activeSearchQuery,
+        forceRefresh: Boolean = false
+    ) {
+        coroutineScope.launch {
+            isLoadingInitial = true
+            feedError = null
+            val result = YouTubeFeedRepository.fetchFeed(
+                category = category,
+                searchQuery = query,
+                continuationToken = null,
+                forceRefresh = forceRefresh
+            )
+            result.onSuccess { page ->
+                feedItems = page.items
+                continuationToken = page.continuationToken
+                if (relatedVideos.isEmpty()) {
+                    NativeYouTubePlayerEngine.updateUpNextCandidates(page.items)
+                }
+                if (page.items.isEmpty()) {
+                    feedError = "No videos found for this filter."
+                }
+            }.onFailure {
+                feedError = "Unable to load videos. Check your connection and try again."
+            }
+            isLoadingInitial = false
+        }
+    }
+
+    fun loadMorePage() {
+        val token = continuationToken
+        if (isLoadingInitial || isLoadingMore || token.isNullOrBlank()) return
+        coroutineScope.launch {
+            isLoadingMore = true
+            val result = YouTubeFeedRepository.fetchFeed(
+                category = selectedCategory,
+                searchQuery = activeSearchQuery,
+                continuationToken = token,
+                forceRefresh = false
+            )
+            result.onSuccess { page ->
+                if (page.items.isNotEmpty()) {
+                    val existingIds = feedItems.map { it.videoId }.toHashSet()
+                    val appended = page.items.filter { it.videoId !in existingIds }
+                    feedItems = feedItems + appended
+                    if (relatedVideos.isEmpty()) {
+                        NativeYouTubePlayerEngine.updateUpNextCandidates(feedItems)
+                    }
+                }
+                continuationToken = page.continuationToken
+            }
+            isLoadingMore = false
         }
     }
 
@@ -566,13 +625,18 @@ fun VideosHubScreen(
             onShowStatusNotice("Starting background audio: ${item.title}")
         }
 
-        // Fetch related "Up Next" videos in parallel
+        // Fetch related "Up Next" videos in parallel and keep Up Next auto-play candidates synced
+        NativeYouTubePlayerEngine.updateUpNextCandidates(feedItems)
         coroutineScope.launch {
             isLoadingRelated = true
-            relatedVideos = YouTubeFeedRepository.fetchRelatedVideos(
+            val fetchedRelated = YouTubeFeedRepository.fetchRelatedVideos(
                 videoId = item.videoId,
                 fallbackTitle = item.title,
                 fallbackChannel = item.channelName
+            )
+            relatedVideos = fetchedRelated
+            NativeYouTubePlayerEngine.updateUpNextCandidates(
+                fetchedRelated.ifEmpty { feedItems }
             )
             isLoadingRelated = false
         }
@@ -1799,9 +1863,17 @@ private fun NativeVideoWatchOverlay(
         val maxVerticalDragPx = with(density) { miniBarTopY.toPx().coerceAtLeast(1f) }
         val dismissSlidePx = with(density) { 72.dp.toPx() }
 
+        val currentIsFullscreen by rememberUpdatedState(playerState.isFullscreen)
+        val currentIsExpanded by rememberUpdatedState(isExpanded)
+        val currentMaxVerticalDragPx by rememberUpdatedState(maxVerticalDragPx.coerceAtLeast(1f))
+        val currentOnMinimize by rememberUpdatedState(onMinimizeToMiniPlayer)
+        val currentOnExpand by rememberUpdatedState(onExpandFromMiniPlayer)
+
         fun handleVerticalDragDelta(deltaPx: Float) {
-            if (playerState.isFullscreen) return
-            val deltaFraction = -deltaPx / maxVerticalDragPx
+            if (currentIsFullscreen) return
+            val safeRangePx = currentMaxVerticalDragPx.coerceAtLeast(1f)
+            val deltaFraction = -deltaPx / safeRangePx
+            if (!deltaFraction.isFinite()) return
             val nextFraction = (playerExpandFraction.value + deltaFraction).coerceIn(0f, 1f)
             coroutineScope.launch {
                 playerExpandFraction.snapTo(nextFraction)
@@ -1810,48 +1882,61 @@ private fun NativeVideoWatchOverlay(
         }
 
         fun handleVerticalDragEnd(velocityPxPerSec: Float) {
-            if (playerState.isFullscreen) return
-            val currentFraction = playerExpandFraction.value
-            val shouldMinimize = if (isExpanded) {
-                velocityPxPerSec > 480f || currentFraction < 0.72f
+            if (currentIsFullscreen) return
+            val safeVelocity = if (velocityPxPerSec.isFinite()) velocityPxPerSec else 0f
+            val currentFraction = playerExpandFraction.value.coerceIn(0f, 1f)
+            val shouldMinimize = if (currentIsExpanded) {
+                safeVelocity > 480f || currentFraction < 0.72f
             } else {
-                !(velocityPxPerSec < -420f || currentFraction > 0.28f)
+                !(safeVelocity < -420f || currentFraction > 0.28f)
             }
             if (shouldMinimize) {
-                onMinimizeToMiniPlayer()
+                currentOnMinimize()
             } else {
-                onExpandFromMiniPlayer()
+                currentOnExpand()
             }
         }
 
-        val headerSwipeModifier = if (!playerState.isFullscreen) {
-            Modifier.pointerInput(playerState.isFullscreen, isExpanded) {
-                var lastDragTimeMs = 0L
-                var estimatedVelocityY = 0f
+        val headerSwipeModifier = Modifier.pointerInput(Unit) {
+            val velocityTracker = VelocityTracker()
+            var isDragging = false
+            var lastVelocityY = 0f
+            try {
                 detectVerticalDragGestures(
                     onDragStart = {
-                        lastDragTimeMs = System.currentTimeMillis()
-                        estimatedVelocityY = 0f
+                        if (!currentIsFullscreen) {
+                            velocityTracker.resetTracking()
+                            isDragging = true
+                            lastVelocityY = 0f
+                        }
                     },
                     onVerticalDrag = { change, dragAmount ->
-                        change.consume()
-                        val now = System.currentTimeMillis()
-                        val dt = (now - lastDragTimeMs).coerceAtLeast(1L)
-                        val instantVel = (dragAmount / dt.toFloat()) * 1000f
-                        estimatedVelocityY = estimatedVelocityY * 0.45f + instantVel * 0.55f
-                        lastDragTimeMs = now
-                        handleVerticalDragDelta(dragAmount)
+                        if (!currentIsFullscreen && isDragging) {
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            handleVerticalDragDelta(dragAmount)
+                        }
                     },
                     onDragEnd = {
-                        handleVerticalDragEnd(estimatedVelocityY)
+                        if (isDragging) {
+                            isDragging = false
+                            lastVelocityY = velocityTracker.calculateVelocity().y
+                            handleVerticalDragEnd(lastVelocityY)
+                        }
                     },
                     onDragCancel = {
-                        handleVerticalDragEnd(0f)
+                        if (isDragging) {
+                            isDragging = false
+                            handleVerticalDragEnd(0f)
+                        }
                     }
                 )
+            } finally {
+                if (isDragging) {
+                    isDragging = false
+                    handleVerticalDragEnd(lastVelocityY)
+                }
             }
-        } else {
-            Modifier
         }
 
         // Layer 0 (Watch Backdrop + Watch Content Below Player):
@@ -2154,164 +2239,44 @@ private fun NativeVideoWatchOverlay(
             }
         }
 
-        // Layer 1 (Docked Mini-Player Bar Container & Crossfaded Metadata):
-        // Smoothly crossfades in as playerExpandFraction approaches 0f and fades out as it expands toward 1f.
-        if (!playerState.isFullscreen && expandFraction < 0.98f) {
-            val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
-            val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
-            val miniMetadataAlpha = (((miniProgress - 0.18f) / 0.82f) * (1f - dismissProgress)).coerceIn(0f, 1f)
-            val currentCardX = lerp(0.dp, miniBarHorizontalMargin, miniProgress)
-            val currentCardY = lerp(0.dp, miniBarTopY, miniProgress)
-            val currentCardWidth = lerp(containerWidth, containerWidth - (miniBarHorizontalMargin * 2), miniProgress)
-            val currentCardHeight = lerp(expandedPlayerHeight, miniBarHeight, miniProgress)
-            val currentCardCorner = lerp(0.dp, 14.dp, miniProgress)
-
-            Surface(
-                shape = RoundedCornerShape(currentCardCorner),
-                color = colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, colorScheme.outline),
-                shadowElevation = 12.dp,
-                modifier = Modifier
-                    .offset(x = currentCardX, y = currentCardY)
-                    .size(width = currentCardWidth, height = currentCardHeight)
-                    .graphicsLayer {
-                        alpha = miniCardAlpha
-                        translationY = dismissProgress * dismissSlidePx
-                    }
-                    .clip(RoundedCornerShape(currentCardCorner))
-                    .then(headerSwipeModifier)
-                    .clickable(enabled = expandFraction < 0.5f) {
-                        onExpandFromMiniPlayer()
-                    }
-                    .testTag("videos_mini_player_bar")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(
-                            start = miniPlayerVideoWidth + 10.dp,
-                            end = 10.dp,
-                            top = 6.dp,
-                            bottom = 6.dp
-                        )
-                        .graphicsLayer { alpha = miniMetadataAlpha }
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.title,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp
-                            ),
-                            color = colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (playerState.isAudioOnlyMode) {
-                                "${item.channelName} • Background Audio"
-                            } else {
-                                item.channelName
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (playerState.isAudioOnlyMode) {
-                                colorScheme.primary
-                            } else {
-                                colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(10.dp))
-
-                    // Compact 32.dp Circular Play/Pause & Close Buttons with 8.dp separation
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val isBuffering = playerState.isBuffering || playerState.isExtracting
-                        if (isBuffering) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    color = colorScheme.primary,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        } else {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(colorScheme.surfaceVariant)
-                                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                                    .clickable {
-                                        NativeYouTubePlayerEngine.togglePlayPause()
-                                    }
-                                    .testTag("mini_player_play_pause_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                    tint = colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(colorScheme.surfaceVariant)
-                                .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                                .clickable(onClick = onClosePlayer)
-                                .testTag("mini_player_close_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close mini-player",
-                                tint = colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Layer 2 (Permanent Player Container): Direct child of the root BoxWithConstraints — never detaches,
-        // never hits 0x0, and smoothly interpolates between Fullscreen, Expanded 16:9 top player (1f),
-        // and the left 16:9 video window of the docked Mini-Player bar (0f)!
+        // Layer 1 (Permanent Player Container): Direct child of the root BoxWithConstraints — never detaches,
+        // NEVER resizes its layout bounds on drag frames (eliminating WebView onSizeChanged/surface churn and stutter),
+        // and smoothly transforms on the GPU via graphicsLayer with TransformOrigin(0f, 0f).
         val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
-        val playerOffsetX = lerp(0.dp, miniBarHorizontalMargin, miniProgress)
-        val playerOffsetY = lerp(0.dp, miniBarTopY, miniProgress)
-        val playerWidth = lerp(containerWidth, miniPlayerVideoWidth, miniProgress)
-        val playerHeight = lerp(expandedPlayerHeight, miniPlayerVideoHeight, miniProgress)
+        val containerWidthPx = with(density) { containerWidth.toPx().coerceAtLeast(1f) }
+        val expandedPlayerHeightPx = with(density) { expandedPlayerHeight.toPx().coerceAtLeast(1f) }
+        val miniVideoWidthPx = with(density) { miniPlayerVideoWidth.toPx().coerceAtLeast(1f) }
+        val miniVideoHeightPx = with(density) { miniPlayerVideoHeight.toPx().coerceAtLeast(1f) }
+        val miniOffsetXPx = with(density) { miniBarHorizontalMargin.toPx() }
+        val miniOffsetYPx = with(density) { miniBarTopY.toPx() }
+
+        val targetScaleX = (miniVideoWidthPx / containerWidthPx).coerceIn(0.05f, 1f)
+        val targetScaleY = (miniVideoHeightPx / expandedPlayerHeightPx).coerceIn(0.05f, 1f)
+        val currentScaleX = 1f + (targetScaleX - 1f) * miniProgress
+        val currentScaleY = 1f + (targetScaleY - 1f) * miniProgress
+        val currentTranslationX = miniOffsetXPx * miniProgress
+        val currentTranslationY = (miniOffsetYPx * miniProgress) + (dismissProgress * dismissSlidePx)
         val playerCornerRadius = lerp(0.dp, 14.dp, miniProgress)
 
         val playerBoxModifier = if (playerState.isFullscreen) {
             Modifier
                 .fillMaxSize()
-                .background(Color.Black)
+                .background(Color(0xFF0B0E14))
         } else {
             Modifier
-                .offset(x = playerOffsetX, y = playerOffsetY)
-                .size(width = playerWidth, height = playerHeight)
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
                 .graphicsLayer {
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    scaleX = currentScaleX
+                    scaleY = currentScaleY
+                    translationX = currentTranslationX
+                    translationY = currentTranslationY
                     alpha = (1f - dismissProgress).coerceIn(0f, 1f)
-                    translationY = dismissProgress * dismissSlidePx
+                    shape = RoundedCornerShape(playerCornerRadius)
+                    clip = true
                 }
-                .clip(RoundedCornerShape(playerCornerRadius))
-                .background(Color.Black)
+                .background(Color(0xFF0B0E14))
         }
 
         Box(
@@ -2336,6 +2301,197 @@ private fun NativeVideoWatchOverlay(
                     onExpandFromMiniPlayer()
                 }
             )
+        }
+
+        // Layer 2 (Docked Mini-Player Bar Container, Dark-Backed 16:9 Thumbnail Slot & Crossfaded Metadata):
+        // Smoothly crossfades in as playerExpandFraction approaches 0f and fades out as it expands toward 1f.
+        // Because the left 112.dp x 64.dp slot renders a dark-backed (#0B0E14) thumbnail + fallback icon,
+        // the minimized mini-player NEVER displays a white blank box.
+        if (!playerState.isFullscreen && expandFraction < 0.98f) {
+            val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
+            val miniMetadataAlpha = (((miniProgress - 0.18f) / 0.82f) * (1f - dismissProgress)).coerceIn(0f, 1f)
+            val currentCardX = lerp(0.dp, miniBarHorizontalMargin, miniProgress)
+            val currentCardY = lerp(0.dp, miniBarTopY, miniProgress)
+            val currentCardWidth = lerp(containerWidth, containerWidth - (miniBarHorizontalMargin * 2), miniProgress)
+            val currentCardHeight = lerp(expandedPlayerHeight, miniBarHeight, miniProgress)
+            val currentCardCorner = lerp(0.dp, 14.dp, miniProgress)
+            val resolvedMiniThumbUrl = item.thumbnailUrl.ifBlank {
+                if (item.videoId.isNotBlank()) "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" else ""
+            }
+
+            Surface(
+                shape = RoundedCornerShape(currentCardCorner),
+                color = colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, colorScheme.outline),
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .offset(x = currentCardX, y = currentCardY)
+                    .size(width = currentCardWidth, height = currentCardHeight)
+                    .graphicsLayer {
+                        alpha = miniCardAlpha
+                        translationY = dismissProgress * dismissSlidePx
+                    }
+                    .clip(RoundedCornerShape(currentCardCorner))
+                    .then(headerSwipeModifier)
+                    .clickable(enabled = expandFraction < 0.5f) {
+                        onExpandFromMiniPlayer()
+                    }
+                    .testTag("videos_mini_player_bar")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(end = 10.dp)
+                ) {
+                    // Left 16:9 Mini-Player Slot (112.dp x 64.dp):
+                    // Solid Obsidian #0B0E14 background with fallback icon + Coil AsyncImage thumbnail
+                    // so there is NEVER a white blank box on the mini-player.
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(width = miniPlayerVideoWidth, height = miniPlayerVideoHeight)
+                            .background(Color(0xFF0B0E14))
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isAudioOnlyMode) {
+                                Icons.Rounded.Headphones
+                            } else {
+                                Icons.Rounded.PlayArrow
+                            },
+                            contentDescription = null,
+                            tint = Color(0xFFE60000).copy(alpha = 0.75f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                        if (resolvedMiniThumbUrl.isNotBlank()) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(resolvedMiniThumbUrl)
+                                    .crossfade(true)
+                                    .allowHardware(false)
+                                    .build(),
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        if (playerState.isAudioOnlyMode) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xCC0B0E14))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Background Audio Active",
+                                    tint = colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .padding(vertical = 6.dp)
+                            .graphicsLayer { alpha = miniMetadataAlpha }
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp
+                                ),
+                                color = colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (playerState.isAudioOnlyMode) {
+                                    "${item.channelName} • Background Audio"
+                                } else {
+                                    item.channelName
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (playerState.isAudioOnlyMode) {
+                                    colorScheme.primary
+                                } else {
+                                    colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        // Compact 32.dp Circular Play/Pause & Close Buttons with 8.dp separation
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val isBuffering = playerState.isBuffering || playerState.isExtracting
+                            if (isBuffering) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = colorScheme.primary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(colorScheme.surfaceVariant)
+                                        .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                        .clickable {
+                                            NativeYouTubePlayerEngine.togglePlayPause()
+                                        }
+                                        .testTag("mini_player_play_pause_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                        tint = colorScheme.onSurface,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(colorScheme.surfaceVariant)
+                                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                    .clickable(onClick = onClosePlayer)
+                                    .testTag("mini_player_close_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close mini-player",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

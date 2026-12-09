@@ -93,8 +93,12 @@ class MainActivity : FragmentActivity() {
                 MediaPlaybackService.startOrUpdate(
                     context = applicationContext,
                     tabId = nativeState.activeTabId.orEmpty(),
-                    title = "${nativeState.stream.title} • ${nativeState.stream.author}",
-                    isPlaying = true
+                    title = nativeState.stream.title,
+                    isPlaying = true,
+                    author = nativeState.stream.author,
+                    thumbnailUrl = nativeState.stream.thumbnailUrl.ifBlank {
+                        "https://i.ytimg.com/vi/${nativeState.stream.videoId}/hqdefault.jpg"
+                    }
                 )
             } else {
                 MediaPlaybackService.stop(applicationContext)

@@ -8,11 +8,26 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /**
  * Foreground Media Playback Service (`FOREGROUND_SERVICE_MEDIA_PLAYBACK`) that keeps
@@ -22,17 +37,26 @@ import androidx.core.content.ContextCompat
  *   WebView media session owns Android AudioFocus exclusively and never receives a focus-steal pause.
  * - Never dispatches `onPause()` back into the WebView when updating notification state, rebinding
  *   on `ON_RESUME`, or toggling fullscreen; play/pause/stop callbacks fire ONLY when the user
- *   physically taps the notification action buttons (`EXTRA_EXPLICIT_USER_ACTION == true`).
+ *   physically taps the notification action buttons (`EXTRA_EXPLICIT_USER_ACTION == true`) or
+ *   system `MediaSession` transport controls.
+ * - Safely syncs system `MediaSession` metadata (`MediaMetadata`) and notification large-icon
+ *   artwork on background video transitions with full null and exception guards.
  */
 open class MediaPlaybackService : Service() {
 
     private var isForegroundStarted: Boolean = false
+    private var mediaSession: MediaSession? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var artworkFetchJob: Job? = null
+    private var currentArtworkUrl: String = ""
+    private var currentArtworkBitmap: Bitmap? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        ensureMediaSession()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -60,14 +84,46 @@ open class MediaPlaybackService : Service() {
                 val title = intent?.getStringExtra(EXTRA_MEDIA_TITLE)
                     ?.takeIf { it.isNotBlank() }
                     ?: "Background Media"
+                val author = intent?.getStringExtra(EXTRA_MEDIA_AUTHOR)
+                    ?.trim()
+                    .orEmpty()
+                val thumbnailUrl = intent?.getStringExtra(EXTRA_THUMBNAIL_URL)
+                    ?.trim()
+                    .orEmpty()
                 val isPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, true) ?: true
-                val notification = buildMediaNotification(tabId, title, isPlaying)
-                if (!isForegroundStarted) {
-                    startForegroundCompat(notification)
-                    isForegroundStarted = true
-                } else {
-                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    manager?.notify(NOTIFICATION_ID, notification)
+
+                if (thumbnailUrl.isEmpty() || thumbnailUrl != currentArtworkUrl) {
+                    if (thumbnailUrl.isEmpty()) {
+                        currentArtworkUrl = ""
+                        currentArtworkBitmap = null
+                    }
+                }
+
+                updateMediaSessionMetadataAndState(
+                    tabId = tabId,
+                    title = title,
+                    author = author,
+                    isPlaying = isPlaying,
+                    artwork = currentArtworkBitmap
+                )
+
+                val notification = buildMediaNotification(
+                    tabId = tabId,
+                    title = title,
+                    author = author,
+                    isPlaying = isPlaying,
+                    artwork = currentArtworkBitmap
+                )
+                postOrUpdateForegroundNotification(notification)
+
+                if (thumbnailUrl.isNotBlank() && (thumbnailUrl != currentArtworkUrl || currentArtworkBitmap == null)) {
+                    fetchArtworkAsync(
+                        tabId = tabId,
+                        title = title,
+                        author = author,
+                        isPlaying = isPlaying,
+                        thumbnailUrl = thumbnailUrl
+                    )
                 }
             }
         }
@@ -76,12 +132,167 @@ open class MediaPlaybackService : Service() {
 
     override fun onDestroy() {
         isForegroundStarted = false
+        artworkFetchJob?.cancel()
+        serviceScope.cancel()
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
+        currentArtworkBitmap = null
+        currentArtworkUrl = ""
         resetStaticState()
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    private fun ensureMediaSession() {
+        if (mediaSession != null) return
         runCatching {
+            val session = MediaSession(this, "VidTubeMediaPlaybackSession")
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    onTogglePlayPauseCallback?.invoke(lastTabId)
+                }
+
+                override fun onPause() {
+                    onTogglePlayPauseCallback?.invoke(lastTabId)
+                }
+
+                override fun onStop() {
+                    onStopMediaCallback?.invoke(lastTabId)
+                    stopForegroundCompat()
+                    stopSelf()
+                    resetStaticState()
+                }
+            })
+            session.isActive = true
+            mediaSession = session
+        }
+    }
+
+    private fun updateMediaSessionMetadataAndState(
+        tabId: String,
+        title: String,
+        author: String,
+        isPlaying: Boolean,
+        artwork: Bitmap?
+    ) {
+        runCatching {
+            ensureMediaSession()
+            val session = mediaSession ?: return@runCatching
+            val brandLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) "VidTube" else "Bravo"
+            val resolvedArtist = author.ifBlank { brandLabel }
+
+            val metadataBuilder = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, resolvedArtist)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, resolvedArtist)
+
+            val safeBitmap = artwork?.takeIf { !it.isRecycled }
+            if (safeBitmap != null) {
+                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, safeBitmap)
+                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, safeBitmap)
+            }
+            session.setMetadata(metadataBuilder.build())
+
+            val playbackState = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or
+                        PlaybackState.ACTION_STOP
+                )
+                .setState(
+                    if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    if (isPlaying) 1.0f else 0.0f
+                )
+                .build()
+            session.setPlaybackState(playbackState)
+            session.isActive = true
+        }
+    }
+
+    private fun fetchArtworkAsync(
+        tabId: String,
+        title: String,
+        author: String,
+        isPlaying: Boolean,
+        thumbnailUrl: String
+    ) {
+        currentArtworkUrl = thumbnailUrl
+        artworkFetchJob?.cancel()
+        artworkFetchJob = serviceScope.launch {
+            val loadedBitmap = withContext(Dispatchers.IO) {
+                runCatching {
+                    val request = Request.Builder()
+                        .url(thumbnailUrl)
+                        .get()
+                        .build()
+                    artworkHttpClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val bytes = response.body?.bytes() ?: return@use null
+                        if (bytes.isEmpty()) return@use null
+                        val options = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                            ?: return@use null
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            decoded.config == Bitmap.Config.HARDWARE
+                        ) {
+                            decoded.copy(Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            decoded
+                        }
+                    }
+                }.getOrNull()
+            }
+
+            if (loadedBitmap != null && !loadedBitmap.isRecycled && currentArtworkUrl == thumbnailUrl) {
+                currentArtworkBitmap = loadedBitmap
+                val activeTitle = lastTitle.ifBlank { title }
+                val activeAuthor = lastAuthor.ifBlank { author }
+                val activePlaying = lastPlayingState
+                updateMediaSessionMetadataAndState(
+                    tabId = tabId,
+                    title = activeTitle,
+                    author = activeAuthor,
+                    isPlaying = activePlaying,
+                    artwork = loadedBitmap
+                )
+                val updatedNotification = buildMediaNotification(
+                    tabId = tabId,
+                    title = activeTitle,
+                    author = activeAuthor,
+                    isPlaying = activePlaying,
+                    artwork = loadedBitmap
+                )
+                runCatching {
+                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    manager?.notify(NOTIFICATION_ID, updatedNotification)
+                }
+            }
+        }
+    }
+
+    private fun postOrUpdateForegroundNotification(notification: Notification) {
+        if (!isForegroundStarted) {
+            val started = startForegroundCompat(notification)
+            if (started) {
+                isForegroundStarted = true
+                return
+            }
+        }
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        return runCatching {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             } else {
@@ -93,7 +304,8 @@ open class MediaPlaybackService : Service() {
                 notification,
                 fgsType
             )
-        }
+            true
+        }.getOrDefault(false)
     }
 
     private fun stopForegroundCompat() {
@@ -105,7 +317,9 @@ open class MediaPlaybackService : Service() {
     private fun buildMediaNotification(
         tabId: String,
         title: String,
-        isPlaying: Boolean
+        author: String,
+        isPlaying: Boolean,
+        artwork: Bitmap?
     ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             setPackage(packageName)
@@ -151,12 +365,18 @@ open class MediaPlaybackService : Service() {
             android.R.drawable.ic_media_play
         }
         val brandLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) "VidTube" else "Bravo"
+        val statusText = when {
+            author.isNotBlank() && isPlaying -> "$author • Playing in background"
+            author.isNotBlank() -> "$author • Paused"
+            isPlaying -> "Playing in background • $brandLabel"
+            else -> "Paused • $brandLabel"
+        }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setSubText(brandLabel)
             .setContentTitle(title)
-            .setContentText(if (isPlaying) "Playing in background • $brandLabel" else "Paused • $brandLabel")
+            .setContentText(statusText)
             .setContentIntent(contentPendingIntent)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
@@ -164,7 +384,13 @@ open class MediaPlaybackService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(playPauseIcon, playPauseLabel, togglePendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
-            .build()
+
+        val safeArtwork = artwork?.takeIf { !it.isRecycled }
+        if (safeArtwork != null) {
+            runCatching { builder.setLargeIcon(safeArtwork) }
+        }
+
+        return builder.build()
     }
 
     private fun ensureNotificationChannel() {
@@ -196,8 +422,18 @@ open class MediaPlaybackService : Service() {
 
         private const val EXTRA_TAB_ID = "extra_tab_id"
         private const val EXTRA_MEDIA_TITLE = "extra_media_title"
+        private const val EXTRA_MEDIA_AUTHOR = "extra_media_author"
+        private const val EXTRA_THUMBNAIL_URL = "extra_thumbnail_url"
         private const val EXTRA_IS_PLAYING = "extra_is_playing"
         private const val EXTRA_EXPLICIT_USER_ACTION = "extra_explicit_user_action"
+
+        private val artworkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+        }
 
         @Volatile
         var onTogglePlayPauseCallback: ((tabId: String) -> Unit)? = null
@@ -215,12 +451,20 @@ open class MediaPlaybackService : Service() {
         private var lastTitle: String = ""
 
         @Volatile
+        private var lastAuthor: String = ""
+
+        @Volatile
+        private var lastThumbnailUrl: String = ""
+
+        @Volatile
         private var lastPlayingState: Boolean = false
 
         private fun resetStaticState() {
             isServiceRunning = false
             lastTabId = ""
             lastTitle = ""
+            lastAuthor = ""
+            lastThumbnailUrl = ""
             lastPlayingState = false
         }
 
@@ -228,11 +472,19 @@ open class MediaPlaybackService : Service() {
             context: Context,
             tabId: String,
             title: String,
-            isPlaying: Boolean
+            isPlaying: Boolean,
+            author: String = "",
+            thumbnailUrl: String = ""
         ) {
+            val cleanTitle = title.trim().ifBlank { "Background Media" }
+            val cleanAuthor = author.trim()
+            val cleanThumb = thumbnailUrl.trim()
+
             if (isServiceRunning &&
                 lastTabId == tabId &&
-                lastTitle == title &&
+                lastTitle == cleanTitle &&
+                lastAuthor == cleanAuthor &&
+                lastThumbnailUrl == cleanThumb &&
                 lastPlayingState == isPlaying
             ) {
                 return
@@ -242,17 +494,35 @@ open class MediaPlaybackService : Service() {
                 val intent = Intent(appContext, MediaPlaybackService::class.java).apply {
                     action = ACTION_START_OR_UPDATE
                     putExtra(EXTRA_TAB_ID, tabId)
-                    putExtra(EXTRA_MEDIA_TITLE, title)
+                    putExtra(EXTRA_MEDIA_TITLE, cleanTitle)
+                    putExtra(EXTRA_MEDIA_AUTHOR, cleanAuthor)
+                    putExtra(EXTRA_THUMBNAIL_URL, cleanThumb)
                     putExtra(EXTRA_IS_PLAYING, isPlaying)
                 }
                 if (!isServiceRunning) {
-                    ContextCompat.startForegroundService(appContext, intent)
+                    runCatching {
+                        ContextCompat.startForegroundService(appContext, intent)
+                        isServiceRunning = true
+                    }.onFailure {
+                        // Fallback if Android 12+ blocks foreground start while already backgrounded
+                        runCatching {
+                            appContext.startService(intent)
+                            isServiceRunning = true
+                        }
+                    }
                 } else {
-                    appContext.startService(intent)
+                    runCatching {
+                        appContext.startService(intent)
+                    }.onFailure {
+                        runCatching {
+                            ContextCompat.startForegroundService(appContext, intent)
+                        }
+                    }
                 }
-                isServiceRunning = true
                 lastTabId = tabId
-                lastTitle = title
+                lastTitle = cleanTitle
+                lastAuthor = cleanAuthor
+                lastThumbnailUrl = cleanThumb
                 lastPlayingState = isPlaying
             }
         }
