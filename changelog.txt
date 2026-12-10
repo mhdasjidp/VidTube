@@ -1,2 +1,3 @@
-- Fixed default 360p selection acting like Auto on startup by automatically applying the manual quality lock on video load
-- Synced default and saved video quality preferences cleanly between the player UI and YouTube stream engine
+- Moved Quality, Subtitles, and Speed controls to the top-right player bar to eliminate accidental progress bar touches
+- Replaced the oversized slider with a sleek custom precision seekbar featuring a live scrub preview bubble
+- Added strict touch isolation and a 250ms accidental-seek guard around player buttons and menus

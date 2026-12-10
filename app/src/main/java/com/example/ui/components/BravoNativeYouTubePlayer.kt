@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -26,6 +27,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -35,8 +37,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.input.pointer.pointerInput
@@ -49,6 +54,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -84,8 +90,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -93,6 +97,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,15 +107,21 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -3665,7 +3676,18 @@ fun BravoNativeYouTubePlayer(
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragPosition by remember { mutableFloatStateOf(0f) }
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastControlInteractionMs by remember { mutableLongStateOf(0L) }
     var wasFullscreen by remember { mutableStateOf(playerState.isFullscreen) }
+
+    val markControlInteraction = {
+        lastControlInteractionMs = SystemClock.uptimeMillis()
+        lastInteractionTick = System.currentTimeMillis()
+    }
+
+    LaunchedEffect(activeInTreeMenu) {
+        lastControlInteractionMs = SystemClock.uptimeMillis()
+        lastInteractionTick = System.currentTimeMillis()
+    }
 
     // True Immersive Fullscreen: hide status bar, navigation bar & cutout offset without pause/play side effects
     DisposableEffect(playerState.isFullscreen) {
@@ -3716,6 +3738,7 @@ fun BravoNativeYouTubePlayer(
 
     // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
     BackHandler(enabled = playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE) {
+        markControlInteraction()
         if (activeInTreeMenu != InTreePlayerMenu.NONE) {
             activeInTreeMenu = InTreePlayerMenu.NONE
         } else {
@@ -3868,8 +3891,9 @@ fun BravoNativeYouTubePlayer(
             }
         }
 
-        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen, uses pointerInput(Unit) + rememberUpdatedState + try/finally)
+        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen or while scrubbing the seekbar)
         val currentIsFullscreen by rememberUpdatedState(playerState.isFullscreen)
+        val currentIsDraggingSlider by rememberUpdatedState(isDraggingSlider)
         val currentIsCompactMiniMode by rememberUpdatedState(isCompactMiniMode)
         val currentDragDeltaCallback by rememberUpdatedState(onPortraitVerticalDragDelta)
         val currentDragEndCallback by rememberUpdatedState(onPortraitVerticalDragEnd)
@@ -3882,14 +3906,18 @@ fun BravoNativeYouTubePlayer(
             try {
                 detectVerticalDragGestures(
                     onDragStart = {
-                        if (currentIsFullscreen || currentDragDeltaCallback == null) return@detectVerticalDragGestures
+                        if (currentIsFullscreen || currentIsDraggingSlider || currentDragDeltaCallback == null) {
+                            return@detectVerticalDragGestures
+                        }
                         velocityTracker.resetTracking()
                         isDraggingNow = true
                         lastVelocityY = 0f
                     },
                     onVerticalDrag = { change, dragAmount ->
                         val deltaCb = currentDragDeltaCallback
-                        if (currentIsFullscreen || deltaCb == null) return@detectVerticalDragGestures
+                        if (currentIsFullscreen || currentIsDraggingSlider || deltaCb == null) {
+                            return@detectVerticalDragGestures
+                        }
                         isDraggingNow = true
                         change.consume()
                         velocityTracker.addPosition(change.uptimeMillis, change.position)
@@ -3940,6 +3968,7 @@ fun BravoNativeYouTubePlayer(
                     if (currentIsCompactMiniMode) {
                         currentMiniTapCallback?.invoke()
                     } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+                        markControlInteraction()
                         activeInTreeMenu = InTreePlayerMenu.NONE
                     } else {
                         controlsVisible = !controlsVisible
@@ -3955,6 +3984,7 @@ fun BravoNativeYouTubePlayer(
         val playerPillActiveEmerald = Color(0xFF10B981)
         val playerPillActiveBlue = Color(0xFF3B82F6)
         val playerTrackActive = Color(0xFF34D399)
+        val playerTrackBuffered = Color.White.copy(alpha = 0.42f)
         val playerTrackInactive = Color.White.copy(alpha = 0.28f)
         val playerPanelSurface = Color(0xEE11161F)
         val playerPanelChipUnselected = Color(0xFF1E2636)
@@ -3990,24 +4020,33 @@ fun BravoNativeYouTubePlayer(
                         indication = null
                     ) {
                         if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+                            markControlInteraction()
                             activeInTreeMenu = InTreePlayerMenu.NONE
                         } else {
                             controlsVisible = false
                         }
                     }
             ) {
-                // Top Bar: Ad-Free Shield Badge + Video Title + "Web Player" fallback pill
+                // Top Control Row:
+                // Left: Compact AD-FREE pill + single-line ellipsized video title ONLY in Landscape Fullscreen
+                // Right: CC (Subtitles), Quality (360p / 1080p / Max), Speed (1x), and compact Web Player pill
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
+                        modifier = if (playerState.isFullscreen) {
+                            Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        } else {
+                            Modifier.padding(end = 6.dp)
+                        }
                     ) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -4022,61 +4061,229 @@ fun BravoNativeYouTubePlayer(
                                     fontSize = 9.sp
                                 ),
                                 color = Color.White,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = playerState.stream?.title ?: "Loading video…",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (playerState.isFullscreen) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = playerState.stream?.title ?: "Loading video…",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    // Compact "Web Player" fallback pill (dark translucent frosted fill + 1dp subtle white border + crisp white text/icon)
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = playerPillFill,
-                        border = BorderStroke(1.dp, playerPillBorder),
-                        modifier = Modifier
-                            .clickable {
-                                val vid = playerState.videoId.orEmpty()
-                                NativeYouTubePlayerEngine.setFullscreen(false)
-                                NativeYouTubePlayerEngine.releaseOrHideForTab(tabId)
-                                if (vid.isNotBlank()) {
-                                    onSwitchToWebPlayer(vid)
-                                }
-                            }
-                            .testTag("native_yt_web_fallback_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        // CC (Subtitles) Toggle Pill — OFF by default
+                        val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
+                            border = BorderStroke(
+                                1.dp,
+                                if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    if (!playerState.captionsEnabled &&
+                                        playerState.isVideoReadyForDisplay &&
+                                        playerState.availableCaptionTracks.isEmpty()
+                                    ) {
+                                        activeInTreeMenu = if (subtitlesMenuOpen) {
+                                            InTreePlayerMenu.NONE
+                                        } else {
+                                            InTreePlayerMenu.SUBTITLES
+                                        }
+                                    }
+                                    NativeYouTubePlayerEngine.toggleCaptions()
+                                }
+                                .testTag("native_yt_cc_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Language,
-                                contentDescription = "Switch to Web Player",
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Web Player",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 10.sp
-                                ),
-                                color = Color.White
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (playerState.captionsEnabled) {
+                                        Icons.Rounded.ClosedCaption
+                                    } else {
+                                        Icons.Rounded.ClosedCaptionDisabled
+                                    },
+                                    contentDescription = if (playerState.captionsEnabled) "Disable Subtitles" else "Enable Subtitles",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                val activeLang = playerState.activeCaptionLanguageCode
+                                val ccPillLabel = if (playerState.captionsEnabled && !activeLang.isNullOrBlank()) {
+                                    "CC•${activeLang.uppercase()}"
+                                } else {
+                                    "CC"
+                                }
+                                Text(
+                                    text = ccPillLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
+                        val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (qualityMenuOpen) playerPillActiveEmerald else playerPillFill,
+                            border = BorderStroke(
+                                1.dp,
+                                if (qualityMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    activeInTreeMenu = if (qualityMenuOpen) {
+                                        InTreePlayerMenu.NONE
+                                    } else {
+                                        InTreePlayerMenu.QUALITY
+                                    }
+                                }
+                                .testTag("native_yt_quality_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.HighQuality,
+                                    contentDescription = "Stream Quality",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = playerState.resolvedQualityBadge,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // Playback Speed Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
+                        val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (speedMenuOpen) playerPillActiveBlue else playerPillFill,
+                            border = BorderStroke(
+                                1.dp,
+                                if (speedMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    activeInTreeMenu = if (speedMenuOpen) {
+                                        InTreePlayerMenu.NONE
+                                    } else {
+                                        InTreePlayerMenu.SPEED
+                                    }
+                                }
+                                .testTag("native_yt_speed_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Speed,
+                                    contentDescription = "Playback Speed",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                val speedLabel = if (playerState.playbackSpeed % 1f == 0f) {
+                                    "${playerState.playbackSpeed.toInt()}x"
+                                } else {
+                                    "${playerState.playbackSpeed}x"
+                                }
+                                Text(
+                                    text = speedLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // Compact "Web Player" fallback pill
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = playerPillFill,
+                            border = BorderStroke(1.dp, playerPillBorder),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    val vid = playerState.videoId.orEmpty()
+                                    NativeYouTubePlayerEngine.setFullscreen(false)
+                                    NativeYouTubePlayerEngine.releaseOrHideForTab(tabId)
+                                    if (vid.isNotBlank()) {
+                                        onSwitchToWebPlayer(vid)
+                                    }
+                                }
+                                .testTag("native_yt_web_fallback_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = "Switch to Web Player",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (playerState.isFullscreen) "Web Player" else "Web",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
 
-                // Center Row: -10s Rewind, Large Play/Pause Toggle, +10s Forward
+                // Center Control Row: -10s Rewind, Large Play/Pause Toggle, +10s Forward
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(28.dp),
@@ -4090,7 +4297,7 @@ fun BravoNativeYouTubePlayer(
                             .size(44.dp)
                             .clip(CircleShape)
                             .clickable {
-                                lastInteractionTick = System.currentTimeMillis()
+                                markControlInteraction()
                                 NativeYouTubePlayerEngine.seekByDeltaMs(-10_000L)
                             }
                             .testTag("native_yt_rewind_10")
@@ -4113,7 +4320,7 @@ fun BravoNativeYouTubePlayer(
                             .size(56.dp)
                             .clip(CircleShape)
                             .clickable {
-                                lastInteractionTick = System.currentTimeMillis()
+                                markControlInteraction()
                                 NativeYouTubePlayerEngine.togglePlayPause()
                             }
                             .testTag("native_yt_play_pause")
@@ -4136,7 +4343,7 @@ fun BravoNativeYouTubePlayer(
                             .size(44.dp)
                             .clip(CircleShape)
                             .clickable {
-                                lastInteractionTick = System.currentTimeMillis()
+                                markControlInteraction()
                                 NativeYouTubePlayerEngine.seekByDeltaMs(10_000L)
                             }
                             .testTag("native_yt_forward_10")
@@ -4152,7 +4359,10 @@ fun BravoNativeYouTubePlayer(
                     }
                 }
 
-                // Bottom Bar: Interactive Seek Slider + Live Time (MM:SS / MM:SS) + Mute + CC + Quality (360p) + Speed + Fullscreen
+                // Bottom Bar:
+                // 1) Info & Screen Row ABOVE the seekbar (Timestamp + 32.dp Mute pill on left, 32.dp Fullscreen pill on right)
+                // 2) 12.dp clear vertical buffer
+                // 3) Custom 24.dp Precision Seekbar pinned at the very bottom edge with floating scrub preview bubble
                 val durationMs = playerState.durationMs.coerceAtLeast(1L)
                 val currentPosMs = if (isDraggingSlider) {
                     (sliderDragPosition * durationMs).toLong()
@@ -4160,59 +4370,63 @@ fun BravoNativeYouTubePlayer(
                     playerState.positionMs.coerceIn(0L, durationMs)
                 }
                 val sliderFraction = (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                val bufferedFraction = if (playerState.durationMs > 0L) {
+                    (sliderFraction + 0.14f).coerceIn(sliderFraction, 1f)
+                } else {
+                    0f
+                }
+
+                val currentDurationMsState by rememberUpdatedState(durationMs)
+                val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
+                val density = LocalDensity.current
+                val animatedTrackHeightDp by animateDpAsState(
+                    targetValue = if (isDraggingSlider) 5.dp else 3.dp,
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                    label = "precision_seekbar_track_height"
+                )
+                val animatedThumbDiameterDp by animateDpAsState(
+                    targetValue = if (isDraggingSlider) 14.dp else 10.dp,
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                    label = "precision_seekbar_thumb_size"
+                )
+
+                var scrubberWidthPx by remember { mutableIntStateOf(0) }
+                var previewBubbleWidthPx by remember { mutableIntStateOf(0) }
 
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)
                 ) {
-                    Slider(
-                        value = sliderFraction,
-                        onValueChange = { fraction ->
-                            isDraggingSlider = true
-                            sliderDragPosition = fraction
-                            lastInteractionTick = System.currentTimeMillis()
-                        },
-                        onValueChangeFinished = {
-                            val targetMs = (sliderDragPosition * durationMs).toLong()
-                            isDraggingSlider = false
-                            lastInteractionTick = System.currentTimeMillis()
-                            NativeYouTubePlayerEngine.seekToMs(targetMs)
-                        },
-                        colors = SliderDefaults.colors(
-                            thumbColor = playerTrackActive,
-                            activeTrackColor = playerTrackActive,
-                            inactiveTrackColor = playerTrackInactive
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(22.dp)
-                            .testTag("native_yt_seek_slider")
-                    )
-
-                    Spacer(modifier = Modifier.height(2.dp))
-
+                    // Info & Screen Row (sits ABOVE the seekbar with 12.dp clear vertical buffer)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(playerState.durationMs)}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 11.sp
-                            ),
-                            color = Color.White
-                        )
-
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // Mute / Unmute Pill
+                            Surface(
+                                shape = RoundedCornerShape(7.dp),
+                                color = playerPillFill,
+                                border = BorderStroke(1.dp, playerPillBorder)
+                            ) {
+                                Text(
+                                    text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(playerState.durationMs)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.5.sp
+                                    ),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+
+                            // Compact 32.dp Mute / Audio Pill
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = if (playerState.isMuted) playerPillActiveBlue else playerPillFill,
@@ -4221,13 +4435,18 @@ fun BravoNativeYouTubePlayer(
                                     if (playerState.isMuted) Color.White.copy(alpha = 0.45f) else playerPillBorder
                                 ),
                                 modifier = Modifier
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        lastInteractionTick = System.currentTimeMillis()
+                                        markControlInteraction()
                                         NativeYouTubePlayerEngine.toggleMute()
                                     }
                                     .testTag("native_yt_mute_button")
                             ) {
-                                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 10.dp)
+                                ) {
                                     Icon(
                                         imageVector = if (playerState.isMuted) {
                                             Icons.AutoMirrored.Rounded.VolumeOff
@@ -4236,187 +4455,201 @@ fun BravoNativeYouTubePlayer(
                                         },
                                         contentDescription = if (playerState.isMuted) "Unmute" else "Mute",
                                         tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
+                        }
 
-                            // CC (Subtitles) Toggle Pill — OFF by default
-                            val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
+                        // Compact 32.dp Fullscreen Toggle Pill
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = playerPillFill,
+                            border = BorderStroke(1.dp, playerPillBorder),
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                    NativeYouTubePlayerEngine.setFullscreen(!playerState.isFullscreen)
+                                }
+                                .testTag("native_yt_fullscreen_button")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (playerState.isFullscreen) {
+                                        Icons.Rounded.FullscreenExit
+                                    } else {
+                                        Icons.Rounded.Fullscreen
+                                    },
+                                    contentDescription = if (playerState.isFullscreen) "Exit Fullscreen" else "Enter Fullscreen",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 12.dp clear vertical buffer separating Info & Screen Row from the Precision Seekbar
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Bounded 24.dp Custom Precision Seekbar pinned at the very bottom edge
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(24.dp)
+                            .onSizeChanged { scrubberWidthPx = it.width }
+                    ) {
+                        // Floating Scrub Preview Bubble directly above the thumb while actively scrubbing
+                        if (isDraggingSlider && scrubberWidthPx > 0) {
+                            val thumbX = sliderFraction * scrubberWidthPx.toFloat()
+                            val maxBubbleX = (scrubberWidthPx - previewBubbleWidthPx).coerceAtLeast(0)
+                            val clampedBubbleX = (thumbX - (previewBubbleWidthPx / 2f))
+                                .toInt()
+                                .coerceIn(0, maxBubbleX)
+                            val bubbleOffsetY = -with(density) { 28.dp.roundToPx() }
+
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
+                                shape = RoundedCornerShape(7.dp),
+                                color = Color(0xF211161F),
+                                border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.75f)),
                                 modifier = Modifier
-                                    .clickable {
-                                        lastInteractionTick = System.currentTimeMillis()
-                                        if (!playerState.captionsEnabled &&
-                                            playerState.isVideoReadyForDisplay &&
-                                            playerState.availableCaptionTracks.isEmpty()
-                                        ) {
-                                            activeInTreeMenu = if (subtitlesMenuOpen) {
-                                                InTreePlayerMenu.NONE
-                                            } else {
-                                                InTreePlayerMenu.SUBTITLES
+                                    .onSizeChanged { previewBubbleWidthPx = it.width }
+                                    .offset { IntOffset(x = clampedBubbleX, y = bubbleOffsetY) }
+                                    .testTag("native_yt_scrub_preview_bubble")
+                            ) {
+                                Text(
+                                    text = formatDurationMs(currentPosMs),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        val trackWidth = size.width.toFloat().coerceAtLeast(1f)
+                                        val touchSlopPx = viewConfiguration.touchSlop
+                                        val downTimeMs = SystemClock.uptimeMillis()
+                                        val withinGraceWindow =
+                                            (downTimeMs - currentLastControlInteractionMsState) < 250L
+                                        val initialFraction = (down.position.x / trackWidth).coerceIn(0f, 1f)
+
+                                        var hasMovedPastSlop = false
+                                        var activeFraction = initialFraction
+                                        var didActivateScrub = false
+
+                                        if (!withinGraceWindow) {
+                                            didActivateScrub = true
+                                            isDraggingSlider = true
+                                            sliderDragPosition = initialFraction
+                                            lastInteractionTick = System.currentTimeMillis()
+                                        }
+
+                                        try {
+                                            var pointerId = down.id
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == pointerId }
+                                                    ?: event.changes.firstOrNull()
+                                                    ?: break
+                                                pointerId = change.id
+                                                change.consume()
+                                                if (!change.pressed) {
+                                                    break
+                                                }
+                                                val dx = kotlin.math.abs(change.position.x - down.position.x)
+                                                if (dx >= touchSlopPx) {
+                                                    hasMovedPastSlop = true
+                                                }
+                                                if (hasMovedPastSlop || !withinGraceWindow) {
+                                                    didActivateScrub = true
+                                                    isDraggingSlider = true
+                                                    activeFraction = (change.position.x / trackWidth).coerceIn(0f, 1f)
+                                                    sliderDragPosition = activeFraction
+                                                    lastInteractionTick = System.currentTimeMillis()
+                                                }
+                                            }
+                                        } finally {
+                                            if (didActivateScrub) {
+                                                val committedFraction = activeFraction.coerceIn(0f, 1f)
+                                                val targetMs =
+                                                    (committedFraction * currentDurationMsState).toLong()
+                                                isDraggingSlider = false
+                                                lastInteractionTick = System.currentTimeMillis()
+                                                NativeYouTubePlayerEngine.seekToMs(targetMs)
                                             }
                                         }
-                                        NativeYouTubePlayerEngine.toggleCaptions()
                                     }
-                                    .testTag("native_yt_cc_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (playerState.captionsEnabled) {
-                                            Icons.Rounded.ClosedCaption
-                                        } else {
-                                            Icons.Rounded.ClosedCaptionDisabled
-                                        },
-                                        contentDescription = if (playerState.captionsEnabled) "Disable Subtitles" else "Enable Subtitles",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    val activeLang = playerState.activeCaptionLanguageCode
-                                    val ccPillLabel = if (playerState.captionsEnabled && !activeLang.isNullOrBlank()) {
-                                        "CC • ${activeLang.uppercase()}"
-                                    } else {
-                                        "CC"
-                                    }
-                                    Text(
-                                        text = ccPillLabel,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 10.sp
-                                        ),
-                                        color = Color.White
-                                    )
                                 }
+                                .testTag("native_yt_seek_slider")
+                        ) {
+                            val trackHeightPx = animatedTrackHeightDp.toPx()
+                            val thumbRadiusPx = animatedThumbDiameterDp.toPx() / 2f
+                            val centerY = size.height / 2f
+                            val trackTop = centerY - (trackHeightPx / 2f)
+                            val cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
+                            val totalWidth = size.width.coerceAtLeast(1f)
+
+                            // 1. Subtle translucent white background rail
+                            drawRoundRect(
+                                color = playerTrackInactive,
+                                topLeft = Offset(0f, trackTop),
+                                size = Size(totalWidth, trackHeightPx),
+                                cornerRadius = cornerRadius
+                            )
+
+                            // 2. Faint buffered segment slightly ahead of active progress
+                            val bufferedWidth = (totalWidth * bufferedFraction).coerceIn(0f, totalWidth)
+                            if (bufferedWidth > 0f) {
+                                drawRoundRect(
+                                    color = playerTrackBuffered,
+                                    topLeft = Offset(0f, trackTop),
+                                    size = Size(bufferedWidth, trackHeightPx),
+                                    cornerRadius = cornerRadius
+                                )
                             }
 
-                            // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
-                            val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (qualityMenuOpen) playerPillActiveEmerald else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (qualityMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .clickable {
-                                        lastInteractionTick = System.currentTimeMillis()
-                                        activeInTreeMenu = if (qualityMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.QUALITY
-                                        }
-                                    }
-                                    .testTag("native_yt_quality_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.HighQuality,
-                                        contentDescription = "Stream Quality",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text(
-                                        text = playerState.resolvedQualityBadge,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 10.sp
-                                        ),
-                                        color = Color.White
-                                    )
-                                }
+                            // 3. Vibrant emerald active progress fill
+                            val activeWidth = (totalWidth * sliderFraction).coerceIn(0f, totalWidth)
+                            if (activeWidth > 0f) {
+                                drawRoundRect(
+                                    color = playerTrackActive,
+                                    topLeft = Offset(0f, trackTop),
+                                    size = Size(activeWidth, trackHeightPx),
+                                    cornerRadius = cornerRadius
+                                )
                             }
 
-                            // Playback Speed Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
-                            val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (speedMenuOpen) playerPillActiveBlue else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (speedMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .clickable {
-                                        lastInteractionTick = System.currentTimeMillis()
-                                        activeInTreeMenu = if (speedMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.SPEED
-                                        }
-                                    }
-                                    .testTag("native_yt_speed_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Speed,
-                                        contentDescription = "Playback Speed",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    val speedLabel = if (playerState.playbackSpeed % 1f == 0f) {
-                                        "${playerState.playbackSpeed.toInt()}x"
-                                    } else {
-                                        "${playerState.playbackSpeed}x"
-                                    }
-                                    Text(
-                                        text = speedLabel,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 10.sp
-                                        ),
-                                        color = Color.White
-                                    )
-                                }
+                            // 4. Crisp circular thumb (10.dp at rest, 14.dp while actively scrubbing)
+                            val thumbCenterX = activeWidth.coerceIn(thumbRadiusPx, (totalWidth - thumbRadiusPx).coerceAtLeast(thumbRadiusPx))
+                            if (isDraggingSlider) {
+                                drawCircle(
+                                    color = playerTrackActive.copy(alpha = 0.28f),
+                                    radius = thumbRadiusPx * 1.45f,
+                                    center = Offset(thumbCenterX, centerY)
+                                )
                             }
-
-                            // Fullscreen Toggle Pill
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = playerPillFill,
-                                border = BorderStroke(1.dp, playerPillBorder),
-                                modifier = Modifier
-                                    .clickable {
-                                        lastInteractionTick = System.currentTimeMillis()
-                                        activeInTreeMenu = InTreePlayerMenu.NONE
-                                        NativeYouTubePlayerEngine.setFullscreen(!playerState.isFullscreen)
-                                    }
-                                    .testTag("native_yt_fullscreen_button")
-                            ) {
-                                Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) {
-                                    Icon(
-                                        imageVector = if (playerState.isFullscreen) {
-                                            Icons.Rounded.FullscreenExit
-                                        } else {
-                                            Icons.Rounded.Fullscreen
-                                        },
-                                        contentDescription = if (playerState.isFullscreen) "Exit Fullscreen" else "Enter Fullscreen",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                            }
+                            drawCircle(
+                                color = playerTrackActive,
+                                radius = thumbRadiusPx,
+                                center = Offset(thumbCenterX, centerY)
+                            )
                         }
                     }
                 }
@@ -4454,6 +4687,7 @@ fun BravoNativeYouTubePlayer(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
+                        markControlInteraction()
                         activeInTreeMenu = InTreePlayerMenu.NONE
                     }
             ) {
@@ -4549,7 +4783,10 @@ fun BravoNativeYouTubePlayer(
                                 }
                             }
                             IconButton(
-                                onClick = { activeInTreeMenu = InTreePlayerMenu.NONE },
+                                onClick = {
+                                    markControlInteraction()
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                },
                                 modifier = Modifier.size(24.dp)
                             ) {
                                 Icon(
@@ -4591,7 +4828,7 @@ fun BravoNativeYouTubePlayer(
                                         .weight(1f)
                                         .clip(RoundedCornerShape(7.dp))
                                         .clickable {
-                                            lastInteractionTick = System.currentTimeMillis()
+                                            markControlInteraction()
                                             activeInTreeMenu = menuTab
                                         }
                                 ) {
@@ -4638,7 +4875,7 @@ fun BravoNativeYouTubePlayer(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                lastInteractionTick = System.currentTimeMillis()
+                                                markControlInteraction()
                                                 NativeYouTubePlayerEngine.setCaptionsEnabled(false)
                                             }
                                             .testTag("native_yt_subtitle_off_option")
@@ -4703,7 +4940,7 @@ fun BravoNativeYouTubePlayer(
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(8.dp))
                                                     .clickable {
-                                                        lastInteractionTick = System.currentTimeMillis()
+                                                        markControlInteraction()
                                                         NativeYouTubePlayerEngine.setCaptionsEnabled(
                                                             enabled = true,
                                                             languageCode = track.languageCode
@@ -4774,8 +5011,8 @@ fun BravoNativeYouTubePlayer(
                                                         .weight(1f)
                                                         .clip(RoundedCornerShape(8.dp))
                                                         .clickable {
+                                                            markControlInteraction()
                                                             activeInTreeMenu = InTreePlayerMenu.NONE
-                                                            lastInteractionTick = System.currentTimeMillis()
                                                             NativeYouTubePlayerEngine.selectQuality(
                                                                 context = context,
                                                                 option = option,
@@ -4836,7 +5073,7 @@ fun BravoNativeYouTubePlayer(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(10.dp))
                                             .clickable {
-                                                lastInteractionTick = System.currentTimeMillis()
+                                                markControlInteraction()
                                                 NativeYouTubePlayerEngine.toggleMaxAudioQuality(context)
                                             }
                                             .testTag("native_yt_max_audio_toggle")
@@ -4940,8 +5177,8 @@ fun BravoNativeYouTubePlayer(
                                                 .weight(1f)
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .clickable {
+                                                    markControlInteraction()
                                                     activeInTreeMenu = InTreePlayerMenu.NONE
-                                                    lastInteractionTick = System.currentTimeMillis()
                                                     NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
                                                 }
                                         ) {
