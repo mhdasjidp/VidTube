@@ -469,6 +469,9 @@ object YouTubeAdShield {
                     if (window.__vidtubeUserPaused || window.__bravoUserPaused) return;
                     try {
                         var v = document.querySelector('video');
+                        if (v && (!v.paused || v.ended)) {
+                            return;
+                        }
                         var mp = document.getElementById('movie_player');
                         var isPausedNow = v ? (v.paused && !v.ended) : true;
                         if (isPausedNow) {
@@ -490,6 +493,7 @@ object YouTubeAdShield {
                     window.__vidtubeUserPaused = false;
                     window.__bravoUserPaused = false;
                     window.__bravoInternalAllowPause = false;
+                    window.__vidtubeInternalSwitch = false;
                     clearVidtubeResumeTimers();
                     var dur = (typeof guardDurationMs === 'number' && guardDurationMs > 0) ? guardDurationMs : 2200;
                     window.__vidtubeResumeGuardUntil = Date.now() + dur;
@@ -526,14 +530,16 @@ object YouTubeAdShield {
                                         window.__vidtubeUserPaused = pausedByUser;
                                     }
                                     if (typeof window.BravoPlayerBridge.isInternalAllowPause === 'function') {
-                                        window.__bravoInternalAllowPause = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                        var internalSw = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                        window.__bravoInternalAllowPause = internalSw;
+                                        window.__vidtubeInternalSwitch = internalSw;
                                     }
                                 } catch (_) {}
                             }
-                            if (window.__vidtubeUserPaused || window.__bravoUserPaused || window.__bravoInternalAllowPause) {
+                            if (window.__vidtubeUserPaused || window.__bravoUserPaused || window.__bravoInternalAllowPause || window.__vidtubeInternalSwitch) {
                                 return __origPause.apply(this, arguments);
                             }
-                            // Ignore unsolicited script pauses triggered by YouTube during quality switch/resize/fullscreen-exit/minimize/unlock
+                            // Block JavaScript-triggered auto-pauses when !window.__vidtubeUserPaused && !window.__vidtubeInternalSwitch
                         };
 
                         if (typeof __origPlay === 'function') {
@@ -562,6 +568,7 @@ object YouTubeAdShield {
                                 window.__bravoUserPaused = !!payload.userPaused;
                                 window.__vidtubeUserPaused = !!payload.userPaused;
                                 window.__bravoInternalAllowPause = !!payload.internalAllowPause;
+                                window.__vidtubeInternalSwitch = !!payload.internalAllowPause;
                                 if (payload.userPaused) {
                                     window.__vidtubeResumeGuardUntil = 0;
                                     clearVidtubeResumeTimers();
@@ -602,9 +609,11 @@ object YouTubeAdShield {
                                     window.__bravoUserPaused = false;
                                     window.__vidtubeUserPaused = false;
                                     window.__bravoInternalAllowPause = false;
+                                    window.__vidtubeInternalSwitch = false;
                                 } else if (payload.func === 'setPlaybackQuality' || payload.func === 'setPlaybackQualityRange') {
                                     if (!window.__vidtubeUserPaused && !window.__bravoUserPaused) {
                                         window.__bravoInternalAllowPause = false;
+                                        window.__vidtubeInternalSwitch = false;
                                         if (typeof window.__vidtubeArmAutoResume === 'function') {
                                             window.__vidtubeArmAutoResume([250, 700, 1500], 2200);
                                         }
@@ -617,6 +626,7 @@ object YouTubeAdShield {
                                     }
                                 } else if (payload.func === 'stopVideo' || payload.func === 'loadVideoById' || payload.func === 'cueVideoById') {
                                     window.__bravoInternalAllowPause = true;
+                                    window.__vidtubeInternalSwitch = true;
                                     if (payload.func === 'loadVideoById' || payload.func === 'cueVideoById') {
                                         clearVidtubeCaptionRetryTimers();
                                         window.__vidtubeCaptionsEnabled = false;
@@ -631,6 +641,7 @@ object YouTubeAdShield {
                                     }
                                     setTimeout(function() {
                                         window.__bravoInternalAllowPause = false;
+                                        window.__vidtubeInternalSwitch = false;
                                     }, 350);
                                 }
                             }
@@ -642,6 +653,10 @@ object YouTubeAdShield {
                             if (isBravoBrowserDuplicateSuppressed()) return;
                             window.__bravoUserPaused = false;
                             window.__vidtubeUserPaused = false;
+                            var v = document.querySelector('video');
+                            if (v && !v.paused && !v.ended) {
+                                return;
+                            }
                             if (window.bravoPlayer && typeof window.bravoPlayer.playVideo === 'function') {
                                 try { window.bravoPlayer.playVideo(); } catch (_) {}
                             } else {
@@ -649,7 +664,6 @@ object YouTubeAdShield {
                                 if (mp && typeof mp.playVideo === 'function') {
                                     try { mp.playVideo(); } catch (_) {}
                                 }
-                                var v = document.querySelector('video');
                                 if (v && v.paused) {
                                     try {
                                         var p = v.play();
@@ -693,38 +707,18 @@ object YouTubeAdShield {
                                     window.__vidtubeUserPaused = up;
                                 }
                                 if (typeof window.BravoPlayerBridge.isInternalAllowPause === 'function') {
-                                    window.__bravoInternalAllowPause = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                    var internalSw = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                    window.__bravoInternalAllowPause = internalSw;
+                                    window.__vidtubeInternalSwitch = internalSw;
                                 }
                             } catch (_) {}
                         }
-                        if (!window.__vidtubeUserPaused && !window.__bravoUserPaused && !window.__bravoInternalAllowPause && !video.ended) {
+                        if (!window.__vidtubeUserPaused && !window.__bravoUserPaused && !window.__bravoInternalAllowPause && !window.__vidtubeInternalSwitch && !video.ended) {
                             var now = Date.now();
+                            // Only auto-resume during an active quality/mode switch guard window.
+                            // Never hammer video.play() via timers when Chromium natively pauses due to Android AudioFocus loss to another app!
                             if (now < window.__vidtubeResumeGuardUntil) {
                                 executeVidtubeResumeIfPaused();
-                                return;
-                            }
-                            var recentHits = [];
-                            var existingHits = Array.isArray(window.__bravoRecoveryHits) ? window.__bravoRecoveryHits : [];
-                            for (var i = 0; i < existingHits.length; i++) {
-                                if (now - existingHits[i] < 3000) {
-                                    recentHits.push(existingHits[i]);
-                                }
-                            }
-                            window.__bravoRecoveryHits = recentHits;
-                            if (window.__bravoRecoveryHits.length < 3) {
-                                window.__bravoRecoveryHits.push(now);
-                                try {
-                                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onUnexpectedPause === 'function') {
-                                        window.BravoPlayerBridge.onUnexpectedPause();
-                                    }
-                                } catch (_) {}
-                                setTimeout(function() {
-                                    if (!isBravoBrowserDuplicateSuppressed() && !window.__vidtubeUserPaused && !window.__bravoUserPaused && !window.__bravoInternalAllowPause) {
-                                        if (typeof window.bravoPlay === 'function') {
-                                            window.bravoPlay();
-                                        }
-                                    }
-                                }, 120);
                             }
                         }
                     };

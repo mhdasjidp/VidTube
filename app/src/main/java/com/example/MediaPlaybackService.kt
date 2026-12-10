@@ -15,6 +15,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,6 +36,9 @@ import okhttp3.Request
  *
  * - Never calls `AudioManager.requestAudioFocus` or `abandonAudioFocus` so Chromium's internal
  *   WebView media session owns Android AudioFocus exclusively and never receives a focus-steal pause.
+ * - Holds a cleanly managed `PowerManager.PARTIAL_WAKE_LOCK` (`"VidTube:BackgroundAudioLock"`)
+ *   ONLY while playback state is `PLAYING` (releasing immediately when `PAUSED`, `STOPPED`, or `onDestroy()`)
+ *   so OEM background CPU throttling never starves Chromium's audio ring buffer during app switches.
  * - Never dispatches `onPause()` back into the WebView when updating notification state, rebinding
  *   on `ON_RESUME`, or toggling fullscreen; play/pause/stop callbacks fire ONLY when the user
  *   physically taps the notification action buttons (`EXTRA_EXPLICIT_USER_ACTION == true`) or
@@ -46,6 +50,7 @@ open class MediaPlaybackService : Service() {
 
     private var isForegroundStarted: Boolean = false
     private var mediaSession: MediaSession? = null
+    private var audioWakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var artworkFetchJob: Job? = null
     private var currentArtworkUrl: String = ""
@@ -57,6 +62,7 @@ open class MediaPlaybackService : Service() {
         super.onCreate()
         ensureNotificationChannel()
         ensureMediaSession()
+        ensureWakeLockInitialized()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,6 +80,7 @@ open class MediaPlaybackService : Service() {
                     val tabId = intent.getStringExtra(EXTRA_TAB_ID).orEmpty()
                     onStopMediaCallback?.invoke(tabId)
                 }
+                updateWakeLockState(isPlaying = false)
                 stopForegroundCompat()
                 stopSelf()
                 resetStaticState()
@@ -98,6 +105,8 @@ open class MediaPlaybackService : Service() {
                         currentArtworkBitmap = null
                     }
                 }
+
+                updateWakeLockState(isPlaying = isPlaying)
 
                 updateMediaSessionMetadataAndState(
                     tabId = tabId,
@@ -132,6 +141,8 @@ open class MediaPlaybackService : Service() {
 
     override fun onDestroy() {
         isForegroundStarted = false
+        updateWakeLockState(isPlaying = false)
+        audioWakeLock = null
         artworkFetchJob?.cancel()
         serviceScope.cancel()
         runCatching {
@@ -143,6 +154,35 @@ open class MediaPlaybackService : Service() {
         currentArtworkUrl = ""
         resetStaticState()
         super.onDestroy()
+    }
+
+    private fun ensureWakeLockInitialized() {
+        if (audioWakeLock != null) return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            audioWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "VidTube:BackgroundAudioLock"
+            ).apply {
+                setReferenceCounted(false)
+            }
+        }
+    }
+
+    private fun updateWakeLockState(isPlaying: Boolean) {
+        runCatching {
+            ensureWakeLockInitialized()
+            val wl = audioWakeLock ?: return@runCatching
+            if (isPlaying) {
+                if (!wl.isHeld) {
+                    wl.acquire(4 * 60 * 60 * 1000L)
+                }
+            } else {
+                if (wl.isHeld) {
+                    wl.release()
+                }
+            }
+        }
     }
 
     private fun ensureMediaSession() {
@@ -160,6 +200,7 @@ open class MediaPlaybackService : Service() {
 
                 override fun onStop() {
                     onStopMediaCallback?.invoke(lastTabId)
+                    updateWakeLockState(isPlaying = false)
                     stopForegroundCompat()
                     stopSelf()
                     resetStaticState()

@@ -1,7 +1,13 @@
 package com.example.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -41,8 +47,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -51,7 +60,6 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
@@ -89,6 +97,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.browser.CommentSortOrder
@@ -97,6 +108,7 @@ import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
 import com.example.browser.YouTubeCommentItem
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.ShieldEmerald
 
 data class CommentRepliesUiState(
     val isExpanded: Boolean = false,
@@ -166,10 +178,10 @@ fun VidTubeTopBarAccountButton(
                 if (!profile?.avatarUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(profile?.avatarUrl)
+                            .data(profile.avatarUrl)
                             .crossfade(true)
                             .build(),
-                        contentDescription = profile?.displayName ?: "Signed in account",
+                        contentDescription = profile.displayName.ifBlank { "Signed in account" },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
@@ -205,9 +217,55 @@ fun VidTubeOptionalAccountCardOverlay(
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val colorScheme = MaterialTheme.colorScheme
     val backdropInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+
+    fun checkIsBatteryUnrestricted(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return runCatching {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+        }.getOrDefault(false)
+    }
+
+    var isBatteryUnrestricted by remember(context) {
+        mutableStateOf(checkIsBatteryUnrestricted(context))
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isBatteryUnrestricted = checkIsBatteryUnrestricted(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    fun openBatteryOptimizationSettings(ctx: Context) {
+        val openedIgnoreList = runCatching {
+            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (!openedIgnoreList) {
+            runCatching {
+                val appDetailsIntent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${ctx.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(appDetailsIntent)
+            }
+        }
+    }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -426,10 +484,10 @@ fun VidTubeOptionalAccountCardOverlay(
                                 if (!profile?.avatarUrl.isNullOrBlank()) {
                                     AsyncImage(
                                         model = ImageRequest.Builder(context)
-                                            .data(profile?.avatarUrl)
+                                            .data(profile.avatarUrl)
                                             .crossfade(true)
                                             .build(),
-                                        contentDescription = profile?.displayName,
+                                        contentDescription = profile.displayName,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -546,7 +604,7 @@ fun VidTubeOptionalAccountCardOverlay(
                             .testTag("vidtube_sign_out_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Logout,
+                            imageVector = Icons.AutoMirrored.Rounded.Logout,
                             contentDescription = null,
                             tint = colorScheme.primary,
                             modifier = Modifier.size(18.dp)
@@ -560,6 +618,82 @@ fun VidTubeOptionalAccountCardOverlay(
                             ),
                             color = colorScheme.primary
                         )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Compact "Background Audio Stability" status row inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isBatteryUnrestricted) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            openBatteryOptimizationSettings(context)
+                        }
+                        .testTag("vidtube_background_audio_stability_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (isBatteryUnrestricted) {
+                                    Icons.Rounded.CheckCircle
+                                } else {
+                                    Icons.Rounded.BatterySaver
+                                },
+                                contentDescription = null,
+                                tint = if (isBatteryUnrestricted) ShieldEmerald else colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Background Audio Stability",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (isBatteryUnrestricted) {
+                                        "Unrestricted (Optimal)"
+                                    } else {
+                                        "Tap to disable battery throttling"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.5.sp
+                                    ),
+                                    color = if (isBatteryUnrestricted) {
+                                        ShieldEmerald
+                                    } else {
+                                        colorScheme.primary
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -596,7 +730,7 @@ fun VidTubeOptionalGoogleSignInOverlay(
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = true
                 loadsImagesAutomatically = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
@@ -622,7 +756,12 @@ fun VidTubeOptionalGoogleSignInOverlay(
             cleanUrl.startsWith("https://youtube.com")
         if (isOnYouTubeHost && YouTubeAuthManager.isSignedIn()) {
             hasCompletedSignIn = true
-            runCatching { CookieManager.getInstance().flush() }
+            runCatching {
+                CookieManager.getInstance().flush()
+                loginWebView.stopLoading()
+                loginWebView.onPause()
+                loginWebView.loadUrl("about:blank")
+            }
             onSignInCompleted()
             return true
         }
@@ -672,6 +811,7 @@ fun VidTubeOptionalGoogleSignInOverlay(
         onDispose {
             runCatching {
                 loginWebView.stopLoading()
+                loginWebView.onPause()
                 loginWebView.loadUrl("about:blank")
                 loginWebView.clearHistory()
                 loginWebView.removeAllViews()

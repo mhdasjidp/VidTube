@@ -2,6 +2,7 @@ package com.example.browser
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -13,13 +14,14 @@ import android.webkit.WebView
  * when the user switches apps, presses Home, turns off the screen, pulls down the notification shade,
  * or transitions between portrait and fullscreen.
  *
- * - Enforces [View.LAYER_TYPE_HARDWARE] so Chromium's MediaCodec video surface switches cleanly
- *   between streams without frame tearing or GPU glitches.
+ * - Pins Chromium renderer priority to [WebView.RENDERER_PRIORITY_IMPORTANT] with `waivedWhenNotVisible = false`
+ *   on API 26+ so Android never demotes the audio decoding renderer process when VidTube moves behind another app.
+ * - Enforces a stable [View.LAYER_TYPE_HARDWARE] without switching layer types at runtime.
  * - Tracks [isPlayerSessionActive] and [userExplicitlyPaused] for the dedicated Videos player WebView:
  *   while [isPlayerSessionActive] is true, [onPause] is blocked and [onWindowVisibilityChanged] keeps
  *   Chromium in [View.VISIBLE] state unless [userExplicitlyPaused] is true.
- * - Provides [ensureAwakeAndVisible] to synchronously restore [View.VISIBLE], [onResume], and
- *   [resumeTimers] across `ON_RESUME`, `onWindowFocusChanged(true)`, fullscreen transitions, and Play taps.
+ * - Provides idempotent [ensureAwakeAndVisible] that only calls [onResume] when previously paused,
+ *   avoiding redundant Chromium renderer/audio buffer resets during app switches.
  */
 @SuppressLint("ViewConstructor")
 class BackgroundAwareWebView(
@@ -49,6 +51,12 @@ class BackgroundAwareWebView(
         private set
 
     @Volatile
+    private var isWebViewPaused: Boolean = false
+
+    @Volatile
+    private var isSpoofedVisibleAndFocused: Boolean = true
+
+    @Volatile
     private var latestMediaTitle: String = ""
 
     private var mediaStateListener: ((playing: Boolean, title: String) -> Unit)? = null
@@ -63,6 +71,15 @@ class BackgroundAwareWebView(
     init {
         setLayerType(View.LAYER_TYPE_HARDWARE, null)
         settings.mediaPlaybackRequiresUserGesture = false
+        pinImportantRendererPriority()
+    }
+
+    fun pinImportantRendererPriority() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                setRendererPriorityPolicy(RENDERER_PRIORITY_IMPORTANT, false)
+            }
+        }
     }
 
     inner class AndroidMediaBridge {
@@ -97,20 +114,32 @@ class BackgroundAwareWebView(
     }
 
     /**
-     * Immediately restores Chromium's window visibility to [View.VISIBLE], aggregated visibility to `true`,
-     * window focus to `true`, calls [onResume], [resumeTimers], [invalidate], and [requestLayout]
-     * so Chromium's `AwContents` never remains in a hidden or suspended state.
+     * Idempotently ensures Chromium's window visibility is [View.VISIBLE], aggregated visibility is `true`,
+     * and renderer priority is pinned to [WebView.RENDERER_PRIORITY_IMPORTANT] (`waivedWhenNotVisible = false`).
+     *
+     * CRITICAL: Only calls [super.onResume] and [resumeTimers] if [isWebViewPaused] was actually `true`,
+     * and only triggers [invalidate]/[requestLayout] when [forceLayoutRefresh] is `true`, preventing
+     * redundant Chromium surface/audio buffer resets during app switches.
      */
-    fun ensureAwakeAndVisible() {
+    fun ensureAwakeAndVisible(forceLayoutRefresh: Boolean = false) {
         val wakeRunnable = Runnable {
             runCatching {
-                super.onWindowVisibilityChanged(View.VISIBLE)
-                super.onVisibilityAggregated(true)
-                super.onWindowFocusChanged(true)
-                super.onResume()
-                resumeTimers()
-                invalidate()
-                requestLayout()
+                pinImportantRendererPriority()
+                if (!isSpoofedVisibleAndFocused || actualWindowVisibility != View.VISIBLE || forceLayoutRefresh) {
+                    isSpoofedVisibleAndFocused = true
+                    super.onWindowVisibilityChanged(View.VISIBLE)
+                    super.onVisibilityAggregated(true)
+                    super.onWindowFocusChanged(true)
+                }
+                if (isWebViewPaused) {
+                    isWebViewPaused = false
+                    super.onResume()
+                    resumeTimers()
+                }
+                if (forceLayoutRefresh) {
+                    invalidate()
+                    requestLayout()
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -121,11 +150,22 @@ class BackgroundAwareWebView(
     }
 
     override fun onPause() {
-        if (isPlayerSessionActive) {
-            // Never allow Chromium to enter the paused state while a Videos player session is active
+        if (isPlayerSessionActive || (isMediaPlaying && backgroundPlaybackEnabled)) {
+            // Never allow Chromium to enter the paused state while a Videos player session or background audio is active
+            pinImportantRendererPriority()
             return
         }
+        isWebViewPaused = true
+        isSpoofedVisibleAndFocused = false
         super.onPause()
+    }
+
+    override fun onResume() {
+        pinImportantRendererPriority()
+        if (isWebViewPaused) {
+            isWebViewPaused = false
+            super.onResume()
+        }
     }
 
     fun updateMediaPlayingState(playing: Boolean) {
@@ -138,19 +178,27 @@ class BackgroundAwareWebView(
 
         val applyVisibilityUpdate = Runnable {
             runCatching {
+                pinImportantRendererPriority()
                 if (isPlayerSessionActive && !userExplicitlyPaused) {
-                    super.onWindowVisibilityChanged(View.VISIBLE)
-                    super.onVisibilityAggregated(true)
-                    super.onWindowFocusChanged(true)
+                    if (!isSpoofedVisibleAndFocused) {
+                        isSpoofedVisibleAndFocused = true
+                        super.onWindowVisibilityChanged(View.VISIBLE)
+                        super.onVisibilityAggregated(true)
+                        super.onWindowFocusChanged(true)
+                    }
                 } else if (!isMediaPlaying && (actualWindowVisibility != View.VISIBLE || isAppInBackground)) {
                     // Media stopped while backgrounded: immediately tell Chromium the window is GONE to save battery
+                    isSpoofedVisibleAndFocused = false
                     super.onWindowVisibilityChanged(View.GONE)
                 } else if (isMediaPlaying && backgroundPlaybackEnabled &&
                     (actualWindowVisibility != View.VISIBLE || isAppInBackground)
                 ) {
                     // Media started/resumed while backgrounded: keep Chromium window visibility VISIBLE
-                    super.onWindowVisibilityChanged(View.VISIBLE)
-                    super.onVisibilityAggregated(true)
+                    if (!isSpoofedVisibleAndFocused) {
+                        isSpoofedVisibleAndFocused = true
+                        super.onWindowVisibilityChanged(View.VISIBLE)
+                        super.onVisibilityAggregated(true)
+                    }
                 }
             }
         }
@@ -163,61 +211,71 @@ class BackgroundAwareWebView(
     }
 
     fun notifyAppBackgrounded(backgrounded: Boolean) {
+        val changed = isAppInBackground != backgrounded
         isAppInBackground = backgrounded
-        notifyJsBackgroundState(inBackground = backgrounded)
+        pinImportantRendererPriority()
+        if (changed) {
+            notifyJsBackgroundState(inBackground = backgrounded)
+        }
         if (backgrounded) {
             if ((isPlayerSessionActive && !userExplicitlyPaused) ||
                 (isMediaPlaying && backgroundPlaybackEnabled)
             ) {
+                isSpoofedVisibleAndFocused = true
                 super.onWindowVisibilityChanged(View.VISIBLE)
                 super.onVisibilityAggregated(true)
                 super.onWindowFocusChanged(true)
             }
         } else {
             if (isPlayerSessionActive || actualWindowVisibility == View.VISIBLE) {
-                super.onWindowVisibilityChanged(View.VISIBLE)
-                super.onVisibilityAggregated(true)
+                if (!isSpoofedVisibleAndFocused) {
+                    isSpoofedVisibleAndFocused = true
+                    super.onWindowVisibilityChanged(View.VISIBLE)
+                    super.onVisibilityAggregated(true)
+                }
             }
         }
     }
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
-        val effectiveVisible = if (isPlayerSessionActive && !userExplicitlyPaused) {
-            true
-        } else if (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled) {
-            true
+        val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
+            (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
+        if (keepVisible) {
+            isSpoofedVisibleAndFocused = true
+            super.onVisibilityAggregated(true)
         } else {
-            isVisible
+            isSpoofedVisibleAndFocused = isVisible
+            super.onVisibilityAggregated(isVisible)
         }
-        super.onVisibilityAggregated(effectiveVisible)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         actualWindowVisibility = visibility
-        val effectiveVisibility = if (isPlayerSessionActive && !userExplicitlyPaused) {
-            View.VISIBLE
-        } else if (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled) {
-            View.VISIBLE
+        val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
+            (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
+        if (keepVisible) {
+            isSpoofedVisibleAndFocused = true
+            super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
-            visibility
+            isSpoofedVisibleAndFocused = (visibility == View.VISIBLE)
+            super.onWindowVisibilityChanged(visibility)
         }
-        super.onWindowVisibilityChanged(effectiveVisibility)
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        val effectiveFocus = if (isPlayerSessionActive && !userExplicitlyPaused) {
-            true
-        } else if (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled) {
-            true
+        val keepFocused = (isPlayerSessionActive && !userExplicitlyPaused) ||
+            (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
+        if (keepFocused) {
+            isSpoofedVisibleAndFocused = true
+            super.onWindowFocusChanged(true)
         } else {
-            hasWindowFocus
+            super.onWindowFocusChanged(hasWindowFocus)
         }
-        super.onWindowFocusChanged(effectiveFocus)
     }
 
     private fun notifyJsBackgroundState(inBackground: Boolean) {
         val script =
-            "try { window.__isAppInBackground = $inBackground; if (window.__aegisOnFocusLoss) window.__aegisOnFocusLoss($inBackground); } catch(_) {}"
+            "try { window.__isAppInBackground = $inBackground; window.__bravoAppInBackground = $inBackground; if (window.__aegisOnFocusLoss) window.__aegisOnFocusLoss($inBackground); } catch(_) {}"
         if (Looper.myLooper() == Looper.getMainLooper()) {
             runCatching { evaluateJavascript(script, null) }
         } else {

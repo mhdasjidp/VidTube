@@ -80,7 +80,6 @@ class MainActivity : FragmentActivity() {
                 inBackground = false,
                 allowBackgroundPlayback = true
             )
-            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         }
 
         override fun onStop(owner: LifecycleOwner) {
@@ -89,12 +88,13 @@ class MainActivity : FragmentActivity() {
                 allowBackgroundPlayback = true
             )
             val nativeState = NativeYouTubePlayerEngine.state.value
-            if (nativeState.stream != null && NativeYouTubePlayerEngine.isActivelyPlaying()) {
+            if (nativeState.stream != null) {
+                val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying()
                 MediaPlaybackService.startOrUpdate(
                     context = applicationContext,
                     tabId = nativeState.activeTabId.orEmpty(),
                     title = nativeState.stream.title,
-                    isPlaying = true,
+                    isPlaying = activelyPlaying,
                     author = nativeState.stream.author,
                     thumbnailUrl = nativeState.stream.thumbnailUrl.ifBlank {
                         "https://i.ytimg.com/vi/${nativeState.stream.videoId}/hqdefault.jpg"

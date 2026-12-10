@@ -118,6 +118,8 @@ import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -244,6 +246,9 @@ object NativeYouTubePlayerEngine {
     @Volatile
     private var internalAllowPause: Boolean = false
 
+    @Volatile
+    private var qualitySwitchResumeGuardUntilMs: Long = 0L
+
     private val clearFullscreenGuardRunnable = Runnable {
         isTransitioningFullscreen = false
         playerWebView?.let { wv ->
@@ -365,6 +370,9 @@ object NativeYouTubePlayerEngine {
             if (typeof window.__bravoInternalAllowPause !== 'boolean') {
                 window.__bravoInternalAllowPause = false;
             }
+            if (typeof window.__vidtubeInternalSwitch !== 'boolean') {
+                window.__vidtubeInternalSwitch = false;
+            }
             if (!Array.isArray(window.__bravoRecoveryHits)) {
                 window.__bravoRecoveryHits = [];
             }
@@ -397,14 +405,16 @@ object NativeYouTubePlayerEngine {
                                 window.__vidtubeUserPaused = up;
                             }
                             if (typeof window.BravoPlayerBridge.isInternalAllowPause === 'function') {
-                                window.__bravoInternalAllowPause = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                var internalSw = !!window.BravoPlayerBridge.isInternalAllowPause();
+                                window.__bravoInternalAllowPause = internalSw;
+                                window.__vidtubeInternalSwitch = internalSw;
                             }
                         } catch (_) {}
                     }
-                    if (window.__vidtubeUserPaused || window.__bravoUserPaused || window.__bravoInternalAllowPause) {
+                    if (window.__vidtubeUserPaused || window.__bravoUserPaused || window.__bravoInternalAllowPause || window.__vidtubeInternalSwitch) {
                         return __origPause.apply(this, arguments);
                     }
-                    // Ignore unsolicited script pauses triggered by YouTube during quality switch/resize/fullscreen-exit/minimize/unlock
+                    // Block JavaScript-triggered auto-pauses when !window.__vidtubeUserPaused && !window.__vidtubeInternalSwitch
                 };
             }
 
@@ -512,13 +522,17 @@ object NativeYouTubePlayerEngine {
                 window.__bravoUserPaused = false;
                 window.__vidtubeUserPaused = false;
                 window.__bravoInternalAllowPause = false;
+                window.__vidtubeInternalSwitch = false;
                 window.enforceBravoUnmute();
+                var v = document.querySelector('video');
+                if (v && !v.paused && !v.ended) {
+                    return;
+                }
                 var mp = document.getElementById('movie_player');
                 if (mp && typeof mp.playVideo === 'function') {
                     try { mp.playVideo(); } catch (e) {}
                 }
                 try {
-                    var v = document.querySelector('video');
                     if (v && v.paused) {
                         var p = v.play();
                         if (p && p.catch) p.catch(function(){});
@@ -628,6 +642,7 @@ object NativeYouTubePlayerEngine {
             window.bravoTriggerBoundedResume = function(delaysMs) {
                 if (window.__vidtubeUserPaused || window.__bravoUserPaused) return;
                 window.__bravoInternalAllowPause = false;
+                window.__vidtubeInternalSwitch = false;
                 var delays = Array.isArray(delaysMs) ? delaysMs : [200, 600];
                 if (Array.isArray(window.__vidtubeQualityResumeTimers)) {
                     for (var i = 0; i < window.__vidtubeQualityResumeTimers.length; i++) {
@@ -641,6 +656,7 @@ object NativeYouTubePlayerEngine {
                         var tid = setTimeout(function() {
                             if (window.__vidtubeUserPaused || window.__bravoUserPaused) return;
                             var v = document.querySelector('video');
+                            if (v && !v.paused && !v.ended) return;
                             var mp = document.getElementById('movie_player');
                             var st = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
                             if ((v && v.paused && !v.ended) || st === 2 || st === 5) {
@@ -856,7 +872,7 @@ object NativeYouTubePlayerEngine {
                         window.enforceBravoUnmute();
                     }
                     checkFallbackFirstFrame(v);
-                    if (isExpectedFallbackVideoLoaded() && window.BravoPlayerBridge) {
+                    if (!window.__isAppInBackground && isExpectedFallbackVideoLoaded() && window.BravoPlayerBridge) {
                         var activeReqId = (typeof window.__bravoActiveRequestId === 'number') ? window.__bravoActiveRequestId : 0;
                         window.BravoPlayerBridge.onProgressWithState(
                             v.currentTime || 0,
@@ -867,23 +883,10 @@ object NativeYouTubePlayerEngine {
                     }
                 });
                 v.addEventListener('pause', function() {
-                    if (!window.__bravoUserPaused && !window.__bravoInternalAllowPause && !v.ended) {
-                        var now = Date.now();
-                        var recent = [];
-                        var existing = Array.isArray(window.__bravoRecoveryHits) ? window.__bravoRecoveryHits : [];
-                        for (var i = 0; i < existing.length; i++) {
-                            if (now - existing[i] < 3000) {
-                                recent.push(existing[i]);
-                            }
-                        }
-                        window.__bravoRecoveryHits = recent;
-                        if (window.__bravoRecoveryHits.length < 2) {
-                            window.__bravoRecoveryHits.push(now);
-                            if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onUnexpectedPause === 'function') {
-                                window.BravoPlayerBridge.onUnexpectedPause();
-                            }
+                    if (!window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__bravoInternalAllowPause && !window.__vidtubeInternalSwitch && !v.ended) {
+                        if (Date.now() < window.__vidtubeQualityResumeGuardUntil) {
                             setTimeout(function() {
-                                if (!window.__bravoUserPaused && !window.__bravoInternalAllowPause && window.bravoPlay) {
+                                if (!window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__bravoInternalAllowPause && window.bravoPlay) {
                                     window.bravoPlay();
                                 }
                             }, 120);
@@ -923,7 +926,7 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            pinImportantRendererPriority()
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -1155,9 +1158,14 @@ object NativeYouTubePlayerEngine {
             mainHandler.post {
                 val current = _state.value
                 val webView = playerWebView
-                if ((ytState == 2 || ytState == 5) && webView?.userExplicitlyPaused != true && !internalAllowPause) {
-                    // Unsolicited pause/cued event (e.g. during quality switch or background audio toggle):
-                    // keep player awake and keep UI play state steady while auto-resume guard fires
+                val inQualityResumeGuard = System.currentTimeMillis() < qualitySwitchResumeGuardUntilMs
+                if ((ytState == 2 || ytState == 5) &&
+                    webView?.userExplicitlyPaused != true &&
+                    !internalAllowPause &&
+                    (isTransitioningFullscreen || inQualityResumeGuard)
+                ) {
+                    // Unsolicited pause/cued event during a quality switch, mode switch, or fullscreen transition:
+                    // keep player awake and keep UI play state steady while bounded auto-resume guard fires
                     webView?.ensureAwakeAndVisible()
                     return@post
                 }
@@ -2024,6 +2032,7 @@ object NativeYouTubePlayerEngine {
                         window.__bravoUserPaused = !!userPaused;
                         window.__vidtubeUserPaused = !!userPaused;
                         window.__bravoInternalAllowPause = !!internalAllowPause;
+                        window.__vidtubeInternalSwitch = !!internalAllowPause;
                         try {
                             var frames = document.querySelectorAll('iframe');
                             var msg = JSON.stringify({
@@ -2228,6 +2237,9 @@ object NativeYouTubePlayerEngine {
                                         var p = window.bravoPlayer;
                                         var st = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
                                         var v = document.querySelector('video');
+                                        if (st === 1 && (!v || (!v.paused && !v.ended))) {
+                                            return;
+                                        }
                                         if (st !== 1 || (v && v.paused && !v.ended)) {
                                             if (p && typeof p.playVideo === 'function') {
                                                 p.playVideo();
@@ -2585,16 +2597,26 @@ object NativeYouTubePlayerEngine {
                         }
                     };
 
-                    // Strict if/else: set __bravoUserPaused = false FIRST, sync to iframe, then invoke playVideo/play
-                    window.bravoPlay = function() {
+                    // Strict if/else: set __bravoUserPaused = false FIRST, sync to iframe, then invoke playVideo/play only if not already playing
+                    window.bravoPlay = function(forcePlay) {
                         syncPauseFlagsToIframes(false, false);
                         window.enforceBravoUnmute();
+                        var v = document.querySelector('video');
+                        if (!forcePlay) {
+                            try {
+                                var curSt = (window.bravoPlayer && typeof window.bravoPlayer.getPlayerState === 'function')
+                                    ? window.bravoPlayer.getPlayerState()
+                                    : -1;
+                                if (curSt === 1 && (!v || (!v.paused && !v.ended))) {
+                                    return;
+                                }
+                            } catch (e) {}
+                        }
                         if (window.bravoPlayer && typeof window.bravoPlayer.playVideo === 'function') {
                             try { window.bravoPlayer.playVideo(); } catch (e) {}
                         } else {
                             try {
-                                var v = document.querySelector('video');
-                                if (v) {
+                                if (v && (forcePlay || v.paused)) {
                                     var pr = v.play();
                                     if (pr && pr.catch) pr.catch(function(){});
                                 }
@@ -2606,7 +2628,7 @@ object NativeYouTubePlayerEngine {
                         syncPauseFlagsToIframes(false, false);
                         window.__bravoLastPlayTapMs = Date.now();
                         window.__bravoPlayTapRetry = 0;
-                        window.bravoPlay();
+                        window.bravoPlay(true);
                     };
 
                     // Set __bravoUserPaused = true FIRST, sync to iframe, then invoke pauseVideo/pause
@@ -2763,29 +2785,9 @@ object NativeYouTubePlayerEngine {
                                             return;
                                         }
                                     }
-                                    if (event.data === 2 && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__bravoInternalAllowPause) {
-                                        var now = Date.now();
-                                        var recentHits = [];
-                                        var prevHits = Array.isArray(window.__bravoRecoveryHits) ? window.__bravoRecoveryHits : [];
-                                        for (var i = 0; i < prevHits.length; i++) {
-                                            if (now - prevHits[i] < 3000) {
-                                                recentHits.push(prevHits[i]);
-                                            }
-                                        }
-                                        window.__bravoRecoveryHits = recentHits;
-                                        if (window.__bravoRecoveryHits.length < 3) {
-                                            window.__bravoRecoveryHits.push(now);
-                                            if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onUnexpectedPause === 'function') {
-                                                window.BravoPlayerBridge.onUnexpectedPause();
-                                            }
-                                            setTimeout(function() {
-                                                if (!window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__bravoInternalAllowPause && window.bravoPlay) {
-                                                    window.bravoPlay();
-                                                }
-                                            }, 120);
-                                            return;
-                                        }
-                                    }
+                                    // Do NOT hammer playVideo() outside the quality/mode switch guard window:
+                                    // JS-triggered pauses are already blocked by HTMLMediaElement.prototype.pause,
+                                    // so a state 2 pause here means Chromium natively yielded Android AudioFocus to another app.
                                     if (window.BravoPlayerBridge) {
                                         window.BravoPlayerBridge.onStateChanged(event.data);
                                     }
@@ -2850,6 +2852,7 @@ object NativeYouTubePlayerEngine {
         val webView = playerWebView ?: return
         if (webView.userExplicitlyPaused) return
         internalAllowPause = false
+        qualitySwitchResumeGuardUntilMs = System.currentTimeMillis() + 2_200L
         webView.isPlayerSessionActive = true
         webView.ensureAwakeAndVisible()
         webView.evaluateJavascript(
@@ -2857,6 +2860,7 @@ object NativeYouTubePlayerEngine {
             (function() {
                 if (window.__vidtubeUserPaused || window.__bravoUserPaused) return;
                 window.__bravoInternalAllowPause = false;
+                window.__vidtubeInternalSwitch = false;
                 if (typeof window.bravoTriggerBoundedResume === 'function') {
                     window.bravoTriggerBoundedResume($delaysJsArray);
                 } else if (typeof window.bravoPlay === 'function') {
@@ -2892,6 +2896,7 @@ object NativeYouTubePlayerEngine {
         val wasUserPaused = webView?.userExplicitlyPaused == true
         if (!wasUserPaused) {
             internalAllowPause = false
+            qualitySwitchResumeGuardUntilMs = System.currentTimeMillis() + 2_200L
             webView?.apply {
                 isPlayerSessionActive = true
                 userExplicitlyPaused = false
@@ -2914,6 +2919,7 @@ object NativeYouTubePlayerEngine {
                 (function() {
                     if (!window.__vidtubeUserPaused && !window.__bravoUserPaused) {
                         window.__bravoInternalAllowPause = false;
+                        window.__vidtubeInternalSwitch = false;
                     }
                     if (window.bravoSetQuality) {
                         window.bravoSetQuality($levelJs);
@@ -3063,16 +3069,19 @@ object NativeYouTubePlayerEngine {
         val webView = playerWebView ?: return
         if (currentlyPlaying) {
             webView.userExplicitlyPaused = true
+            qualitySwitchResumeGuardUntilMs = 0L
             _state.value = _state.value.copy(isPlaying = false)
             webView.evaluateJavascript(
                 """
                 (function() {
                     window.__bravoUserPaused = true;
+                    window.__vidtubeUserPaused = true;
                     if (window.bravoPause) window.bravoPause();
                 })();
                 """.trimIndent(),
                 null
             )
+            syncForegroundService(isPlaying = false)
         } else {
             internalAllowPause = false
             webView.isPlayerSessionActive = true
@@ -3083,18 +3092,21 @@ object NativeYouTubePlayerEngine {
                 """
                 (function() {
                     window.__bravoUserPaused = false;
+                    window.__vidtubeUserPaused = false;
                     window.__bravoInternalAllowPause = false;
+                    window.__vidtubeInternalSwitch = false;
                     window.__bravoLastPlayTapMs = Date.now();
                     window.__bravoPlayTapRetry = 0;
                     if (window.bravoUserTapPlay) {
                         window.bravoUserTapPlay();
                     } else if (window.bravoPlay) {
-                        window.bravoPlay();
+                        window.bravoPlay(true);
                     }
                 })();
                 """.trimIndent(),
                 null
             )
+            syncForegroundService(isPlaying = true)
         }
     }
 
@@ -3190,7 +3202,9 @@ object NativeYouTubePlayerEngine {
 
     /**
      * Notifies the underlying [BackgroundAwareWebView] when the host app enters/exits background.
-     * Never calls `playerWebView.onPause()` while `isPlayerSessionActive == true`.
+     * - Never calls `playerWebView.onPause()` while `isPlayerSessionActive == true`.
+     * - Never triggers forced JS `play()` / `seekTo()` loops during app switches so Chromium's
+     *   audio ring buffer is never jolted and never clashes with other apps claiming Android AudioFocus.
      */
     fun notifyAppBackgrounded(inBackground: Boolean, allowBackgroundPlayback: Boolean) {
         if (isTransitioningFullscreen) return
@@ -3198,17 +3212,12 @@ object NativeYouTubePlayerEngine {
         val webView = playerWebView ?: return
         webView.backgroundPlaybackEnabled = allowBackgroundPlayback
         webView.notifyAppBackgrounded(inBackground)
-        val bgJsBool = if (inBackground && allowBackgroundPlayback) "true" else "false"
-        webView.evaluateJavascript(
-            "window.__bravoAppInBackground = $bgJsBool; window.__isAppInBackground = $bgJsBool;",
-            null
-        )
         if (inBackground && allowBackgroundPlayback && (webView.isPlayerSessionActive || isActivelyPlaying())) {
             if (!webView.userExplicitlyPaused) {
-                webView.updateMediaPlayingState(true)
-                webView.ensureAwakeAndVisible()
-                triggerBoundedResumeCheck("[200, 600]")
-                syncForegroundService(isPlaying = true)
+                webView.ensureAwakeAndVisible(forceLayoutRefresh = false)
+                if (_state.value.isPlaying) {
+                    syncForegroundService(isPlaying = true)
+                }
             }
         } else if (!inBackground) {
             recoverVideoSurfaceOnResume()
@@ -3216,26 +3225,21 @@ object NativeYouTubePlayerEngine {
     }
 
     /**
-     * Unconditionally calls `playerWebView.ensureAwakeAndVisible()` when returning from a minimized
-     * or screen-locked state (`ON_RESUME`).
+     * Idempotently ensures [playerWebView] is awake and refreshes video surface layout on `ON_RESUME`
+     * without jolting an already-playing audio buffer or force-stealing AudioFocus.
      */
     fun recoverVideoSurfaceOnResume() {
         isHostInBackground = false
         val webView = playerWebView ?: return
         if (_state.value.stream == null && !_state.value.isExtracting && !webView.isPlayerSessionActive) return
 
-        webView.ensureAwakeAndVisible()
+        webView.ensureAwakeAndVisible(forceLayoutRefresh = false)
         if (isTransitioningFullscreen) return
 
-        webView.invalidate()
-        webView.requestLayout()
         webView.evaluateJavascript(
             "if (window.bravoRecoverVideoSurface) window.bravoRecoverVideoSurface();",
             null
         )
-        if (!webView.userExplicitlyPaused) {
-            triggerBoundedResumeCheck("[200, 600]")
-        }
     }
 
     /**
@@ -3438,23 +3442,31 @@ fun BravoNativeYouTubePlayer(
         )
     }
 
-    // Poll progress & live play/pause state every 500ms while the player is active in foreground
-    LaunchedEffect(playerState.stream?.videoId, playerState.playbackRequestId) {
-        while (true) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
+    val isLifecycleStarted = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+
+    // Poll progress & live play/pause state every 500ms ONLY while Activity lifecycle is at least STARTED (foreground).
+    // Automatically pauses all JS bridge polling when backgrounded to eliminate main-thread/IPC storms.
+    LaunchedEffect(playerState.stream?.videoId, playerState.playbackRequestId, isLifecycleStarted) {
+        if (!isLifecycleStarted) return@LaunchedEffect
+        while (isLifecycleStarted) {
             NativeYouTubePlayerEngine.refreshProgressIfPlayingInForeground()
             delay(500L)
         }
     }
 
-    // Auto-hide controls after 3.5s while playing when no in-tree menu or slider drag is active
+    // Auto-hide controls after 3.5s while playing in foreground when no in-tree menu or slider drag is active
     LaunchedEffect(
         controlsVisible,
         playerState.isPlaying,
         activeInTreeMenu,
         isDraggingSlider,
-        lastInteractionTick
+        lastInteractionTick,
+        isLifecycleStarted
     ) {
-        if (controlsVisible &&
+        if (isLifecycleStarted &&
+            controlsVisible &&
             playerState.isPlaying &&
             activeInTreeMenu == InTreePlayerMenu.NONE &&
             !isDraggingSlider

@@ -1,11 +1,10 @@
 {
-  "versionCode": 36,
-  "versionName": "1.0.36",
-  "publishedAt": "2026-12-09T18:55:11Z",
+  "versionCode": 40,
+  "versionName": "1.0.40",
+  "publishedAt": "2026-12-09T23:54:12Z",
   "changelog": [
-    "Fixed white blank box appearing on the minimized mini-player",
-    "Eliminated swipe-down stutter and fixed drag gestures getting stuck mid-screen",
-    "Synced watch screen, mini-player, comments, and media notification metadata automatically when the next video plays",
-    "Fixed build and stability issues across player gestures and background metadata sync"
+    "Fixed background audio stuttering, distortion, and clash sounds when switching between apps",
+    "Pinned WebView renderer priority and added WakeLock-backed proactive media service for smooth background audio",
+    "Paused background UI polling during app switches and added a one-tap Battery Stability shortcut in settings"
   ]
 }
