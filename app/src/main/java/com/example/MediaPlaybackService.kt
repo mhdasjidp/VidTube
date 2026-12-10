@@ -98,6 +98,7 @@ open class MediaPlaybackService : Service() {
                     ?.trim()
                     .orEmpty()
                 val isPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, true) ?: true
+                val isLive = intent?.getBooleanExtra(EXTRA_IS_LIVE, false) ?: false
 
                 if (thumbnailUrl.isEmpty() || thumbnailUrl != currentArtworkUrl) {
                     if (thumbnailUrl.isEmpty()) {
@@ -113,6 +114,7 @@ open class MediaPlaybackService : Service() {
                     title = title,
                     author = author,
                     isPlaying = isPlaying,
+                    isLive = isLive,
                     artwork = currentArtworkBitmap
                 )
 
@@ -121,6 +123,7 @@ open class MediaPlaybackService : Service() {
                     title = title,
                     author = author,
                     isPlaying = isPlaying,
+                    isLive = isLive,
                     artwork = currentArtworkBitmap
                 )
                 postOrUpdateForegroundNotification(notification)
@@ -131,6 +134,7 @@ open class MediaPlaybackService : Service() {
                         title = title,
                         author = author,
                         isPlaying = isPlaying,
+                        isLive = isLive,
                         thumbnailUrl = thumbnailUrl
                     )
                 }
@@ -216,6 +220,7 @@ open class MediaPlaybackService : Service() {
         title: String,
         author: String,
         isPlaying: Boolean,
+        isLive: Boolean,
         artwork: Bitmap?
     ) {
         runCatching {
@@ -228,7 +233,13 @@ open class MediaPlaybackService : Service() {
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, resolvedArtist)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, resolvedArtist)
+                .putString(
+                    MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
+                    if (isLive) "$resolvedArtist • LIVE" else resolvedArtist
+                )
+            if (isLive) {
+                metadataBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, -1L)
+            }
 
             val safeBitmap = artwork?.takeIf { !it.isRecycled }
             if (safeBitmap != null) {
@@ -260,6 +271,7 @@ open class MediaPlaybackService : Service() {
         title: String,
         author: String,
         isPlaying: Boolean,
+        isLive: Boolean,
         thumbnailUrl: String
     ) {
         currentArtworkUrl = thumbnailUrl
@@ -296,11 +308,13 @@ open class MediaPlaybackService : Service() {
                 val activeTitle = lastTitle.ifBlank { title }
                 val activeAuthor = lastAuthor.ifBlank { author }
                 val activePlaying = lastPlayingState
+                val activeLive = lastLiveState || isLive
                 updateMediaSessionMetadataAndState(
                     tabId = tabId,
                     title = activeTitle,
                     author = activeAuthor,
                     isPlaying = activePlaying,
+                    isLive = activeLive,
                     artwork = loadedBitmap
                 )
                 val updatedNotification = buildMediaNotification(
@@ -308,6 +322,7 @@ open class MediaPlaybackService : Service() {
                     title = activeTitle,
                     author = activeAuthor,
                     isPlaying = activePlaying,
+                    isLive = activeLive,
                     artwork = loadedBitmap
                 )
                 runCatching {
@@ -360,6 +375,7 @@ open class MediaPlaybackService : Service() {
         title: String,
         author: String,
         isPlaying: Boolean,
+        isLive: Boolean,
         artwork: Bitmap?
     ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
@@ -407,6 +423,8 @@ open class MediaPlaybackService : Service() {
         }
         val brandLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) "VidTube" else "Bravo"
         val statusText = when {
+            isLive && isPlaying -> if (author.isNotBlank()) "$author • LIVE" else "LIVE • Playing in background"
+            isLive -> if (author.isNotBlank()) "$author • LIVE (Paused)" else "LIVE • Paused"
             author.isNotBlank() && isPlaying -> "$author • Playing in background"
             author.isNotBlank() -> "$author • Paused"
             isPlaying -> "Playing in background • $brandLabel"
@@ -415,7 +433,7 @@ open class MediaPlaybackService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_vidtube)
-            .setSubText(brandLabel)
+            .setSubText(if (isLive) "$brandLabel • LIVE" else brandLabel)
             .setContentTitle(title)
             .setContentText(statusText)
             .setContentIntent(contentPendingIntent)
@@ -466,6 +484,7 @@ open class MediaPlaybackService : Service() {
         private const val EXTRA_MEDIA_AUTHOR = "extra_media_author"
         private const val EXTRA_THUMBNAIL_URL = "extra_thumbnail_url"
         private const val EXTRA_IS_PLAYING = "extra_is_playing"
+        private const val EXTRA_IS_LIVE = "extra_is_live"
         private const val EXTRA_EXPLICIT_USER_ACTION = "extra_explicit_user_action"
 
         private val artworkHttpClient: OkHttpClient by lazy {
@@ -500,6 +519,9 @@ open class MediaPlaybackService : Service() {
         @Volatile
         private var lastPlayingState: Boolean = false
 
+        @Volatile
+        private var lastLiveState: Boolean = false
+
         private fun resetStaticState() {
             isServiceRunning = false
             lastTabId = ""
@@ -507,6 +529,7 @@ open class MediaPlaybackService : Service() {
             lastAuthor = ""
             lastThumbnailUrl = ""
             lastPlayingState = false
+            lastLiveState = false
         }
 
         fun startOrUpdate(
@@ -515,7 +538,8 @@ open class MediaPlaybackService : Service() {
             title: String,
             isPlaying: Boolean,
             author: String = "",
-            thumbnailUrl: String = ""
+            thumbnailUrl: String = "",
+            isLive: Boolean = false
         ) {
             val cleanTitle = title.trim().ifBlank { "Background Media" }
             val cleanAuthor = author.trim()
@@ -526,7 +550,8 @@ open class MediaPlaybackService : Service() {
                 lastTitle == cleanTitle &&
                 lastAuthor == cleanAuthor &&
                 lastThumbnailUrl == cleanThumb &&
-                lastPlayingState == isPlaying
+                lastPlayingState == isPlaying &&
+                lastLiveState == isLive
             ) {
                 return
             }
@@ -539,6 +564,7 @@ open class MediaPlaybackService : Service() {
                     putExtra(EXTRA_MEDIA_AUTHOR, cleanAuthor)
                     putExtra(EXTRA_THUMBNAIL_URL, cleanThumb)
                     putExtra(EXTRA_IS_PLAYING, isPlaying)
+                    putExtra(EXTRA_IS_LIVE, isLive)
                 }
                 if (!isServiceRunning) {
                     runCatching {
@@ -565,6 +591,7 @@ open class MediaPlaybackService : Service() {
                 lastAuthor = cleanAuthor
                 lastThumbnailUrl = cleanThumb
                 lastPlayingState = isPlaying
+                lastLiveState = isLive
             }
         }
 

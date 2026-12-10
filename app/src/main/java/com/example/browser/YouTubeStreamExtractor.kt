@@ -144,7 +144,9 @@ data class ExtractedYouTubeStream(
     val clientName: String = "IFRAME_NOCOOOKIE",
     val preferHlsOverProgressiveMuxed: Boolean = true,
     val fallbackStreams: List<ExtractedYouTubeStream> = emptyList(),
-    val extractedAtMs: Long = System.currentTimeMillis()
+    val extractedAtMs: Long = System.currentTimeMillis(),
+    val isShort: Boolean = false,
+    val isLive: Boolean = false
 ) {
     fun availableQualities(): List<YouTubeQualityOption> = YouTubeQualityOption.entries
 
@@ -189,6 +191,23 @@ object YouTubeStreamExtractor {
     }
 
     /**
+     * Returns true if [rawUrl] is a YouTube Shorts URL (`/shorts/<ID>`).
+     */
+    fun isShortsUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        val isYouTubeHost = host == "youtube.com" ||
+            host == "m.youtube.com" ||
+            host == "www.youtube.com" ||
+            host == "music.youtube.com" ||
+            host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
+        return isYouTubeHost && uri.path.orEmpty().startsWith("/shorts/")
+    }
+
+    /**
      * Detects whether a URL is a YouTube watch page (`youtube.com/watch?v=<ID>`,
      * `m.youtube.com/watch?v=<ID>`, `youtu.be/<ID>`, or `/shorts/<ID>`) and extracts
      * the 11-character `videoId`, or returns `null` if the URL is not a watch page.
@@ -209,7 +228,9 @@ object YouTubeStreamExtractor {
             host == "m.youtube.com" ||
             host == "www.youtube.com" ||
             host == "music.youtube.com" ||
-            host.endsWith(".youtube.com")
+            host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
         if (!isYouTubeHost) return null
 
         // 2. /watch?v=<ID>
@@ -221,6 +242,16 @@ object YouTubeStreamExtractor {
         // 3. /shorts/<ID>
         if (path.startsWith("/shorts/")) {
             val slug = path.removePrefix("/shorts/").substringBefore('/')
+            return sanitizeVideoId(slug)
+        }
+
+        // 4. /live/<ID> or /embed/<ID>
+        if (path.startsWith("/live/")) {
+            val slug = path.removePrefix("/live/").substringBefore('/')
+            return sanitizeVideoId(slug)
+        }
+        if (path.startsWith("/embed/")) {
+            val slug = path.removePrefix("/embed/").substringBefore('/')
             return sanitizeVideoId(slug)
         }
 
@@ -239,12 +270,18 @@ object YouTubeStreamExtractor {
      * with zero network delay.
      */
     fun buildFromFeedItem(item: VideoFeedItem): ExtractedYouTubeStream {
+        val isShortVideo = item.isShort ||
+            item.durationText.equals("SHORT", ignoreCase = true) ||
+            item.durationText.equals("SHORTS", ignoreCase = true)
+        val isLiveStream = !isShortVideo && (item.isLive || item.durationText.equals("LIVE", ignoreCase = true))
         val stream = ExtractedYouTubeStream(
             videoId = item.videoId,
             title = item.title.ifBlank { "YouTube Video" },
             author = item.channelName.ifBlank { "YouTube" },
             thumbnailUrl = item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
-            durationSeconds = parseDurationTextToSeconds(item.durationText)
+            durationSeconds = parseDurationTextToSeconds(item.durationText),
+            isShort = isShortVideo,
+            isLive = isLiveStream
         )
         streamCache[item.videoId] = stream
         return stream

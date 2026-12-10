@@ -39,6 +39,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.lerp
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,6 +59,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -78,14 +82,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
@@ -117,6 +127,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -125,10 +138,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -139,8 +156,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -161,7 +180,9 @@ import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.ui.components.BravoNativeYouTubePlayer
 import com.example.ui.components.CommentRepliesUiState
+import com.example.ui.components.InTreePlayerMenu
 import com.example.ui.components.NativeYouTubePlayerEngine
+import com.example.ui.components.PlayerMode
 import com.example.ui.components.VidTubeAllSubscribedChannelsOverlay
 import com.example.ui.components.VidTubeCommentsPreviewCard
 import com.example.ui.components.VidTubeInTreeCommentsPanel
@@ -189,9 +210,11 @@ import com.example.update.AppUpdateInfo
 import com.example.update.UpdateChecker
 import com.example.update.UpdatePopupState
 import com.example.update.UpdateUiState
+import android.os.SystemClock
 import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -277,6 +300,11 @@ fun VideosHubScreen(
     var isLoadingSubscribedChannels by remember { mutableStateOf(false) }
     var selectedSubscribedChannel by remember { mutableStateOf<SubscribedChannel?>(null) }
     var isAllChannelsOverlayOpen by remember { mutableStateOf(false) }
+
+    // Vertical Shorts Queue state for ad-free in-app Shorts player
+    var shortsQueue by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var activeShortsIndex by remember { mutableIntStateOf(0) }
+    var isPrefetchingShorts by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -837,13 +865,69 @@ fun VideosHubScreen(
         }
     }
 
-    fun startNativeVideoPlayback(item: VideoFeedItem, audioOnly: Boolean = false) {
-        val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
+    fun prefetchMoreShortsIfNeeded(seedVideoId: String) {
+        if (isPrefetchingShorts || seedVideoId.isBlank()) return
+        isPrefetchingShorts = true
+        coroutineScope.launch {
+            try {
+                val fetched = YouTubeFeedRepository.fetchShortsQueue(seedVideoId)
+                if (fetched.isNotEmpty()) {
+                    val existingIds = shortsQueue.map { it.videoId }.toHashSet()
+                    val newItems = fetched.filter { it.videoId !in existingIds }
+                    if (newItems.isNotEmpty()) {
+                        shortsQueue = shortsQueue + newItems
+                    }
+                }
+            } finally {
+                isPrefetchingShorts = false
+            }
+        }
+    }
+
+    fun startNativeVideoPlayback(
+        item: VideoFeedItem,
+        audioOnly: Boolean = false,
+        enterShortsMode: Boolean = (item.isShort || selectedCategory == VideoFeedCategory.SHORTS) && !audioOnly
+    ) {
+        val normalizedItem = if (enterShortsMode && !item.isShort) {
+            item.copy(isShort = true, durationText = item.durationText.ifBlank { "SHORTS" })
+        } else {
+            item
+        }
+        val stream = YouTubeStreamExtractor.buildFromFeedItem(normalizedItem)
         val desiredOverrideQuality = when {
             audioOnly -> YouTubeQualityOption.AUDIO_ONLY
             NativeYouTubePlayerEngine.state.value.selectedQuality == YouTubeQualityOption.AUDIO_ONLY ->
                 NativeYouTubePlayerEngine.getLastNonAudioQuality()
             else -> null
+        }
+        val targetMode = if (enterShortsMode) PlayerMode.SHORTS else PlayerMode.NORMAL
+
+        if (enterShortsMode) {
+            val feedShorts = feedItems.filter { it.isShort || selectedCategory == VideoFeedCategory.SHORTS }
+                .map { if (it.isShort) it else it.copy(isShort = true) }
+            val currentQueue = if (shortsQueue.any { it.videoId == normalizedItem.videoId }) {
+                shortsQueue
+            } else {
+                buildList {
+                    add(normalizedItem)
+                    feedShorts.forEach { candidate ->
+                        if (candidate.videoId != normalizedItem.videoId && none { it.videoId == candidate.videoId }) {
+                            add(candidate)
+                        }
+                    }
+                    shortsQueue.forEach { existing ->
+                        if (none { it.videoId == existing.videoId }) {
+                            add(existing)
+                        }
+                    }
+                }
+            }
+            shortsQueue = currentQueue
+            activeShortsIndex = currentQueue.indexOfFirst { it.videoId == normalizedItem.videoId }.coerceAtLeast(0)
+            if (currentQueue.size - activeShortsIndex <= 3) {
+                prefetchMoreShortsIfNeeded(normalizedItem.videoId)
+            }
         }
 
         // Synchronously update player state (increment playbackRequestId, set isVideoReadyForDisplay = false,
@@ -853,10 +937,11 @@ fun VideosHubScreen(
             tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
             stream = stream,
             coolEcoMode = coolEcoMode,
-            overrideQuality = desiredOverrideQuality
+            overrideQuality = desiredOverrideQuality,
+            playerMode = targetMode
         )
 
-        activeWatchItem = item
+        activeWatchItem = normalizedItem
         isWatchSheetExpanded = !audioOnly
         isExtractionFailedDrm = false
         extractionFailureReason = ""
@@ -868,10 +953,10 @@ fun VideosHubScreen(
 
         // Cancel stale comment coroutines and reset comments state when switching videos
         isCommentsPanelOpen = false
-        loadInitialCommentsForVideo(videoId = item.videoId, sortOrder = CommentSortOrder.TOP)
+        loadInitialCommentsForVideo(videoId = normalizedItem.videoId, sortOrder = CommentSortOrder.TOP)
 
         if (audioOnly) {
-            onShowStatusNotice("Starting background audio: ${item.title}")
+            onShowStatusNotice("Starting background audio: ${normalizedItem.title}")
         }
 
         // Fetch related "Up Next" videos in parallel and keep Up Next auto-play candidates synced
@@ -879,15 +964,68 @@ fun VideosHubScreen(
         coroutineScope.launch {
             isLoadingRelated = true
             val fetchedRelated = YouTubeFeedRepository.fetchRelatedVideos(
-                videoId = item.videoId,
-                fallbackTitle = item.title,
-                fallbackChannel = item.channelName
+                videoId = normalizedItem.videoId,
+                fallbackTitle = normalizedItem.title,
+                fallbackChannel = normalizedItem.channelName
             )
             relatedVideos = fetchedRelated
             NativeYouTubePlayerEngine.updateUpNextCandidates(
                 fetchedRelated.ifEmpty { feedItems }
             )
             isLoadingRelated = false
+        }
+    }
+
+    fun navigateShortsByDelta(delta: Int) {
+        if (shortsQueue.isEmpty()) return
+        val nextIndex = activeShortsIndex + delta
+        if (nextIndex < 0) {
+            onShowStatusNotice("You're at the first Short")
+            return
+        }
+        if (nextIndex >= shortsQueue.size) {
+            activeWatchItem?.videoId?.let { prefetchMoreShortsIfNeeded(it) }
+            onShowStatusNotice("Loading more Shorts...")
+            return
+        }
+        activeShortsIndex = nextIndex
+        val nextShort = shortsQueue[nextIndex]
+        startNativeVideoPlayback(
+            item = nextShort,
+            audioOnly = false,
+            enterShortsMode = true
+        )
+        if (shortsQueue.size - nextIndex <= 3) {
+            prefetchMoreShortsIfNeeded(nextShort.videoId)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        NativeYouTubePlayerEngine.onInterceptedYouTubeUrlListener = { interceptedVideoId, isShortLink ->
+            val matchedItem = shortsQueue.firstOrNull { it.videoId == interceptedVideoId }
+                ?: feedItems.firstOrNull { it.videoId == interceptedVideoId }
+                ?: relatedVideos.firstOrNull { it.videoId == interceptedVideoId }
+                ?: VideoFeedItem(
+                    videoId = interceptedVideoId,
+                    title = if (isShortLink) "YouTube Short" else "YouTube Video",
+                    channelName = "YouTube",
+                    channelAvatarUrl = "",
+                    thumbnailUrl = "https://i.ytimg.com/vi/$interceptedVideoId/hqdefault.jpg",
+                    durationText = if (isShortLink) "SHORTS" else "",
+                    viewCountText = "",
+                    publishedTimeText = "",
+                    isShort = isShortLink
+                )
+            startNativeVideoPlayback(
+                item = if (isShortLink) matchedItem.copy(isShort = true) else matchedItem,
+                audioOnly = false,
+                enterShortsMode = isShortLink
+            )
+        }
+        onDispose {
+            if (NativeYouTubePlayerEngine.onInterceptedYouTubeUrlListener != null) {
+                NativeYouTubePlayerEngine.onInterceptedYouTubeUrlListener = null
+            }
         }
     }
 
@@ -1389,6 +1527,13 @@ fun VideosHubScreen(
                 },
                 onShareVideo = { videoItem ->
                     shareYouTubeVideo(context, videoItem)
+                },
+                canSwipePreviousShort = activeShortsIndex > 0,
+                onSwipeNextShort = {
+                    navigateShortsByDelta(1)
+                },
+                onSwipePreviousShort = {
+                    navigateShortsByDelta(-1)
                 }
             )
         }
@@ -2064,25 +2209,62 @@ fun VidMateVideoCard(
                 }
             }
 
-            // Bottom-right dark pill badge showing video duration (e.g., "16:38")
-            if (item.durationText.isNotBlank()) {
+            // Bottom-right dark pill badge showing video duration, LIVE status, or SHORTS badge
+            val isLiveCard = item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
+            val badgeLabel = when {
+                isLiveCard -> "LIVE"
+                item.isShort && (item.durationText.isBlank() || item.durationText.equals("SHORTS", ignoreCase = true)) -> "SHORTS"
+                item.isShort -> "SHORTS • ${item.durationText}"
+                else -> item.durationText
+            }
+            if (badgeLabel.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = if (item.durationText == "LIVE") Color(0xFFD92D20) else Color(0xCC000000),
+                    color = when {
+                        isLiveCard -> Color(0xFFE60000)
+                        item.isShort -> Color(0xD911161F)
+                        else -> Color(0xCC000000)
+                    },
+                    border = if (isLiveCard || item.isShort) {
+                        BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
+                    } else {
+                        null
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 10.dp, bottom = 9.dp)
                 ) {
-                    Text(
-                        text = item.durationText,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.5.sp
-                        ),
-                        color = Color.White,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
+                    ) {
+                        if (isLiveCard) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        } else if (item.isShort) {
+                            Icon(
+                                imageVector = Icons.Rounded.SmartDisplay,
+                                contentDescription = null,
+                                tint = Color(0xFFFF2B2B),
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = Color.White
+                        )
+                    }
                 }
             }
         }
@@ -2321,7 +2503,10 @@ private fun NativeVideoWatchOverlay(
     onPlayRelatedAudioOnly: (VideoFeedItem) -> Unit,
     onOpenInBrowserTab: (videoId: String) -> Unit,
     onCopyLink: (videoId: String) -> Unit,
-    onShareVideo: (VideoFeedItem) -> Unit
+    onShareVideo: (VideoFeedItem) -> Unit,
+    canSwipePreviousShort: Boolean = false,
+    onSwipeNextShort: () -> Unit = {},
+    onSwipePreviousShort: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -2339,6 +2524,7 @@ private fun NativeVideoWatchOverlay(
     val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
     val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
     val isFullyMinimized = !playerState.isFullscreen && expandFraction <= 0.02f
+    val isShortsPlayerMode = (playerState.playerMode == PlayerMode.SHORTS || item.isShort) && !playerState.isAudioOnlyMode
 
     BoxWithConstraints(
         modifier = Modifier
@@ -2354,24 +2540,57 @@ private fun NativeVideoWatchOverlay(
         val containerWidth = maxWidth
         val containerHeight = maxHeight
         val isTabletTwoColumnWatch = isTablet &&
+            !isShortsPlayerMode &&
             containerWidth >= 840.dp &&
             containerWidth > containerHeight &&
             !playerState.isFullscreen
         val isTabletPortraitWatch = isTablet &&
+            !isShortsPlayerMode &&
             !isTabletTwoColumnWatch &&
             !playerState.isFullscreen
+
+        // Vertical 9:16 Shorts viewport dimensions:
+        // - Phone: full-screen edge-to-edge 9:16 vertical viewport (containerWidth x containerHeight)
+        // - Tablet: centered 9:16 vertical theater frame resting on a deep obsidian #0B0E14 backdrop
+        val shortsTheaterHeight = if (isTablet) {
+            (containerHeight - 24.dp).coerceAtLeast(320.dp)
+        } else {
+            containerHeight
+        }
+        val shortsTheaterWidth = if (isTablet) {
+            minOf((containerWidth - 32.dp).coerceAtLeast(240.dp), shortsTheaterHeight * (9f / 16f))
+        } else {
+            containerWidth
+        }
+        val shortsTheaterLeftX = if (isTablet) {
+            ((containerWidth - shortsTheaterWidth) / 2f).coerceAtLeast(0.dp)
+        } else {
+            0.dp
+        }
+        val shortsTheaterTopY = if (isTablet) {
+            ((containerHeight - shortsTheaterHeight) / 2f).coerceAtLeast(0.dp)
+        } else {
+            0.dp
+        }
 
         val leftColumnWidth = if (isTabletTwoColumnWatch) {
             containerWidth * 0.65f
         } else {
             containerWidth
         }
-        val expandedPlayerWidth = leftColumnWidth
+        val expandedPlayerWidth = if (isShortsPlayerMode) {
+            shortsTheaterWidth
+        } else {
+            leftColumnWidth
+        }
         val expandedPlayerHeight = when {
+            isShortsPlayerMode -> shortsTheaterHeight
             isTabletTwoColumnWatch -> minOf(leftColumnWidth * (9f / 16f), containerHeight * 0.68f)
             isTabletPortraitWatch -> minOf(containerWidth * (9f / 16f), containerHeight * 0.42f)
             else -> containerWidth * (9f / 16f)
         }
+        val expandedPlayerLeftX = if (isShortsPlayerMode) shortsTheaterLeftX else 0.dp
+        val expandedPlayerTopY = if (isShortsPlayerMode) shortsTheaterTopY else 0.dp
 
         // Tablet docked mini-player anchors in the bottom-end (bottom-right) corner with widthIn(max = 400.dp) and 16.dp margin
         val miniBarBottomMargin = if (isTablet) 16.dp else 38.dp
@@ -2759,11 +2978,12 @@ private fun NativeVideoWatchOverlay(
             val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
 
             // Subtle backdrop reveal of the home feed behind the watch sheet during swipe-down
+            // (In Shorts mode, deep obsidian #0B0E14 theater backdrop)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = expandFraction }
-                    .background(colorScheme.background)
+                    .background(if (isShortsPlayerMode) Color(0xFF0B0E14) else colorScheme.background)
                     .clickable(
                         enabled = expandFraction > 0.5f,
                         interactionSource = remember { MutableInteractionSource() },
@@ -2771,7 +2991,10 @@ private fun NativeVideoWatchOverlay(
                     ) { /* consume background taps while expanded */ }
             )
 
-            if (isTabletTwoColumnWatch) {
+            if (isShortsPlayerMode) {
+                // Dedicated vertical Shorts mode uses the full-screen / 9:16 theater viewport in Layer 1
+                // and VidTubeShortsHudOverlay in Layer 1b (no 16:9 Up Next metadata sheet underneath).
+            } else if (isTabletTwoColumnWatch) {
                 // YouTube-Style Two-Column Tablet Landscape Watch Layout (Zero-Detach Single AndroidView)
                 Row(
                     modifier = Modifier
@@ -3097,14 +3320,17 @@ private fun NativeVideoWatchOverlay(
         val miniVideoHeightPx = with(density) { miniPlayerVideoHeight.toPx().coerceAtLeast(1f) }
         val miniOffsetXPx = with(density) { (miniBarLeftX + 6.dp).toPx() }
         val miniOffsetYPx = with(density) { (miniBarTopY + 6.dp).toPx() }
+        val expandedLeftXPx = with(density) { expandedPlayerLeftX.toPx() }
+        val expandedTopYPx = with(density) { expandedPlayerTopY.toPx() }
 
         val targetScaleX = (miniVideoWidthPx / expandedPlayerWidthPx).coerceIn(0.05f, 1f)
         val targetScaleY = (miniVideoHeightPx / expandedPlayerHeightPx).coerceIn(0.05f, 1f)
         val currentScaleX = if (isFullyMinimized) 0.01f else 1f + (targetScaleX - 1f) * miniProgress
         val currentScaleY = if (isFullyMinimized) 0.01f else 1f + (targetScaleY - 1f) * miniProgress
-        val currentTranslationX = miniOffsetXPx * miniProgress
-        val currentTranslationY = (miniOffsetYPx * miniProgress) + (dismissProgress * dismissSlidePx)
-        val playerCornerRadius = lerp(0.dp, 11.dp, miniProgress)
+        val currentTranslationX = expandedLeftXPx + (miniOffsetXPx - expandedLeftXPx) * miniProgress
+        val currentTranslationY = expandedTopYPx + ((miniOffsetYPx - expandedTopYPx) * miniProgress) + (dismissProgress * dismissSlidePx)
+        val expandedCorner = if (isShortsPlayerMode && isTablet) 16.dp else 0.dp
+        val playerCornerRadius = lerp(expandedCorner, 11.dp, miniProgress)
         val liveVideoAlpha = if (isFullyMinimized) {
             0f
         } else {
@@ -3156,6 +3382,108 @@ private fun NativeVideoWatchOverlay(
             )
         }
 
+        // Layer 1b (Dedicated Ad-Free Vertical Shorts HUD + In-Tree Comments Bottom Sheet):
+        if (isShortsPlayerMode && !playerState.isFullscreen && !isFullyMinimized && expandFraction > 0.45f) {
+            val shortsHudAlpha = ((expandFraction - 0.45f) / 0.55f).coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .offset(x = expandedPlayerLeftX, y = expandedPlayerTopY)
+                    .size(width = expandedPlayerWidth, height = expandedPlayerHeight)
+                    .graphicsLayer { alpha = shortsHudAlpha }
+                    .clip(RoundedCornerShape(expandedCorner))
+                    .testTag("vidtube_shorts_player_hud")
+            ) {
+                if (!playerState.isInTreeMenuOpen) {
+                    VidTubeShortsHudOverlay(
+                        item = item,
+                        playerState = playerState,
+                        authState = authState,
+                        commentsState = commentsState,
+                        isTablet = isTablet,
+                        showGuestLikePrompt = showGuestLikePrompt,
+                        onToggleGuestLikePrompt = { showGuestLikePrompt = !showGuestLikePrompt },
+                        onDismissGuestLikePrompt = { showGuestLikePrompt = false },
+                        onStartSignIn = onStartSignIn,
+                        onToggleVideoLike = onToggleVideoLike,
+                        onOpenCommentsPanel = onOpenCommentsPanel,
+                        onBackOrMinimize = onMinimizeToMiniPlayer,
+                        onMinimizeWithBackgroundAudio = {
+                            onMinimizeToMiniPlayer()
+                        },
+                        canSwipePreviousShort = canSwipePreviousShort,
+                        onSwipeNextShort = onSwipeNextShort,
+                        onSwipePreviousShort = onSwipePreviousShort
+                    )
+                }
+
+                // In-Tree Comments Bottom Sheet over the Shorts Player (constrained to max 460.dp width on tablets
+                // while the Short continues playing smoothly behind it!)
+                AnimatedVisibility(
+                    visible = isCommentsPanelOpen,
+                    enter = slideInVertically(
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = Spring.StiffnessMedium
+                        ),
+                        initialOffsetY = { it }
+                    ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
+                    exit = slideOutVertically(
+                        animationSpec = tween(150, easing = FastOutSlowInEasing),
+                        targetOffsetY = { it }
+                    ) + fadeOut(tween(140)),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(14f)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.BottomCenter,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                onCloseCommentsPanel()
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = if (isTablet) 460.dp else 600.dp)
+                                .fillMaxHeight(0.68f)
+                                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { /* consume inside sheet */ }
+                                .testTag("shorts_in_tree_comments_sheet")
+                        ) {
+                            VidTubeInTreeCommentsPanel(
+                                commentsState = commentsState,
+                                authState = authState,
+                                autoFocusComposer = autoFocusCommentComposer,
+                                onConsumeAutoFocusComposer = onConsumeAutoFocusCommentComposer,
+                                onClosePanel = onCloseCommentsPanel,
+                                onSelectSortOrder = onSelectCommentSort,
+                                onLoadMoreComments = onLoadMoreComments,
+                                onToggleReplies = onToggleCommentReplies,
+                                onLoadMoreReplies = onLoadMoreCommentReplies,
+                                onRetryInitial = onRetryLoadComments,
+                                onStartSignIn = onStartSignIn,
+                                onSubmitComment = onSubmitNewComment,
+                                onSelectReplyTarget = onSelectCommentReplyTarget,
+                                onSubmitReply = onSubmitCommentReply,
+                                onClearPostNotice = onClearCommentPostNotice,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Layer 2 (Thumbnail-Only Rounded Mini-Player Card — Zero Live Video Behind Mini-Player):
         // Renders as a single cleanly clipped elevated card (RoundedCornerShape(16.dp), Modifier.clip(RoundedCornerShape(16.dp))).
         // Inside the left slot (Modifier.padding(6.dp)), renders ONLY the current video's 16:9 thumbnail (96.dp x 54.dp)
@@ -3164,17 +3492,20 @@ private fun NativeVideoWatchOverlay(
         if (!playerState.isFullscreen && expandFraction < 0.98f) {
             val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
             val miniMetadataAlpha = (((miniProgress - 0.16f) / 0.84f) * (1f - dismissProgress)).coerceIn(0f, 1f)
-            val currentCardX = lerp(0.dp, miniBarLeftX, miniProgress)
-            val currentCardY = lerp(0.dp, miniBarTopY, miniProgress)
+            val currentCardX = lerp(expandedPlayerLeftX, miniBarLeftX, miniProgress)
+            val currentCardY = lerp(expandedPlayerTopY, miniBarTopY, miniProgress)
             val currentCardWidth = lerp(expandedPlayerWidth, miniBarWidth, miniProgress)
             val currentCardHeight = lerp(expandedPlayerHeight, miniBarHeight, miniProgress)
-            val currentCardCorner = lerp(0.dp, 16.dp, miniProgress)
+            val currentCardCorner = lerp(expandedCorner, 16.dp, miniProgress)
             val resolvedMiniThumbUrl = if (item.videoId.isNotBlank()) {
                 item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" }
             } else {
                 item.thumbnailUrl
             }
-            val playbackProgressFraction = if (playerState.durationMs > 0L) {
+            val isLiveInMiniPlayer = playerState.isLive || item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
+            val playbackProgressFraction = if (isLiveInMiniPlayer) {
+                1f
+            } else if (playerState.durationMs > 0L) {
                 (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
             } else {
                 0f
@@ -3270,21 +3601,55 @@ private fun NativeVideoWatchOverlay(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = if (playerState.isAudioOnlyMode) {
-                                        "${item.channelName} • Background Audio"
-                                    } else {
-                                        item.channelName
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (playerState.isAudioOnlyMode) {
-                                        colorScheme.primary
-                                    } else {
-                                        colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (isLiveInMiniPlayer) {
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = Color(0xFFE60000),
+                                            modifier = Modifier.testTag("mini_player_live_badge")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.White)
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = "LIVE",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 9.sp
+                                                    ),
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = if (playerState.isAudioOnlyMode) {
+                                            "${item.channelName} • Background Audio"
+                                        } else {
+                                            item.channelName
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (playerState.isAudioOnlyMode) {
+                                            colorScheme.primary
+                                        } else {
+                                            colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
 
                             Spacer(modifier = Modifier.width(8.dp))
@@ -3350,6 +3715,7 @@ private fun NativeVideoWatchOverlay(
                     }
 
                     // Inset 2.dp playback progress bar strictly inside the bottom edge of the clipped mini-player card
+                    // (Solid subtle crimson indicator when playing a LIVE stream)
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
@@ -3362,7 +3728,7 @@ private fun NativeVideoWatchOverlay(
                                 modifier = Modifier
                                     .fillMaxHeight()
                                     .fillMaxWidth(playbackProgressFraction)
-                                    .background(colorScheme.primary)
+                                    .background(if (isLiveInMiniPlayer) Color(0xFFE60000) else colorScheme.primary)
                             )
                         }
                     }
@@ -3370,6 +3736,644 @@ private fun NativeVideoWatchOverlay(
             }
         }
     }
+}
+
+/**
+ * Dedicated Ad-Free Vertical Shorts HUD Overlay (`VidTubeShortsHudOverlay`):
+ * - Crisp vertical swipe-up (next Short) and swipe-down (previous Short) gestures (`pointerInput(Unit)` with `rememberUpdatedState`)
+ * - Single-tap Play/Pause toggle with a brief centered frosted play/pause fade indicator
+ * - Top bar: Top-left Back button, compact `AD-FREE` badge, and top-right compact Quality (`360p`/manual lock) and CC (Subtitles) pills (`Color(0xCC11161F)` + `Color.White`) opening the existing in-tree pickers
+ * - Right vertical action rail (Bottom-End): Like button + live count, Comments button + count, Mute/Unmute toggle, and Background Audio / Minimize button
+ * - Bottom-left metadata (channel avatar + channel name + 2-line video title over a subtle bottom dark scrim gradient) + slim `2.5.dp` bottom-edge precision scrubber with scrub-preview bubble
+ */
+@Composable
+private fun VidTubeShortsHudOverlay(
+    item: VideoFeedItem,
+    playerState: com.example.ui.components.NativePlayerUiState,
+    authState: YouTubeAuthState,
+    commentsState: VideoCommentsUiState,
+    isTablet: Boolean,
+    showGuestLikePrompt: Boolean,
+    onToggleGuestLikePrompt: () -> Unit,
+    onDismissGuestLikePrompt: () -> Unit,
+    onStartSignIn: () -> Unit,
+    onToggleVideoLike: () -> Unit,
+    onOpenCommentsPanel: () -> Unit,
+    onBackOrMinimize: () -> Unit,
+    onMinimizeWithBackgroundAudio: () -> Unit,
+    canSwipePreviousShort: Boolean,
+    onSwipeNextShort: () -> Unit,
+    onSwipePreviousShort: () -> Unit
+) {
+    val density = LocalDensity.current
+    val frostedPillFill = Color(0xCC11161F)
+    val frostedPillBorder = Color.White.copy(alpha = 0.22f)
+    val activeEmerald = Color(0xFF10B981)
+    val crimsonPrimary = Color(0xFFE60000)
+
+    var showTapPlayPauseIndicator by remember { mutableStateOf(false) }
+    var tapIndicatorTick by remember { mutableLongStateOf(0L) }
+    var isScrubbingShort by remember { mutableStateOf(false) }
+    var shortScrubFraction by remember { mutableFloatStateOf(0f) }
+    var shortScrubberWidthPx by remember { mutableIntStateOf(0) }
+    var shortBubbleWidthPx by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(tapIndicatorTick) {
+        if (tapIndicatorTick > 0L) {
+            showTapPlayPauseIndicator = true
+            delay(550L)
+            showTapPlayPauseIndicator = false
+        }
+    }
+
+    val currentCanSwipePrev by rememberUpdatedState(canSwipePreviousShort)
+    val currentOnSwipeNext by rememberUpdatedState(onSwipeNextShort)
+    val currentOnSwipePrev by rememberUpdatedState(onSwipePreviousShort)
+    val currentOnMinimize by rememberUpdatedState(onBackOrMinimize)
+    val currentIsScrubbing by rememberUpdatedState(isScrubbingShort)
+    val swipeThresholdPx = with(density) { 64.dp.toPx() }
+
+    val shortsVerticalSwipeModifier = Modifier.pointerInput(Unit) {
+        val velocityTracker = VelocityTracker()
+        var totalDragY = 0f
+        var isDragging = false
+        var lastVelY = 0f
+        try {
+            detectVerticalDragGestures(
+                onDragStart = {
+                    if (currentIsScrubbing) return@detectVerticalDragGestures
+                    velocityTracker.resetTracking()
+                    totalDragY = 0f
+                    lastVelY = 0f
+                    isDragging = true
+                },
+                onVerticalDrag = { change, dragAmount ->
+                    if (!isDragging || currentIsScrubbing) return@detectVerticalDragGestures
+                    change.consume()
+                    totalDragY += dragAmount
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    val tracked = velocityTracker.calculateVelocity().y
+                    if (tracked.isFinite()) {
+                        lastVelY = tracked
+                    }
+                },
+                onDragEnd = {
+                    if (isDragging) {
+                        isDragging = false
+                        val velY = velocityTracker.calculateVelocity().y.takeIf { it.isFinite() && kotlin.math.abs(it) > 1f } ?: lastVelY
+                        when {
+                            totalDragY < -swipeThresholdPx || velY < -520f -> {
+                                currentOnSwipeNext()
+                            }
+                            totalDragY > swipeThresholdPx || velY > 520f -> {
+                                if (currentCanSwipePrev) {
+                                    currentOnSwipePrev()
+                                } else if (totalDragY > swipeThresholdPx * 1.35f) {
+                                    currentOnMinimize()
+                                } else {
+                                    currentOnSwipePrev()
+                                }
+                            }
+                        }
+                    }
+                },
+                onDragCancel = {
+                    isDragging = false
+                    totalDragY = 0f
+                }
+            )
+        } finally {
+            isDragging = false
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(shortsVerticalSwipeModifier)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                NativeYouTubePlayerEngine.togglePlayPause()
+                tapIndicatorTick = SystemClock.uptimeMillis()
+            }
+    ) {
+        // Subtle Top & Bottom Dark Scrim Gradients so white HUD controls & metadata stay legible on bright vertical frames
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(110.dp)
+                .align(Alignment.TopCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Black.copy(alpha = 0.68f), Color.Transparent)
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                    )
+                )
+        )
+
+        // Brief Centered Frosted Play/Pause Fade Indicator on Single Tap
+        AnimatedVisibility(
+            visible = showTapPlayPauseIndicator || (!playerState.isPlaying && playerState.isVideoReadyForDisplay),
+            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 1.08f, animationSpec = tween(180)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = frostedPillFill,
+                border = BorderStroke(1.dp, frostedPillBorder),
+                modifier = Modifier.size(64.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playerState.isPlaying) "Pause Short" else "Play Short",
+                        tint = Color.White,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+            }
+        }
+
+        // Top Bar: Top-Left Back Button + AD-FREE badge, Top-Right Quality & CC (Subtitles) pills
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .then(if (!isTablet) Modifier.statusBarsPadding() else Modifier)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = frostedPillFill,
+                    border = BorderStroke(1.dp, frostedPillBorder),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onBackOrMinimize)
+                        .testTag("shorts_hud_back_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back from Shorts",
+                            tint = Color.White,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = activeEmerald,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                ) {
+                    Text(
+                        text = "AD-FREE",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.5.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.5.dp)
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // CC (Subtitles) pill opening in-tree Subtitles picker
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (playerState.captionsEnabled) activeEmerald else frostedPillFill,
+                    border = BorderStroke(1.dp, frostedPillBorder),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (!playerState.captionsEnabled &&
+                                playerState.isVideoReadyForDisplay &&
+                                playerState.availableCaptionTracks.isEmpty()
+                            ) {
+                                NativeYouTubePlayerEngine.requestInTreeMenu(InTreePlayerMenu.SUBTITLES)
+                            }
+                            NativeYouTubePlayerEngine.toggleCaptions()
+                        }
+                        .testTag("shorts_hud_cc_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.captionsEnabled) {
+                                Icons.Rounded.ClosedCaption
+                            } else {
+                                Icons.Rounded.ClosedCaptionDisabled
+                            },
+                            contentDescription = "Subtitles",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "CC",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = Color.White
+                        )
+                    }
+                }
+
+                // Quality pill opening in-tree Quality picker
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = frostedPillFill,
+                    border = BorderStroke(1.dp, frostedPillBorder),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            NativeYouTubePlayerEngine.requestInTreeMenu(InTreePlayerMenu.QUALITY)
+                        }
+                        .testTag("shorts_hud_quality_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.HighQuality,
+                            contentDescription = "Short Quality",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = playerState.resolvedQualityBadge,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        // Right Vertical Action Rail (Bottom-End): Like, Comments, Mute/Unmute, Background Audio / Minimize
+        val isLiked = commentsState.videoLikeStatus == VideoLikeStatus.LIKE
+        val likeLabel = commentsState.videoLikeCountText.ifBlank { if (isLiked) "Liked" else "Like" }
+        val commentsLabel = commentsState.totalCountText.ifBlank { "Comments" }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .then(if (!isTablet) Modifier.navigationBarsPadding() else Modifier)
+                .padding(end = 12.dp, bottom = 36.dp)
+        ) {
+            // 1. Like Action
+            ShortsRailActionItem(
+                icon = if (isLiked) Icons.Rounded.ThumbUp else Icons.Outlined.ThumbUp,
+                label = likeLabel,
+                isActive = isLiked,
+                activeColor = crimsonPrimary,
+                testTag = "shorts_hud_like_button",
+                onClick = {
+                    if (authState.isSignedIn) {
+                        onDismissGuestLikePrompt()
+                        onToggleVideoLike()
+                    } else {
+                        onToggleGuestLikePrompt()
+                    }
+                }
+            )
+
+            // 2. Comments Action (opens in-tree bottom sheet while Short keeps playing)
+            ShortsRailActionItem(
+                icon = Icons.AutoMirrored.Rounded.Comment,
+                label = commentsLabel,
+                isActive = false,
+                testTag = "shorts_hud_comments_button",
+                onClick = onOpenCommentsPanel
+            )
+
+            // 3. Mute / Unmute Toggle
+            ShortsRailActionItem(
+                icon = if (playerState.isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                label = if (playerState.isMuted) "Muted" else "Sound",
+                isActive = playerState.isMuted,
+                activeColor = Color(0xFF3B82F6),
+                testTag = "shorts_hud_mute_button",
+                onClick = {
+                    NativeYouTubePlayerEngine.toggleMute()
+                }
+            )
+
+            // 4. Background Audio / Minimize into docked thumbnail-only mini-player
+            ShortsRailActionItem(
+                icon = Icons.Rounded.Headphones,
+                label = "Mini",
+                isActive = false,
+                testTag = "shorts_hud_minimize_audio_button",
+                onClick = onMinimizeWithBackgroundAudio
+            )
+        }
+
+        // Bottom-Left Metadata (Channel Avatar + Channel Name + 2-Line Video Title + Guest Like Prompt)
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .then(if (!isTablet) Modifier.navigationBarsPadding() else Modifier)
+                .padding(start = 14.dp, end = 78.dp, bottom = 30.dp)
+        ) {
+            AnimatedVisibility(visible = showGuestLikePrompt && !authState.isSignedIn) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = frostedPillFill,
+                    border = BorderStroke(1.dp, crimsonPrimary.copy(alpha = 0.65f)),
+                    modifier = Modifier.testTag("shorts_like_guest_signin_prompt")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "Sign in to like Shorts",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = Color.White
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = crimsonPrimary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable {
+                                    onDismissGuestLikePrompt()
+                                    onStartSignIn()
+                                }
+                        ) {
+                            Text(
+                                text = "Sign In",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.5.sp
+                                ),
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                ChannelAvatarBadge(
+                    avatarUrl = item.channelAvatarUrl,
+                    channelName = item.channelName,
+                    sizeDp = 32
+                )
+                Text(
+                    text = item.channelName.ifBlank { "YouTube Creator" },
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = crimsonPrimary.copy(alpha = 0.90f)
+                ) {
+                    Text(
+                        text = "SHORTS",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp
+                ),
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Slim 2.5.dp Bottom-Edge Precision Scrubber with Floating Scrub-Preview Bubble
+        val shortDurationMs = playerState.durationMs.coerceAtLeast(1L)
+        val shortPosMs = if (isScrubbingShort) {
+            (shortScrubFraction * shortDurationMs).toLong()
+        } else {
+            playerState.positionMs.coerceIn(0L, shortDurationMs)
+        }
+        val activeShortFraction = (shortPosMs.toFloat() / shortDurationMs.toFloat()).coerceIn(0f, 1f)
+        val currentShortDurationMsState by rememberUpdatedState(shortDurationMs)
+
+        Box(
+            contentAlignment = Alignment.BottomStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .align(Alignment.BottomCenter)
+                .then(if (!isTablet) Modifier.navigationBarsPadding() else Modifier)
+                .onSizeChanged { shortScrubberWidthPx = it.width }
+                .testTag("shorts_hud_bottom_scrubber")
+        ) {
+            if (isScrubbingShort && shortScrubberWidthPx > 0) {
+                val thumbX = activeShortFraction * shortScrubberWidthPx.toFloat()
+                val maxBubbleX = (shortScrubberWidthPx - shortBubbleWidthPx).coerceAtLeast(0)
+                val clampedX = (thumbX - (shortBubbleWidthPx / 2f)).toInt().coerceIn(0, maxBubbleX)
+                val bubbleOffsetY = -with(density) { 26.dp.roundToPx() }
+
+                Surface(
+                    shape = RoundedCornerShape(7.dp),
+                    color = frostedPillFill,
+                    border = BorderStroke(1.dp, crimsonPrimary.copy(alpha = 0.85f)),
+                    modifier = Modifier
+                        .onSizeChanged { shortBubbleWidthPx = it.width }
+                        .offset { IntOffset(x = clampedX, y = bubbleOffsetY) }
+                        .testTag("shorts_hud_scrub_preview_bubble")
+                ) {
+                    Text(
+                        text = "${formatShortTimeMs(shortPosMs)} / ${formatShortTimeMs(shortDurationMs)}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            var fraction = (down.position.x / widthPx).coerceIn(0f, 1f)
+                            isScrubbingShort = true
+                            shortScrubFraction = fraction
+                            try {
+                                var pointerId = down.id
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                        ?: event.changes.firstOrNull()
+                                        ?: break
+                                    pointerId = change.id
+                                    change.consume()
+                                    if (!change.pressed) break
+                                    fraction = (change.position.x / widthPx).coerceIn(0f, 1f)
+                                    shortScrubFraction = fraction
+                                }
+                            } finally {
+                                isScrubbingShort = false
+                                val targetMs = (fraction.coerceIn(0f, 1f) * currentShortDurationMsState).toLong()
+                                NativeYouTubePlayerEngine.seekToMs(targetMs)
+                            }
+                        }
+                    }
+            ) {
+                val trackH = if (isScrubbingShort) 5.dp.toPx() else 2.5.dp.toPx()
+                val topY = size.height - trackH
+                val totalW = size.width.coerceAtLeast(1f)
+                drawRect(
+                    color = Color.White.copy(alpha = 0.26f),
+                    topLeft = Offset(0f, topY),
+                    size = Size(totalW, trackH)
+                )
+                val fillW = (totalW * activeShortFraction).coerceIn(0f, totalW)
+                if (fillW > 0f) {
+                    drawRect(
+                        color = crimsonPrimary,
+                        topLeft = Offset(0f, topY),
+                        size = Size(fillW, trackH)
+                    )
+                }
+                if (isScrubbingShort) {
+                    val thumbR = 6.dp.toPx()
+                    drawCircle(
+                        color = Color.White,
+                        radius = thumbR,
+                        center = Offset(fillW.coerceIn(thumbR, (totalW - thumbR).coerceAtLeast(thumbR)), topY + trackH / 2f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortsRailActionItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    isActive: Boolean,
+    activeColor: Color = Color(0xFFE60000),
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .testTag(testTag)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = if (isActive) activeColor else Color(0xCC11161F),
+            border = BorderStroke(
+                1.dp,
+                if (isActive) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.22f)
+            ),
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = Color.White,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.5.sp
+            ),
+            color = Color.White,
+            maxLines = 1
+        )
+    }
+}
+
+private fun formatShortTimeMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", min, sec)
 }
 
 @Composable

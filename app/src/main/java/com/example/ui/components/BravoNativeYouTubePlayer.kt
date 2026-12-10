@@ -116,8 +116,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import coil.compose.AsyncImage
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -187,6 +189,18 @@ data class YouTubeCaptionTrack(
         }
 }
 
+enum class PlayerMode {
+    NORMAL,
+    SHORTS
+}
+
+enum class InTreePlayerMenu {
+    NONE,
+    SUBTITLES,
+    QUALITY,
+    SPEED
+}
+
 data class NativePlayerUiState(
     val activeTabId: String? = null,
     val videoId: String? = null,
@@ -212,15 +226,18 @@ data class NativePlayerUiState(
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val isDirectWatchFallbackMode: Boolean = false
+    val isDirectWatchFallbackMode: Boolean = false,
+    val playerMode: PlayerMode = PlayerMode.NORMAL,
+    val isShort: Boolean = false,
+    val isLive: Boolean = false,
+    val isDvrEnabled: Boolean = false,
+    val liveEdgeSeconds: Double = 0.0,
+    val isAtLiveEdge: Boolean = true,
+    val isLiveStreamEnded: Boolean = false,
+    val showReconnectLivePill: Boolean = false,
+    val requestedInTreeMenu: InTreePlayerMenu = InTreePlayerMenu.NONE,
+    val isInTreeMenuOpen: Boolean = false
 )
-
-private enum class InTreePlayerMenu {
-    NONE,
-    SUBTITLES,
-    QUALITY,
-    SPEED
-}
 
 /**
  * Zero-403 Embedded YouTube IFrame Player Engine inside a single never-detached
@@ -295,6 +312,7 @@ object NativeYouTubePlayerEngine {
     var onPlaybackFailureFallbackToWeb: ((tabId: String, videoId: String) -> Unit)? = null
     var onVideosHubPlaybackExhausted: ((videoId: String, reason: String) -> Unit)? = null
     var onActiveVideoChangedListener: ((item: VideoFeedItem, isNewVideo: Boolean) -> Unit)? = null
+    var onInterceptedYouTubeUrlListener: ((videoId: String, isShort: Boolean) -> Unit)? = null
 
     @Volatile
     private var upNextCandidates: List<VideoFeedItem> = emptyList()
@@ -516,6 +534,7 @@ object NativeYouTubePlayerEngine {
                     'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { display: none !important; visibility: hidden !important; opacity: 0 !important; } ' +
                     'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer, ytm-slim-video-metadata-section-renderer, ' +
                     'ytm-item-section-renderer, ytm-comment-section-renderer, ytm-single-column-watch-next-results-renderer > *:not(.player-container):not(#player-container-id), ' +
+                    'ytm-reel-shelf-renderer, ytm-reel-player-overlay-renderer, ytm-shorts-player-controls, .reel-player-overlay-main-content, .shorts-player-overlay, ' +
                     '.related-chips-slot-wrapper, #header-bar, .watch-below-the-player, ytm-companion-ad-renderer, ytm-promoted-sparkles-web-renderer, ' +
                     '.player-controls-content, #player-control-overlay, .ytp-chrome-top, .ytp-chrome-bottom, .ytp-pause-overlay, .ytp-Watermark, .ytp-error, ytm-player-error-message-renderer { ' +
                     'display: none !important; visibility: hidden !important; height: 0 !important; pointer-events: none !important; } ' +
@@ -528,9 +547,97 @@ object NativeYouTubePlayerEngine {
                     'video, video.html5-main-video { ' +
                     'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
                     'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                    'margin: auto !important; transform: none !important; object-fit: contain !important; background: transparent !important; display: block !important; visibility: visible !important; opacity: 1 !important; }';
+                    'margin: auto !important; transform: none !important; object-fit: contain !important; background: transparent !important; display: block !important; visibility: visible !important; opacity: 1 !important; } ' +
+                    'html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video, html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video.html5-main-video { object-fit: cover !important; } ' +
+                    'html.vidtube-shorts-mode.vidtube-tablet-mode video, html.vidtube-shorts-mode.vidtube-tablet-mode video.html5-main-video { object-fit: contain !important; }';
                 (document.head || document.documentElement).appendChild(style);
             }
+
+            window.bravoSetShortsMode = function(isShort, isTablet) {
+                window.__vidtubeIsShortMode = !!isShort;
+                window.__vidtubeIsTabletDevice = !!isTablet;
+                try {
+                    if (document.documentElement) {
+                        if (window.__vidtubeIsShortMode) {
+                            document.documentElement.classList.add('vidtube-shorts-mode');
+                        } else {
+                            document.documentElement.classList.remove('vidtube-shorts-mode');
+                        }
+                        if (window.__vidtubeIsTabletDevice) {
+                            document.documentElement.classList.add('vidtube-tablet-mode');
+                        } else {
+                            document.documentElement.classList.remove('vidtube-tablet-mode');
+                        }
+                    }
+                } catch (e) {}
+            };
+            window.bravoSetShortsMode(!!window.__vidtubeIsShortMode, !!window.__vidtubeIsTabletDevice);
+
+            function detectAndReportDirectLiveStatus(v) {
+                try {
+                    if (window.__vidtubeIsShortMode) return;
+                    var mp = document.getElementById('movie_player');
+                    var isLiveNow = !!window.__vidtubeIsLive;
+                    if (mp && typeof mp.getVideoData === 'function') {
+                        var vd = mp.getVideoData();
+                        if (vd && (vd.isLive === true || vd.isLiveContent === true || vd.isLiveHeadPlayable === true)) {
+                            isLiveNow = true;
+                        }
+                    }
+                    if (!isLiveNow) {
+                        var liveBadge = document.querySelector('.ytp-live-badge, .ytm-live-badge, [class*="live-badge" i]');
+                        if (liveBadge && liveBadge.offsetParent !== null) {
+                            isLiveNow = true;
+                        }
+                    }
+                    if (!isLiveNow && v && (v.duration === Infinity || v.duration > 43200)) {
+                        isLiveNow = true;
+                    }
+                    var liveEdgeSec = 0;
+                    if (mp && typeof mp.getDuration === 'function') {
+                        var mpDur = mp.getDuration();
+                        if (typeof mpDur === 'number' && isFinite(mpDur) && mpDur > 0) {
+                            liveEdgeSec = mpDur;
+                        }
+                    }
+                    if (v && v.seekable && v.seekable.length > 0) {
+                        var seekEnd = v.seekable.end(v.seekable.length - 1);
+                        if (typeof seekEnd === 'number' && isFinite(seekEnd) && seekEnd > liveEdgeSec) {
+                            liveEdgeSec = seekEnd;
+                        }
+                    }
+                    var isDvr = isLiveNow && liveEdgeSec > 45;
+                    window.__vidtubeIsLive = isLiveNow;
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStatusChanged === 'function') {
+                        window.BravoPlayerBridge.onLiveStatusChanged(!!isLiveNow, !!isDvr, liveEdgeSec || 0);
+                    }
+                } catch (e) {}
+            }
+
+            window.bravoSeekToLiveEdge = function() {
+                try {
+                    var mp = document.getElementById('movie_player');
+                    var v = document.querySelector('video');
+                    var targetEdge = 0;
+                    if (mp && typeof mp.getDuration === 'function') {
+                        var d = mp.getDuration();
+                        if (typeof d === 'number' && isFinite(d) && d > 0) targetEdge = d;
+                    }
+                    if (v && v.seekable && v.seekable.length > 0) {
+                        var se = v.seekable.end(v.seekable.length - 1);
+                        if (typeof se === 'number' && isFinite(se) && se > targetEdge) targetEdge = se;
+                    }
+                    if (targetEdge > 0) {
+                        if (mp && typeof mp.seekTo === 'function') {
+                            mp.seekTo(targetEdge, true);
+                        } else if (v) {
+                            v.currentTime = targetEdge;
+                        }
+                    }
+                    window.bravoPlay();
+                    window.enforceBravoUnmute();
+                } catch (e) {}
+            };
 
             window.enforceBravoUnmute = function() {
                 if (window.__bravoUserMuted) return;
@@ -781,7 +888,9 @@ object NativeYouTubePlayerEngine {
                             if (typeof mp.setPlaybackQuality === 'function') mp.setPlaybackQuality(resolvedLevel);
                         }
                     }
-                    if (!skipSeekFlush && mp && typeof mp.seekTo === 'function') {
+                    // NEVER run seek-flushing on live streams — prevents live buffer jumps & restarts!
+                    var allowFlush = !skipSeekFlush && !window.__vidtubeIsLive;
+                    if (allowFlush && mp && typeof mp.seekTo === 'function') {
                         try { mp.seekTo(Math.max(0, resumeTime - 0.05), true); } catch (e) {}
                     }
                     if (!skipSeekFlush && wasPlaying) {
@@ -867,7 +976,7 @@ object NativeYouTubePlayerEngine {
                 if (!isExpectedFallbackVideoLoaded()) return;
                 var mp = document.getElementById('movie_player');
                 var isAd = mp && (mp.classList.contains('ad-showing') || mp.classList.contains('ad-interrupting'));
-                if (!isAd && !v.paused && v.readyState >= 2 && v.currentTime > 0.05) {
+                if (!isAd && !v.paused && v.readyState >= 2 && (v.currentTime > 0.05 || window.__vidtubeIsLive)) {
                     window.__bravoFirstFrameFired = true;
                     window.__bravoFirstFrameSentForId = activeReqId;
                     if (window.BravoPlayerBridge) {
@@ -890,6 +999,7 @@ object NativeYouTubePlayerEngine {
                 v.addEventListener('loadedmetadata', function() {
                     window.__bravoInternalAllowPause = false;
                     window.enforceBravoUnmute();
+                    detectAndReportDirectLiveStatus(v);
                     reportDirectWatchQualities();
                     if (window.__vidtubePreferredQuality && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
                         window.bravoSetQuality(window.__vidtubePreferredQuality, true);
@@ -918,6 +1028,7 @@ object NativeYouTubePlayerEngine {
                 v.addEventListener('playing', function() {
                     window.__bravoInternalAllowPause = false;
                     window.enforceBravoUnmute();
+                    detectAndReportDirectLiveStatus(v);
                     var availDirect = reportDirectWatchQualities();
                     reportDirectWatchActiveVideo();
                     if (window.__vidtubePreferredQuality && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
@@ -973,12 +1084,18 @@ object NativeYouTubePlayerEngine {
                     if (!window.__bravoUserMuted && v.muted) {
                         window.enforceBravoUnmute();
                     }
+                    detectAndReportDirectLiveStatus(v);
                     checkFallbackFirstFrame(v);
                     if (!window.__isAppInBackground && isExpectedFallbackVideoLoaded() && window.BravoPlayerBridge) {
                         var activeReqId = (typeof window.__bravoActiveRequestId === 'number') ? window.__bravoActiveRequestId : 0;
+                        var mp = document.getElementById('movie_player');
+                        var reportedDur = (mp && typeof mp.getDuration === 'function') ? (mp.getDuration() || 0) : (v.duration || 0);
+                        if (!isFinite(reportedDur) && v.seekable && v.seekable.length > 0) {
+                            reportedDur = v.seekable.end(v.seekable.length - 1);
+                        }
                         window.BravoPlayerBridge.onProgressWithState(
                             v.currentTime || 0,
-                            v.duration || 0,
+                            isFinite(reportedDur) ? reportedDur : 0,
                             !v.paused && !v.ended,
                             activeReqId
                         );
@@ -998,6 +1115,14 @@ object NativeYouTubePlayerEngine {
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(2);
                 });
                 v.addEventListener('ended', function() {
+                    if (window.__vidtubeIsShortMode) {
+                        try {
+                            v.currentTime = 0;
+                            var pr = v.play();
+                            if (pr && pr.catch) pr.catch(function(){});
+                        } catch (e) {}
+                        return;
+                    }
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(0);
                 });
             }
@@ -1082,6 +1207,54 @@ object NativeYouTubePlayerEngine {
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString().orEmpty()
+                    if (rawUrl.isBlank()) return false
+                    val lower = rawUrl.lowercase()
+                    // Block any external app intent or vnd.youtube scheme so Shorts/videos NEVER open the external YouTube app
+                    if (lower.startsWith("intent:") ||
+                        lower.startsWith("vnd.youtube:") ||
+                        lower.startsWith("youtube:") ||
+                        lower.startsWith("market:")
+                    ) {
+                        val extractedFromIntent = YouTubeStreamExtractor.extractVideoId(rawUrl)
+                        if (!extractedFromIntent.isNullOrBlank()) {
+                            val isShort = YouTubeStreamExtractor.isShortsUrl(rawUrl) || lower.contains("/shorts/")
+                            mainHandler.post {
+                                onInterceptedYouTubeUrlListener?.invoke(extractedFromIntent, isShort)
+                            }
+                        }
+                        return true
+                    }
+                    // Allow internal embed / fallback watch loads matching currentLoadedVideoId
+                    val extractedId = YouTubeStreamExtractor.extractVideoId(rawUrl)
+                    if (!extractedId.isNullOrBlank()) {
+                        val isShortUrl = YouTubeStreamExtractor.isShortsUrl(rawUrl)
+                        if (isShortUrl) {
+                            if (isDirectWatchFallbackActive && extractedId == currentLoadedVideoId) {
+                                return false
+                            }
+                            mainHandler.post {
+                                if (extractedId != currentLoadedVideoId || _state.value.playerMode != PlayerMode.SHORTS) {
+                                    onInterceptedYouTubeUrlListener?.invoke(extractedId, true)
+                                }
+                            }
+                            // Never allow the WebView to load m.youtube.com/shorts/ web UI outside isolated fallback
+                            return true
+                        }
+                        if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
+                            mainHandler.post {
+                                onInterceptedYouTubeUrlListener?.invoke(extractedId, false)
+                            }
+                            return true
+                        }
+                    }
+                    return false
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -1099,10 +1272,14 @@ object NativeYouTubePlayerEngine {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     val currentUrl = url.orEmpty()
-                    val maxAudioFlag = _state.value.maxAudioQualityEnabled
-                    val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(_state.value.selectedQuality))
+                    val s = _state.value
+                    val maxAudioFlag = s.maxAudioQualityEnabled
+                    val isShortFlag = s.isShort || s.playerMode == PlayerMode.SHORTS
+                    val isTabletFlag = (appContext?.resources?.configuration?.smallestScreenWidthDp ?: 0) >= 600
+                    val isLiveFlag = s.isLive
+                    val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
                     view?.evaluateJavascript(
-                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                         null
                     )
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -1111,11 +1288,11 @@ object NativeYouTubePlayerEngine {
                             null
                         )
                     }
-                    if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
+                    if (isDirectWatchFallbackActive && (currentUrl.contains("youtube.com/watch") || currentUrl.contains("youtube.com/shorts"))) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1125,13 +1302,17 @@ object NativeYouTubePlayerEngine {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     val currentUrl = url.orEmpty()
-                    val maxAudioFlag = _state.value.maxAudioQualityEnabled
-                    val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(_state.value.selectedQuality))
-                    if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
+                    val s = _state.value
+                    val maxAudioFlag = s.maxAudioQualityEnabled
+                    val isShortFlag = s.isShort || s.playerMode == PlayerMode.SHORTS
+                    val isTabletFlag = (appContext?.resources?.configuration?.smallestScreenWidthDp ?: 0) >= 600
+                    val isLiveFlag = s.isLive
+                    val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
+                    if (isDirectWatchFallbackActive && (currentUrl.contains("youtube.com/watch") || currentUrl.contains("youtube.com/shorts"))) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1266,6 +1447,62 @@ object NativeYouTubePlayerEngine {
         }
 
         @JavascriptInterface
+        fun onLiveStatusChanged(
+            isLive: Boolean,
+            isDvrEnabled: Boolean,
+            liveEdgeSeconds: Double
+        ) {
+            mainHandler.post {
+                val current = _state.value
+                if (current.isShort || current.playerMode == PlayerMode.SHORTS) return@post
+                val effectiveIsLive = isLive || current.isLive
+                val effectiveEdgeSec = if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) {
+                    liveEdgeSeconds
+                } else {
+                    current.liveEdgeSeconds
+                }
+                val effectiveDvr = isDvrEnabled || (effectiveIsLive && effectiveEdgeSec > 45.0)
+                val curSec = current.positionMs / 1000.0
+                val atLiveEdge = !effectiveDvr ||
+                    effectiveEdgeSec <= 0.0 ||
+                    (effectiveEdgeSec - curSec) <= 15.0
+                val effectiveDurationMs = if (effectiveEdgeSec > 0.0) {
+                    (effectiveEdgeSec * 1000.0).toLong()
+                } else {
+                    current.durationMs
+                }
+                val liveChanged = current.isLive != effectiveIsLive
+                _state.value = current.copy(
+                    isLive = effectiveIsLive,
+                    isDvrEnabled = effectiveDvr,
+                    liveEdgeSeconds = effectiveEdgeSec,
+                    isAtLiveEdge = atLiveEdge,
+                    durationMs = effectiveDurationMs,
+                    playbackSpeed = if (effectiveIsLive && atLiveEdge) 1.0f else current.playbackSpeed
+                )
+                if (liveChanged && effectiveIsLive) {
+                    syncForegroundService(isPlaying = _state.value.isPlaying)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onLiveStallRecoveryExhausted() {
+            mainHandler.post {
+                val current = _state.value
+                val vid = current.videoId ?: currentLoadedVideoId
+                if (!isDirectWatchFallbackActive && vid.isNotBlank()) {
+                    activateDirectWatchFallback(vid)
+                } else {
+                    _state.value = current.copy(
+                        isBuffering = false,
+                        showReconnectLivePill = true
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onStateChanged(ytState: Int) {
             mainHandler.post {
                 val current = _state.value
@@ -1279,6 +1516,28 @@ object NativeYouTubePlayerEngine {
                     // Unsolicited pause/cued event during a quality switch, mode switch, or fullscreen transition:
                     // keep player awake and keep UI play state steady while bounded auto-resume guard fires
                     webView?.ensureAwakeAndVisible()
+                    return@post
+                }
+                if (ytState == 0 && (current.isShort || current.playerMode == PlayerMode.SHORTS)) {
+                    // Seamless Auto-Loop for Shorts: loop in-place instead of stopping or advancing to long-form Up Next
+                    webView?.evaluateJavascript(
+                        """
+                        (function() {
+                            if (window.bravoPlayer && typeof window.bravoPlayer.seekTo === 'function') {
+                                window.bravoPlayer.seekTo(0, true);
+                                window.bravoPlayer.playVideo();
+                            } else {
+                                var v = document.querySelector('video');
+                                if (v) {
+                                    v.currentTime = 0;
+                                    var pr = v.play();
+                                    if (pr && pr.catch) pr.catch(function(){});
+                                }
+                            }
+                        })();
+                        """.trimIndent(),
+                        null
+                    )
                     return@post
                 }
                 val userPaused = webView?.userExplicitlyPaused == true
@@ -1295,7 +1554,9 @@ object NativeYouTubePlayerEngine {
                 _state.value = current.copy(
                     isExtracting = false,
                     isPlaying = playing,
-                    isBuffering = buffering
+                    isBuffering = buffering,
+                    isLiveStreamEnded = if (ytState == 1 || ytState == 3) false else current.isLiveStreamEnded,
+                    showReconnectLivePill = if (ytState == 1) false else current.showReconnectLivePill
                 )
 
                 if (isTransitioningFullscreen) return@post
@@ -1319,10 +1580,21 @@ object NativeYouTubePlayerEngine {
                         syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                     }
                     0 -> {
-                        val didAdvance = tryAutoPlayNextCandidateOnMain()
-                        if (!didAdvance) {
+                        if (current.isLive) {
+                            // Never trigger false auto-next on live streams: mark live stream ended cleanly
+                            _state.value = _state.value.copy(
+                                isPlaying = false,
+                                isBuffering = false,
+                                isLiveStreamEnded = true
+                            )
                             webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                             syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
+                        } else {
+                            val didAdvance = tryAutoPlayNextCandidateOnMain()
+                            if (!didAdvance) {
+                                webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
+                                syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
+                            }
                         }
                     }
                 }
@@ -1344,14 +1616,26 @@ object NativeYouTubePlayerEngine {
         fun onProgress(positionSec: Double, durationSec: Double) {
             mainHandler.post {
                 val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
-                val durMs = if (durationSec > 0.0) {
+                val durMs = if (durationSec.isFinite() && durationSec > 0.0) {
                     (durationSec * 1000.0).toLong()
                 } else {
                     _state.value.durationMs
                 }
-                _state.value = _state.value.copy(
+                val current = _state.value
+                val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
+                    kotlin.math.max(current.liveEdgeSeconds, durationSec)
+                } else {
+                    current.liveEdgeSeconds
+                }
+                val atLiveEdge = !current.isLive ||
+                    !current.isDvrEnabled ||
+                    liveEdge <= 0.0 ||
+                    (liveEdge - positionSec) <= 15.0
+                _state.value = current.copy(
                     positionMs = posMs,
-                    durationMs = durMs
+                    durationMs = durMs,
+                    liveEdgeSeconds = liveEdge,
+                    isAtLiveEdge = atLiveEdge
                 )
             }
         }
@@ -1366,14 +1650,15 @@ object NativeYouTubePlayerEngine {
             mainHandler.post {
                 if (requestId != currentPlaybackRequestId) return@post
                 val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
-                val durMs = if (durationSec > 0.0) {
+                val durMs = if (durationSec.isFinite() && durationSec > 0.0) {
                     (durationSec * 1000.0).toLong()
                 } else {
                     _state.value.durationMs
                 }
                 val current = _state.value
                 val webView = playerWebView
-                val readyNow = current.isVideoReadyForDisplay || (isActuallyPlaying && positionSec > 0.05)
+                val readyNow = current.isVideoReadyForDisplay ||
+                    (isActuallyPlaying && (positionSec > 0.05 || current.isLive))
                 if (readyNow) {
                     mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
                 }
@@ -1381,12 +1666,27 @@ object NativeYouTubePlayerEngine {
                     internalAllowPause = false
                     webView?.userExplicitlyPaused = false
                 }
-                val isEnded = durationSec > 0.0 && positionSec >= durationSec - 0.4
+                val isEnded = !current.isLive &&
+                    !current.isShort &&
+                    current.playerMode != PlayerMode.SHORTS &&
+                    durationSec.isFinite() &&
+                    durationSec > 0.0 &&
+                    positionSec >= durationSec - 0.4
                 val effectivePlaying = when {
                     isActuallyPlaying -> true
                     webView?.userExplicitlyPaused == true || isEnded -> false
                     else -> current.isPlaying
                 }
+                val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
+                    kotlin.math.max(current.liveEdgeSeconds, durationSec)
+                } else {
+                    current.liveEdgeSeconds
+                }
+                val effectiveDvr = current.isDvrEnabled || (current.isLive && liveEdge > 45.0)
+                val atLiveEdge = !current.isLive ||
+                    !effectiveDvr ||
+                    liveEdge <= 0.0 ||
+                    (liveEdge - positionSec) <= 15.0
                 val stateChanged = current.isPlaying != effectivePlaying
                 _state.value = current.copy(
                     positionMs = posMs,
@@ -1394,7 +1694,11 @@ object NativeYouTubePlayerEngine {
                     isPlaying = effectivePlaying,
                     isBuffering = if (isActuallyPlaying) false else current.isBuffering,
                     isVideoReadyForDisplay = readyNow,
-                    hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError
+                    hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError,
+                    isDvrEnabled = effectiveDvr,
+                    liveEdgeSeconds = liveEdge,
+                    isAtLiveEdge = atLiveEdge,
+                    showReconnectLivePill = if (isActuallyPlaying) false else current.showReconnectLivePill
                 )
                 if (stateChanged && !isTransitioningFullscreen) {
                     val streamTitle = current.stream?.let { "${it.title} • ${it.author}" }
@@ -1519,6 +1823,11 @@ object NativeYouTubePlayerEngine {
                 if (videoId.isBlank()) return@post
                 if (errorCode == 101 || errorCode == 150 || errorCode == 152 || errorCode == 153 || errorCode == 5 || !isDirectWatchFallbackActive) {
                     activateDirectWatchFallback(videoId)
+                } else if (_state.value.isLive) {
+                    _state.value = _state.value.copy(
+                        isBuffering = false,
+                        showReconnectLivePill = true
+                    )
                 }
             }
         }
@@ -1562,7 +1871,9 @@ object NativeYouTubePlayerEngine {
             videoId = cleanVideoId,
             title = resolvedTitle,
             author = resolvedAuthor,
-            thumbnailUrl = resolvedThumbnail
+            thumbnailUrl = resolvedThumbnail,
+            isShort = current.isShort,
+            isLive = current.isLive
         )).copy(
             videoId = cleanVideoId,
             title = resolvedTitle,
@@ -1586,9 +1897,11 @@ object NativeYouTubePlayerEngine {
             channelName = resolvedAuthor,
             channelAvatarUrl = "",
             thumbnailUrl = resolvedThumbnail,
-            durationText = "",
+            durationText = if (current.isLive) "LIVE" else if (current.isShort) "SHORTS" else "",
             viewCountText = "",
-            publishedTimeText = ""
+            publishedTimeText = "",
+            isShort = current.isShort,
+            isLive = current.isLive
         )
 
         runCatching {
@@ -1602,6 +1915,9 @@ object NativeYouTubePlayerEngine {
 
     private fun tryAutoPlayNextCandidateOnMain(): Boolean {
         val current = _state.value
+        if (current.isShort || current.playerMode == PlayerMode.SHORTS || current.isLive) {
+            return false
+        }
         val currentVid = current.videoId ?: currentLoadedVideoId
         val nextItem = upNextCandidates.firstOrNull {
             it.videoId.isNotBlank() && it.videoId != currentVid
@@ -1666,6 +1982,82 @@ object NativeYouTubePlayerEngine {
         playExtractedStream(context, tabId, stream, coolEcoMode)
     }
 
+    fun reconnectLiveStream(context: Context, coolEcoMode: Boolean) {
+        val current = _state.value
+        val stream = current.stream ?: return
+        val tabId = current.activeTabId ?: return
+        _state.value = current.copy(
+            showReconnectLivePill = false,
+            isLiveStreamEnded = false,
+            hasFatalPlaybackError = false,
+            isBuffering = true
+        )
+        currentLoadedVideoId = ""
+        isIframeShellLoaded = false
+        isDirectWatchFallbackActive = false
+        playExtractedStream(context, tabId, stream, coolEcoMode)
+    }
+
+    fun seekToLiveEdge() {
+        val current = _state.value
+        val edgeMs = (current.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(current.durationMs)
+        _state.value = current.copy(
+            positionMs = edgeMs,
+            isAtLiveEdge = true,
+            playbackSpeed = 1.0f,
+            isPlaying = true
+        )
+        playerWebView?.apply {
+            isPlayerSessionActive = true
+            userExplicitlyPaused = false
+            ensureAwakeAndVisible()
+            evaluateJavascript(
+                """
+                (function() {
+                    window.__bravoUserPaused = false;
+                    window.__vidtubeUserPaused = false;
+                    if (typeof window.bravoSeekToLiveEdge === 'function') {
+                        window.bravoSeekToLiveEdge();
+                    } else if (window.bravoPlayer && typeof window.bravoPlayer.getDuration === 'function') {
+                        var d = window.bravoPlayer.getDuration() || 0;
+                        if (d > 0) window.bravoPlayer.seekTo(d, true);
+                        window.bravoPlayer.playVideo();
+                    }
+                    if (window.enforceBravoUnmute) window.enforceBravoUnmute();
+                })();
+                """.trimIndent(),
+                null
+            )
+        }
+        syncForegroundService(isPlaying = true)
+    }
+
+    fun requestInTreeMenu(menu: InTreePlayerMenu) {
+        _state.value = _state.value.copy(
+            requestedInTreeMenu = menu,
+            isInTreeMenuOpen = menu != InTreePlayerMenu.NONE
+        )
+    }
+
+    fun setInTreeMenuOpen(isOpen: Boolean) {
+        if (_state.value.isInTreeMenuOpen != isOpen) {
+            _state.value = _state.value.copy(isInTreeMenuOpen = isOpen)
+        }
+    }
+
+    fun setPlayerMode(mode: PlayerMode, isTablet: Boolean = false) {
+        val current = _state.value
+        val isShort = mode == PlayerMode.SHORTS
+        _state.value = current.copy(
+            playerMode = mode,
+            isShort = isShort
+        )
+        playerWebView?.evaluateJavascript(
+            "if (typeof window.bravoSetShortsMode === 'function') window.bravoSetShortsMode($isShort, $isTablet);",
+            null
+        )
+    }
+
     fun isActiveForTab(tabId: String?): Boolean {
         if (tabId.isNullOrBlank()) return false
         val s = _state.value
@@ -1677,7 +2069,12 @@ object NativeYouTubePlayerEngine {
         return s.stream != null && (s.isPlaying || playerWebView?.isMediaPlaying == true)
     }
 
-    fun markExtracting(tabId: String, videoId: String) {
+    fun markExtracting(
+        tabId: String,
+        videoId: String,
+        isShort: Boolean = false,
+        isLive: Boolean = false
+    ) {
         val prev = _state.value
         val sameVideo = prev.activeTabId == tabId && prev.videoId == videoId && prev.stream != null
         if (sameVideo) return
@@ -1702,7 +2099,15 @@ object NativeYouTubePlayerEngine {
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
             positionMs = 0L,
-            durationMs = 0L
+            durationMs = 0L,
+            playerMode = if (isShort) PlayerMode.SHORTS else PlayerMode.NORMAL,
+            isShort = isShort,
+            isLive = isLive && !isShort,
+            isDvrEnabled = false,
+            liveEdgeSeconds = 0.0,
+            isAtLiveEdge = true,
+            isLiveStreamEnded = false,
+            showReconnectLivePill = false
         )
         scheduleFatalPlaybackTimeout()
     }
@@ -1717,7 +2122,8 @@ object NativeYouTubePlayerEngine {
         tabId: String,
         stream: ExtractedYouTubeStream,
         coolEcoMode: Boolean,
-        overrideQuality: YouTubeQualityOption? = null
+        overrideQuality: YouTubeQualityOption? = null,
+        playerMode: PlayerMode? = null
     ) {
         ensurePrefsLoaded(context)
         lastCoolEcoMode = coolEcoMode
@@ -1731,6 +2137,11 @@ object NativeYouTubePlayerEngine {
         if (!isAudioOnly) {
             lastNonAudioQuality = desiredQuality
         }
+        val targetPlayerMode = playerMode ?: if (stream.isShort && !isAudioOnly) PlayerMode.SHORTS else PlayerMode.NORMAL
+        val isShortVideo = (stream.isShort || targetPlayerMode == PlayerMode.SHORTS) && !isAudioOnly
+        val isLiveStream = !isShortVideo && stream.isLive
+        val isTabletDevice = context.resources.configuration.smallestScreenWidthDp >= 600
+
         val isSameVideo = currentLoadedVideoId == stream.videoId &&
             (isIframeShellLoaded || isDirectWatchFallbackActive) &&
             _state.value.isVideoReadyForDisplay &&
@@ -1751,17 +2162,27 @@ object NativeYouTubePlayerEngine {
 
         val userMutedForVideo = if (isSameVideo) _state.value.isMuted else false
 
+        val normalizedStream = if (isShortVideo && !stream.isShort) {
+            stream.copy(isShort = true)
+        } else {
+            stream
+        }
+
         if (isSameVideo) {
             _state.value = _state.value.copy(
                 activeTabId = tabId,
-                videoId = stream.videoId,
+                videoId = normalizedStream.videoId,
                 isExtracting = false,
-                stream = stream,
+                stream = normalizedStream,
                 selectedQuality = desiredQuality,
                 resolvedQualityBadge = qualityBadge,
                 isAudioOnlyMode = isAudioOnly,
                 isMuted = userMutedForVideo,
-                hasFatalPlaybackError = false
+                hasFatalPlaybackError = false,
+                playerMode = targetPlayerMode,
+                isShort = isShortVideo,
+                isLive = isLiveStream || _state.value.isLive,
+                isInTreeMenuOpen = false
             )
             val targetYtLevel = mapOptionToYtQuality(desiredQuality)
             val quotedYtQuality = JSONObject.quote(targetYtLevel)
@@ -1776,6 +2197,9 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeUserPaused = false;
                     window.__bravoUserPaused = false;
                     window.__bravoInternalAllowPause = false;
+                    if (typeof window.bravoSetShortsMode === 'function') {
+                        window.bravoSetShortsMode($isShortVideo, $isTabletDevice);
+                    }
                     if (window.bravoSetQuality) {
                         window.bravoSetQuality($quotedYtQuality);
                     }
@@ -1806,11 +2230,11 @@ object NativeYouTubePlayerEngine {
 
         _state.value = _state.value.copy(
             activeTabId = tabId,
-            videoId = stream.videoId,
+            videoId = normalizedStream.videoId,
             playbackRequestId = reqId,
             isExtracting = false,
             isPlayerReady = isIframeShellLoaded || isDirectWatchFallbackActive,
-            stream = stream,
+            stream = normalizedStream,
             selectedQuality = desiredQuality,
             resolvedQualityBadge = qualityBadge,
             availableYtQualityLevels = emptyList(),
@@ -1825,7 +2249,17 @@ object NativeYouTubePlayerEngine {
             hasFatalPlaybackError = false,
             positionMs = 0L,
             durationMs = 0L,
-            isDirectWatchFallbackMode = false
+            isDirectWatchFallbackMode = false,
+            playerMode = targetPlayerMode,
+            isShort = isShortVideo,
+            isLive = isLiveStream,
+            isDvrEnabled = false,
+            liveEdgeSeconds = 0.0,
+            isAtLiveEdge = true,
+            isLiveStreamEnded = false,
+            showReconnectLivePill = false,
+            requestedInTreeMenu = InTreePlayerMenu.NONE,
+            isInTreeMenuOpen = false
         )
         scheduleFatalPlaybackTimeout()
 
@@ -1871,6 +2305,9 @@ object NativeYouTubePlayerEngine {
         val quotedYtQuality = JSONObject.quote(targetYtLevel)
         val captionsEnabled = current.captionsEnabled
         val maxAudioEnabled = current.maxAudioQualityEnabled
+        val isShortMode = current.isShort || current.playerMode == PlayerMode.SHORTS
+        val isLiveMode = current.isLive && !isShortMode
+        val isTabletDevice = context.resources.configuration.smallestScreenWidthDp >= 600
 
         // Reuse the SAME IFrame player instance when switching to a new video
         if (isIframeShellLoaded && !isDirectWatchFallbackActive) {
@@ -1889,6 +2326,12 @@ object NativeYouTubePlayerEngine {
                     window.__bravoUserMuted = false;
                     window.__bravoUserPaused = false;
                     window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
+                    window.__vidtubeIsShortMode = $isShortMode;
+                    window.__vidtubeIsTabletDevice = $isTabletDevice;
+                    window.__vidtubeIsLive = $isLiveMode;
+                    if (typeof window.bravoSetShortsMode === 'function') {
+                        window.bravoSetShortsMode($isShortMode, $isTabletDevice);
+                    }
                     if (typeof window.bravoSetMaxAudioEnabled === 'function') {
                         window.bravoSetMaxAudioEnabled($maxAudioEnabled);
                     }
@@ -1911,7 +2354,10 @@ object NativeYouTubePlayerEngine {
                 preferredQuality = targetYtLevel,
                 initialPlaybackRate = current.playbackSpeed,
                 initialCaptionsEnabled = captionsEnabled,
-                initialMaxAudioEnabled = maxAudioEnabled
+                initialMaxAudioEnabled = maxAudioEnabled,
+                initialIsShortMode = isShortMode,
+                initialIsTabletDevice = isTabletDevice,
+                initialIsLiveMode = isLiveMode
             )
             webView.loadDataWithBaseURL(
                 "https://www.youtube.com",
@@ -1933,7 +2379,10 @@ object NativeYouTubePlayerEngine {
         preferredQuality: String,
         initialPlaybackRate: Float,
         initialCaptionsEnabled: Boolean,
-        initialMaxAudioEnabled: Boolean
+        initialMaxAudioEnabled: Boolean,
+        initialIsShortMode: Boolean = false,
+        initialIsTabletDevice: Boolean = false,
+        initialIsLiveMode: Boolean = false
     ): String {
         val quotedVideoId = JSONObject.quote(initialVideoId)
         val quotedQuality = JSONObject.quote(preferredQuality)
@@ -1996,6 +2445,14 @@ object NativeYouTubePlayerEngine {
                         display: block !important;
                         visibility: visible !important;
                         opacity: 1 !important;
+                    }
+                    html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video,
+                    html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video.html5-main-video {
+                        object-fit: cover !important;
+                    }
+                    html.vidtube-shorts-mode.vidtube-tablet-mode video,
+                    html.vidtube-shorts-mode.vidtube-tablet-mode video.html5-main-video {
+                        object-fit: contain !important;
                     }
                     .ytp-unmute,
                     .ytp-unmute-icon,
@@ -2085,12 +2542,130 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeCaptionRetryTimers = [];
                     window.__vidtubeFirstPlayingCaptionEnforced = false;
                     window.__vidtubeMaxAudioEnabled = $initialMaxAudioEnabled;
+                    window.__vidtubeIsShortMode = $initialIsShortMode;
+                    window.__vidtubeIsTabletDevice = $initialIsTabletDevice;
+                    window.__vidtubeIsLive = $initialIsLiveMode;
+                    window.__vidtubeLiveStallRetries = 0;
                     window.__bravoInitialPlayUnmutedForVideo = false;
                     window.__bravoFirstFrameFired = false;
                     window.__bravoLastPlayTapMs = 0;
                     window.__bravoPlayTapRetry = 0;
                     window.bravoPlayer = null;
                     var firstFrameCheckTimer = null;
+                    var liveStallTimer = null;
+
+                    window.bravoSetShortsMode = function(isShort, isTablet) {
+                        window.__vidtubeIsShortMode = !!isShort;
+                        window.__vidtubeIsTabletDevice = !!isTablet;
+                        try {
+                            if (document.documentElement) {
+                                if (window.__vidtubeIsShortMode) {
+                                    document.documentElement.classList.add('vidtube-shorts-mode');
+                                } else {
+                                    document.documentElement.classList.remove('vidtube-shorts-mode');
+                                }
+                                if (window.__vidtubeIsTabletDevice) {
+                                    document.documentElement.classList.add('vidtube-tablet-mode');
+                                } else {
+                                    document.documentElement.classList.remove('vidtube-tablet-mode');
+                                }
+                            }
+                        } catch (e) {}
+                    };
+                    window.bravoSetShortsMode(window.__vidtubeIsShortMode, window.__vidtubeIsTabletDevice);
+
+                    function detectAndReportLiveStatus(p) {
+                        try {
+                            var targetPlayer = p || window.bravoPlayer;
+                            if (!targetPlayer) return;
+                            var data = (typeof targetPlayer.getVideoData === 'function') ? targetPlayer.getVideoData() : null;
+                            var v = document.querySelector('video');
+                            var liveBadge = document.querySelector('.ytp-live-badge, .ytp-live');
+                            var dur = (typeof targetPlayer.getDuration === 'function') ? (targetPlayer.getDuration() || 0) : 0;
+                            var cur = (typeof targetPlayer.getCurrentTime === 'function') ? (targetPlayer.getCurrentTime() || 0) : 0;
+                            var isLiveDetected = !window.__vidtubeIsShortMode && !!(
+                                window.__vidtubeIsLive ||
+                                (data && (data.isLive === true || data.isLiveNow === true || data.isLiveHeadPlayable === true)) ||
+                                (v && v.duration === Infinity) ||
+                                (liveBadge && liveBadge.offsetParent !== null)
+                            );
+                            if (isLiveDetected) {
+                                window.__vidtubeIsLive = true;
+                            }
+                            var isDvr = isLiveDetected && (
+                                (data && data.isLiveDvrEnabled === true) ||
+                                (dur > 60 && isFinite(dur))
+                            );
+                            var liveEdgeSec = dur > 0 && isFinite(dur) ? dur : cur;
+                            var sig = String(isLiveDetected) + '|' + String(isDvr) + '|' + Math.round(liveEdgeSec);
+                            if (window.__vidtubeLastLiveStatusSig !== sig) {
+                                window.__vidtubeLastLiveStatusSig = sig;
+                                if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStatusChanged === 'function') {
+                                    window.BravoPlayerBridge.onLiveStatusChanged(isLiveDetected, isDvr, liveEdgeSec);
+                                }
+                            }
+                        } catch (e) {}
+                    }
+
+                    window.bravoSeekToLiveEdge = function() {
+                        try {
+                            var p = window.bravoPlayer;
+                            if (p && typeof p.getDuration === 'function' && typeof p.seekTo === 'function') {
+                                var dur = p.getDuration() || 0;
+                                if (dur > 0 && isFinite(dur)) {
+                                    p.seekTo(dur, true);
+                                }
+                                if (typeof p.playVideo === 'function') {
+                                    p.playVideo();
+                                }
+                            }
+                            window.enforceBravoUnmute();
+                            detectAndReportLiveStatus(p);
+                        } catch (e) {}
+                    };
+
+                    function clearLiveStallWatcher() {
+                        if (liveStallTimer) {
+                            clearTimeout(liveStallTimer);
+                            liveStallTimer = null;
+                        }
+                    }
+
+                    function startLiveStallWatcher() {
+                        if (!window.__vidtubeIsLive || window.__vidtubeUserPaused || window.__bravoUserPaused) {
+                            clearLiveStallWatcher();
+                            return;
+                        }
+                        if (liveStallTimer) return;
+                        liveStallTimer = setTimeout(function() {
+                            liveStallTimer = null;
+                            if (!window.__vidtubeIsLive || window.__vidtubeUserPaused || window.__bravoUserPaused) return;
+                            try {
+                                var p = window.bravoPlayer;
+                                var st = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
+                                if (st === 3 || st === -1) {
+                                    if (window.__vidtubeLiveStallRetries < 2) {
+                                        window.__vidtubeLiveStallRetries += 1;
+                                        if (p) {
+                                            var dur = (typeof p.getDuration === 'function') ? (p.getDuration() || 0) : 0;
+                                            if (dur > 0 && isFinite(dur) && typeof p.seekTo === 'function') {
+                                                p.seekTo(dur, true);
+                                            }
+                                            if (typeof p.playVideo === 'function') {
+                                                p.playVideo();
+                                            }
+                                        }
+                                        window.enforceBravoUnmute();
+                                        startLiveStallWatcher();
+                                    } else {
+                                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStallRecoveryExhausted === 'function') {
+                                            window.BravoPlayerBridge.onLiveStallRecoveryExhausted();
+                                        }
+                                    }
+                                }
+                            } catch (e) {}
+                        }, 8000);
+                    }
 
                     var WRAPPER_YT_QUALITY_ORDER = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
 
@@ -2476,7 +3051,8 @@ object NativeYouTubePlayerEngine {
                         if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
                             window.__vidtubeSyncYtPlayerQualityStorage(pref);
                         }
-                        postQualityLockToIframes(pref, !!nudgeSeek, !!resetEnforceCount);
+                        var allowFlush = !!(nudgeSeek && !window.__vidtubeIsLive);
+                        postQualityLockToIframes(pref, allowFlush, !!resetEnforceCount);
 
                         if (!p) return;
                         var st = -1;
@@ -2511,7 +3087,7 @@ object NativeYouTubePlayerEngine {
                             }
                         } catch (e) {}
 
-                        if (nudgeSeek) {
+                        if (allowFlush) {
                             try {
                                 if (typeof p.seekTo === 'function') {
                                     p.seekTo(Math.max(0, resumeTime - 0.05), true);
@@ -2899,6 +3475,9 @@ object NativeYouTubePlayerEngine {
                         window.__vidtubeCaptionTracks = [];
                         window.__vidtubePendingCaptionApply = false;
                         window.__vidtubeFirstPlayingCaptionEnforced = false;
+                        window.__vidtubeLiveStallRetries = 0;
+                        window.__vidtubeLastLiveStatusSig = '';
+                        clearLiveStallWatcher();
                         clearWrapperCaptionRetryTimers();
                         try {
                             if (document.documentElement) {
@@ -2978,12 +3557,13 @@ object NativeYouTubePlayerEngine {
                                         window.enforceBravoUnmute();
                                         reportAvailableQualities(event.target);
                                         reportActiveVideoMetadata(event.target);
+                                        detectAndReportLiveStatus(event.target);
                                         if (window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
                                             window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                                         } else {
                                             applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, true);
                                         }
-                                        if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0) {
+                                        if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0 && !window.__vidtubeIsLive) {
                                             event.target.setPlaybackRate(window.__bravoPlaybackRate);
                                         }
                                         window.__vidtubeSetCaptions(
@@ -2992,6 +3572,9 @@ object NativeYouTubePlayerEngine {
                                         );
                                         event.target.playVideo();
                                         startFirstFrameWatcher();
+                                        if (window.__vidtubeIsLive) {
+                                            startLiveStallWatcher();
+                                        }
                                     } catch (e) {}
                                     if (window.BravoPlayerBridge) {
                                         window.BravoPlayerBridge.onPlayerReady();
@@ -3006,11 +3589,20 @@ object NativeYouTubePlayerEngine {
                                     );
                                 },
                                 onStateChange: function(event) {
+                                    if (event.data === 0 && window.__vidtubeIsShortMode) {
+                                        try {
+                                            event.target.seekTo(0, true);
+                                            event.target.playVideo();
+                                            window.enforceBravoUnmute();
+                                        } catch (e) {}
+                                        return;
+                                    }
                                     if (event.data === 1 || event.data === 3 || event.data === 5) {
                                         if (event.data === 1 || event.data === 3) {
                                             syncPauseFlagsToIframes(false, false);
                                         }
                                         reportActiveVideoMetadata(event.target);
+                                        detectAndReportLiveStatus(event.target);
                                         var availNow = getAvailableQualityLevelsList(event.target);
                                         if (availNow.length > 0 && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
                                             reportAvailableQualities(event.target);
@@ -3018,6 +3610,14 @@ object NativeYouTubePlayerEngine {
                                                 window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                                             }
                                         }
+                                    }
+                                    if (event.data === 1) {
+                                        clearLiveStallWatcher();
+                                        window.__vidtubeLiveStallRetries = 0;
+                                    } else if ((event.data === 3 || event.data === -1) && window.__vidtubeIsLive && !window.__vidtubeUserPaused && !window.__bravoUserPaused) {
+                                        startLiveStallWatcher();
+                                    } else if (event.data === 2 || event.data === 0) {
+                                        clearLiveStallWatcher();
                                     }
                                     if ((event.data === 2 || event.data === 5 || event.data === 3) &&
                                         Date.now() < window.__vidtubeQualityResumeGuardUntil &&
@@ -3044,6 +3644,7 @@ object NativeYouTubePlayerEngine {
                                         startFirstFrameWatcher();
                                         reportAvailableQualities(event.target);
                                         reportActiveVideoMetadata(event.target);
+                                        detectAndReportLiveStatus(event.target);
                                         if (!window.__bravoInitialPlayUnmutedForVideo) {
                                             window.__bravoInitialPlayUnmutedForVideo = true;
                                             var activeVid = String(window.__bravoCurrentVideoId || '');
@@ -3096,7 +3697,7 @@ object NativeYouTubePlayerEngine {
                                         var resolvedTarget = resolveEffectiveYtQualityLevel(targetP, window.__vidtubePreferredQuality);
                                         if (resolvedTarget !== 'default' && reportedLevel !== resolvedTarget && window.__vidtubeQualityEnforceCount < 2) {
                                             window.__vidtubeQualityEnforceCount += 1;
-                                            applyPreferredQualityToPlayer(targetP, window.__vidtubePreferredQuality, true, false);
+                                            applyPreferredQualityToPlayer(targetP, window.__vidtubePreferredQuality, !window.__vidtubeIsLive, false);
                                         }
                                     }
                                     if (window.BravoPlayerBridge && reportedLevel) {
@@ -3105,6 +3706,7 @@ object NativeYouTubePlayerEngine {
                                 },
                                 onError: function(event) {
                                     clearFirstFrameWatcher();
+                                    clearLiveStallWatcher();
                                     var code = (event && typeof event.data === 'number') ? event.data : -1;
                                     if (window.BravoPlayerBridge) {
                                         window.BravoPlayerBridge.onPlayerError(code);
@@ -3482,6 +4084,9 @@ object NativeYouTubePlayerEngine {
                         if (typeof reportActiveVideoMetadata === 'function') {
                             reportActiveVideoMetadata(window.bravoPlayer);
                         }
+                        if (typeof detectAndReportLiveStatus === 'function') {
+                            detectAndReportLiveStatus(window.bravoPlayer);
+                        }
                         if (typeof window.bravoPlayer.getVideoData === 'function') {
                             var d = window.bravoPlayer.getVideoData();
                             if (d && d.video_id && window.__bravoCurrentVideoId) {
@@ -3496,7 +4101,8 @@ object NativeYouTubePlayerEngine {
                 } else if (v) {
                     if (window.__bravoExpectedVideoId) {
                         var s = String(location.search || '');
-                        matchesTarget = s.indexOf('v=' + window.__bravoExpectedVideoId) !== -1;
+                        var h = String(location.href || '');
+                        matchesTarget = s.indexOf('v=' + window.__bravoExpectedVideoId) !== -1 || h.indexOf(window.__bravoExpectedVideoId) !== -1;
                     }
                     cur = v.currentTime || 0;
                     dur = v.duration || 0;
@@ -3642,7 +4248,8 @@ object NativeYouTubePlayerEngine {
             title = resolvedTitle,
             isPlaying = isPlaying,
             author = resolvedAuthor,
-            thumbnailUrl = resolvedThumbnail
+            thumbnailUrl = resolvedThumbnail,
+            isLive = s.isLive || stream.isLive
         )
     }
 
@@ -3723,6 +4330,15 @@ fun BravoNativeYouTubePlayer(
     LaunchedEffect(activeInTreeMenu) {
         lastControlInteractionMs = SystemClock.uptimeMillis()
         lastInteractionTick = System.currentTimeMillis()
+        NativeYouTubePlayerEngine.setInTreeMenuOpen(activeInTreeMenu != InTreePlayerMenu.NONE)
+    }
+
+    LaunchedEffect(playerState.requestedInTreeMenu) {
+        if (playerState.requestedInTreeMenu != InTreePlayerMenu.NONE) {
+            activeInTreeMenu = playerState.requestedInTreeMenu
+            NativeYouTubePlayerEngine.requestInTreeMenu(InTreePlayerMenu.NONE)
+            NativeYouTubePlayerEngine.setInTreeMenuOpen(true)
+        }
     }
 
     val configuration = LocalConfiguration.current
@@ -4003,7 +4619,8 @@ fun BravoNativeYouTubePlayer(
         }
 
         // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
-        if (!isFullyMinimized) {
+        //    (In SHORTS mode, VideosHubScreen's VidTubeShortsHudOverlay handles vertical swipes & single-tap play/pause)
+        if (!isFullyMinimized && playerState.playerMode != PlayerMode.SHORTS) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -4031,16 +4648,19 @@ fun BravoNativeYouTubePlayer(
         val playerPillBorder = Color.White.copy(alpha = 0.20f)
         val playerPillActiveEmerald = Color(0xFF10B981)
         val playerPillActiveBlue = Color(0xFF3B82F6)
-        val playerTrackActive = Color(0xFF34D399)
+        val playerLiveCrimson = Color(0xFFFF2B2B)
+        val playerTrackActive = if (playerState.isLive) playerLiveCrimson else Color(0xFF34D399)
         val playerTrackBuffered = Color.White.copy(alpha = 0.42f)
         val playerTrackInactive = Color.White.copy(alpha = 0.28f)
         val playerPanelSurface = Color(0xEE11161F)
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
         // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
-        val shouldShowFullControls = !isCompactMiniMode &&
+        //    Hidden in SHORTS mode because VidTubeShortsHudOverlay renders the dedicated vertical Shorts HUD.
+        val shouldShowFullControls = playerState.playerMode != PlayerMode.SHORTS &&
+            !isCompactMiniMode &&
             !isFullyMinimized &&
-            (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode) &&
+            (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
             playerState.isVideoReadyForDisplay
         val controlsOverlayAlpha by animateFloatAsState(
             targetValue = if (shouldShowFullControls) 1f else 0f,
@@ -4237,7 +4857,8 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
 
-                        // Playback Speed Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
+                        // Playback Speed Selector Pill (locked to 1x when at live edge on a live stream)
+                        val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
                         val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -4249,7 +4870,7 @@ fun BravoNativeYouTubePlayer(
                             modifier = Modifier
                                 .height(30.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable {
+                                .clickable(enabled = !isLiveSpeedLocked) {
                                     markControlInteraction()
                                     activeInTreeMenu = if (speedMenuOpen) {
                                         InTreePlayerMenu.NONE
@@ -4266,11 +4887,13 @@ fun BravoNativeYouTubePlayer(
                                 Icon(
                                     imageVector = Icons.Rounded.Speed,
                                     contentDescription = "Playback Speed",
-                                    tint = Color.White,
+                                    tint = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                val speedLabel = if (playerState.playbackSpeed % 1f == 0f) {
+                                val speedLabel = if (isLiveSpeedLocked) {
+                                    "1x"
+                                } else if (playerState.playbackSpeed % 1f == 0f) {
                                     "${playerState.playbackSpeed.toInt()}x"
                                 } else {
                                     "${playerState.playbackSpeed}x"
@@ -4282,7 +4905,7 @@ fun BravoNativeYouTubePlayer(
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 12.sp
                                     ),
-                                    color = Color.White,
+                                    color = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
                                     maxLines = 1
                                 )
                             }
@@ -4332,100 +4955,189 @@ fun BravoNativeYouTubePlayer(
                     }
                 }
 
-                // Center Control Row: -10s Rewind, Large Play/Pause Toggle, +10s Forward
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                // Center Control Column: Reconnect Live / Live Stream Ended pill + Rewind / Play-Pause / Forward
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.align(Alignment.Center)
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = playerPillFill,
-                        border = BorderStroke(1.dp, playerPillBorder),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                markControlInteraction()
-                                NativeYouTubePlayerEngine.seekByDeltaMs(-10_000L)
+                    if (playerState.isLiveStreamEnded) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0xEE11161F),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                            modifier = Modifier.testTag("native_yt_live_ended_badge")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF94A3B8))
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Live stream ended",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White
+                                )
                             }
-                            .testTag("native_yt_rewind_10")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Replay10,
-                                contentDescription = "Rewind 10 seconds",
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
-                            )
+                        }
+                    } else if (playerState.showReconnectLivePill) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = playerLiveCrimson,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    NativeYouTubePlayerEngine.reconnectLiveStream(context, coolEcoMode)
+                                }
+                                .testTag("native_yt_reconnect_live_pill")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Reconnect Live",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Reconnect Live",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            }
                         }
                     }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = playerPillActiveEmerald,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                markControlInteraction()
-                                NativeYouTubePlayerEngine.togglePlayPause()
-                            }
-                            .testTag("native_yt_play_pause")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(28.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                tint = Color.White,
-                                modifier = Modifier.size(30.dp)
-                            )
+                        if (!playerState.isLive || playerState.isDvrEnabled) {
+                            Surface(
+                                shape = CircleShape,
+                                color = playerPillFill,
+                                border = BorderStroke(1.dp, playerPillBorder),
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        NativeYouTubePlayerEngine.seekByDeltaMs(-10_000L)
+                                    }
+                                    .testTag("native_yt_rewind_10")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Replay10,
+                                        contentDescription = "Rewind 10 seconds",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
                         }
-                    }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = playerPillFill,
-                        border = BorderStroke(1.dp, playerPillBorder),
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                markControlInteraction()
-                                NativeYouTubePlayerEngine.seekByDeltaMs(10_000L)
+                        Surface(
+                            shape = CircleShape,
+                            color = if (playerState.isLive) playerLiveCrimson else playerPillActiveEmerald,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    markControlInteraction()
+                                    NativeYouTubePlayerEngine.togglePlayPause()
+                                }
+                                .testTag("native_yt_play_pause")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(30.dp)
+                                )
                             }
-                            .testTag("native_yt_forward_10")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Forward10,
-                                contentDescription = "Forward 10 seconds",
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
-                            )
+                        }
+
+                        if (!playerState.isLive || (playerState.isDvrEnabled && !playerState.isAtLiveEdge)) {
+                            Surface(
+                                shape = CircleShape,
+                                color = playerPillFill,
+                                border = BorderStroke(1.dp, playerPillBorder),
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        NativeYouTubePlayerEngine.seekByDeltaMs(10_000L)
+                                    }
+                                    .testTag("native_yt_forward_10")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Forward10,
+                                        contentDescription = "Forward 10 seconds",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
                 // Bottom Bar:
-                // 1) Info & Screen Row ABOVE the seekbar (Timestamp + 32.dp Mute pill on left, 32.dp Fullscreen pill on right)
+                // 1) Info & Screen Row ABOVE the seekbar (Timestamp or LIVE indicator + 32.dp Mute pill on left, 32.dp Fullscreen pill on right)
                 // 2) 12.dp clear vertical buffer
                 // 3) Custom 24.dp Precision Seekbar pinned at the very bottom edge with floating scrub preview bubble
-                val durationMs = playerState.durationMs.coerceAtLeast(1L)
+                val effectiveLiveEdgeMs = if (playerState.isLive && playerState.liveEdgeSeconds > 0.0) {
+                    (playerState.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(1L)
+                } else {
+                    playerState.durationMs.coerceAtLeast(1L)
+                }
+                val durationMs = if (playerState.isLive) effectiveLiveEdgeMs else playerState.durationMs.coerceAtLeast(1L)
                 val currentPosMs = if (isDraggingSlider) {
                     (sliderDragPosition * durationMs).toLong()
                 } else {
                     playerState.positionMs.coerceIn(0L, durationMs)
                 }
-                val sliderFraction = (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                val bufferedFraction = if (playerState.durationMs > 0L) {
+                val behindLiveMs = (durationMs - currentPosMs).coerceAtLeast(0L)
+                val isEffectivelyAtLiveEdge = !playerState.isDvrEnabled || (playerState.isAtLiveEdge && !isDraggingSlider) || behindLiveMs <= 15_000L
+                val sliderFraction = if (playerState.isLive && (!playerState.isDvrEnabled || isEffectivelyAtLiveEdge)) {
+                    1f
+                } else {
+                    (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                }
+                val bufferedFraction = if (playerState.isLive) {
+                    1f
+                } else if (playerState.durationMs > 0L) {
                     (sliderFraction + 0.14f).coerceIn(sliderFraction, 1f)
                 } else {
                     0f
                 }
 
+                val canScrubSeekbar = !playerState.isLive || playerState.isDvrEnabled
                 val currentDurationMsState by rememberUpdatedState(durationMs)
+                val currentCanScrubSeekbarState by rememberUpdatedState(canScrubSeekbar)
+                val currentIsLiveState by rememberUpdatedState(playerState.isLive)
                 val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
                 val density = LocalDensity.current
                 val animatedTrackHeightDp by animateDpAsState(
@@ -4458,21 +5170,92 @@ fun BravoNativeYouTubePlayer(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = playerPillFill,
-                                border = BorderStroke(1.dp, playerPillBorder)
-                            ) {
-                                Text(
-                                    text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(playerState.durationMs)}",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 11.5.sp
+                            if (playerState.isLive) {
+                                // Crisp tappable LIVE indicator pill (replaces raw current / duration timestamps)
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = playerPillFill,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isEffectivelyAtLiveEdge) playerLiveCrimson.copy(alpha = 0.70f) else playerPillBorder
                                     ),
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                )
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .clickable(enabled = !isEffectivelyAtLiveEdge) {
+                                            markControlInteraction()
+                                            NativeYouTubePlayerEngine.seekToLiveEdge()
+                                        }
+                                        .testTag("native_yt_live_badge_pill")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (isEffectivelyAtLiveEdge) playerLiveCrimson else Color(0xFF94A3B8)
+                                                )
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        if (isEffectivelyAtLiveEdge) {
+                                            Text(
+                                                text = "LIVE",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.5.sp
+                                                ),
+                                                color = Color.White
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "-${formatDurationMs(behindLiveMs)}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 11.sp
+                                                ),
+                                                color = Color(0xFFCBD5E1)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(4.dp),
+                                                color = playerLiveCrimson
+                                            ) {
+                                                Text(
+                                                    text = "LIVE",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 9.5.sp
+                                                    ),
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = playerPillFill,
+                                    border = BorderStroke(1.dp, playerPillBorder)
+                                ) {
+                                    Text(
+                                        text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(playerState.durationMs)}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.5.sp
+                                        ),
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
 
                             // Compact 32.dp Mute / Audio Pill
@@ -4562,18 +5345,23 @@ fun BravoNativeYouTubePlayer(
                                 .toInt()
                                 .coerceIn(0, maxBubbleX)
                             val bubbleOffsetY = -with(density) { 28.dp.roundToPx() }
+                            val previewText = if (playerState.isLive) {
+                                if (behindLiveMs <= 15_000L) "LIVE" else "-${formatDurationMs(behindLiveMs)}"
+                            } else {
+                                formatDurationMs(currentPosMs)
+                            }
 
                             Surface(
                                 shape = RoundedCornerShape(7.dp),
                                 color = Color(0xF211161F),
-                                border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.75f)),
+                                border = BorderStroke(1.dp, playerTrackActive.copy(alpha = 0.75f)),
                                 modifier = Modifier
                                     .onSizeChanged { previewBubbleWidthPx = it.width }
                                     .offset { IntOffset(x = clampedBubbleX, y = bubbleOffsetY) }
                                     .testTag("native_yt_scrub_preview_bubble")
                             ) {
                                 Text(
-                                    text = formatDurationMs(currentPosMs),
+                                    text = previewText,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         fontWeight = FontWeight.Bold,
@@ -4591,6 +5379,9 @@ fun BravoNativeYouTubePlayer(
                                 .pointerInput(Unit) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
+                                        if (!currentCanScrubSeekbarState) {
+                                            return@awaitEachGesture
+                                        }
                                         down.consume()
                                         val trackWidth = size.width.toFloat().coerceAtLeast(1f)
                                         val touchSlopPx = viewConfiguration.touchSlop
@@ -4641,7 +5432,11 @@ fun BravoNativeYouTubePlayer(
                                                     (committedFraction * currentDurationMsState).toLong()
                                                 isDraggingSlider = false
                                                 lastInteractionTick = System.currentTimeMillis()
-                                                NativeYouTubePlayerEngine.seekToMs(targetMs)
+                                                if (currentIsLiveState && committedFraction >= 0.98f) {
+                                                    NativeYouTubePlayerEngine.seekToLiveEdge()
+                                                } else {
+                                                    NativeYouTubePlayerEngine.seekToMs(targetMs)
+                                                }
                                             }
                                         }
                                     }
@@ -4674,7 +5469,7 @@ fun BravoNativeYouTubePlayer(
                                 )
                             }
 
-                            // 3. Vibrant emerald active progress fill
+                            // 3. Vibrant active progress fill (crimson red for LIVE, emerald for VOD)
                             val activeWidth = (totalWidth * sliderFraction).coerceIn(0f, totalWidth)
                             if (activeWidth > 0f) {
                                 drawRoundRect(
@@ -4685,20 +5480,22 @@ fun BravoNativeYouTubePlayer(
                                 )
                             }
 
-                            // 4. Crisp circular thumb (10.dp at rest, 14.dp while actively scrubbing)
-                            val thumbCenterX = activeWidth.coerceIn(thumbRadiusPx, (totalWidth - thumbRadiusPx).coerceAtLeast(thumbRadiusPx))
-                            if (isDraggingSlider) {
+                            // 4. Crisp circular thumb (10.dp at rest, 14.dp while actively scrubbing; hidden when DVR disabled on live stream)
+                            if (canScrubSeekbar) {
+                                val thumbCenterX = activeWidth.coerceIn(thumbRadiusPx, (totalWidth - thumbRadiusPx).coerceAtLeast(thumbRadiusPx))
+                                if (isDraggingSlider) {
+                                    drawCircle(
+                                        color = playerTrackActive.copy(alpha = 0.28f),
+                                        radius = thumbRadiusPx * 1.45f,
+                                        center = Offset(thumbCenterX, centerY)
+                                    )
+                                }
                                 drawCircle(
-                                    color = playerTrackActive.copy(alpha = 0.28f),
-                                    radius = thumbRadiusPx * 1.45f,
+                                    color = playerTrackActive,
+                                    radius = thumbRadiusPx,
                                     center = Offset(thumbCenterX, centerY)
                                 )
                             }
-                            drawCircle(
-                                color = playerTrackActive,
-                                radius = thumbRadiusPx,
-                                center = Offset(thumbCenterX, centerY)
-                            )
                         }
                     }
                 }
@@ -4710,7 +5507,7 @@ fun BravoNativeYouTubePlayer(
         AnimatedVisibility(
             visible = !isCompactMiniMode &&
                 activeInTreeMenu != InTreePlayerMenu.NONE &&
-                playerState.isVideoReadyForDisplay,
+                (playerState.isVideoReadyForDisplay || playerState.stream != null),
             enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
                 scaleIn(
                     initialScale = 0.94f,
@@ -5284,6 +6081,20 @@ fun BravoNativeYouTubePlayer(
                     ) { /* block touches to underlying WebView while loading curtain is active */ }
                     .testTag("bravo_video_loading_curtain")
             ) {
+                if ((playerState.playerMode == PlayerMode.SHORTS || playerState.isShort) && !isCompactMiniMode) {
+                    val shortThumbUrl = playerState.stream?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: playerState.videoId?.takeIf { it.isNotBlank() }?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+                    if (!shortThumbUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = shortThumbUrl,
+                            contentDescription = null,
+                            contentScale = if (isTablet) ContentScale.Fit else ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = 0.42f }
+                        )
+                    }
+                }
                 if (!playerState.hasFatalPlaybackError) {
                     if (isCompactMiniMode) {
                         CircularProgressIndicator(
@@ -5297,13 +6108,13 @@ fun BravoNativeYouTubePlayer(
                             verticalArrangement = Arrangement.Center
                         ) {
                             CircularProgressIndicator(
-                                color = Color(0xFF34D399),
+                                color = if (playerState.playerMode == PlayerMode.SHORTS) Color(0xFFE60000) else Color(0xFF34D399),
                                 strokeWidth = 2.75.dp,
                                 modifier = Modifier.size(38.dp)
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "Starting video...",
+                                text = if (playerState.playerMode == PlayerMode.SHORTS) "Loading Short..." else if (playerState.isLive) "Connecting live stream..." else "Starting video...",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 12.5.sp

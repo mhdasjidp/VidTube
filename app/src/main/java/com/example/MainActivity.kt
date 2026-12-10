@@ -99,7 +99,8 @@ class MainActivity : FragmentActivity() {
                     author = nativeState.stream.author,
                     thumbnailUrl = nativeState.stream.thumbnailUrl.ifBlank {
                         "https://i.ytimg.com/vi/${nativeState.stream.videoId}/hqdefault.jpg"
-                    }
+                    },
+                    isLive = nativeState.isLive || nativeState.stream.isLive
                 )
             } else {
                 MediaPlaybackService.stop(applicationContext)

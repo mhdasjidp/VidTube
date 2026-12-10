@@ -126,8 +126,11 @@ data class VideoFeedItem(
     val durationText: String,
     val viewCountText: String,
     val publishedTimeText: String,
-    val isShort: Boolean = false
+    val isShort: Boolean = false,
+    val isLive: Boolean = false
 )
+
+typealias VideoItem = VideoFeedItem
 
 data class VideoFeedPage(
     val items: List<VideoFeedItem>,
@@ -2125,9 +2128,14 @@ object YouTubeFeedRepository {
                             collected.putIfAbsent(item.videoId, item)
                         }
                     }
-                    // 2. Shorts / Reel item renderer
+                    // 2. Shorts / Reel item renderer & modern shortsLockupViewModel
                     node.optJSONObject("reelItemRenderer")?.let { rir ->
                         parseReelItemRenderer(rir)?.let { item ->
+                            collected.putIfAbsent(item.videoId, item)
+                        }
+                    }
+                    node.optJSONObject("shortsLockupViewModel")?.let { slvm ->
+                        parseShortsLockupViewModel(slvm)?.let { item ->
                             collected.putIfAbsent(item.videoId, item)
                         }
                     }
@@ -2161,6 +2169,7 @@ object YouTubeFeedRepository {
                             key == "gridVideoRenderer" ||
                             key == "playlistVideoRenderer" ||
                             key == "reelItemRenderer" ||
+                            key == "shortsLockupViewModel" ||
                             key == "lockupViewModel"
                         ) {
                             continue
@@ -2184,11 +2193,139 @@ object YouTubeFeedRepository {
         )
     }
 
+    /**
+     * Fetches a dedicated vertical queue of YouTube Shorts starting after [seedVideoId].
+     * Combines `youtubei/v1/reel/reel_watch_sequence`, related Shorts from `/next`, and
+     * a Shorts search query so vertical swipe navigation always has a deep ad-free queue.
+     */
+    suspend fun fetchShortsQueue(seedVideoId: String): List<VideoFeedItem> = withContext(Dispatchers.IO) {
+        val cleanSeed = seedVideoId.trim()
+        val collected = LinkedHashMap<String, VideoFeedItem>()
+
+        // 1. Try InnerTube reel_watch_sequence endpoint
+        runCatching {
+            val payload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("sequenceParams", cleanSeed)
+                put("videoId", cleanSeed)
+            }
+            val root = postInnerTubeJson(
+                "https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?prettyPrint=false",
+                payload
+            )
+            if (root != null) {
+                harvestReelSequenceItems(root, collected)
+            }
+        }
+
+        // 2. Harvest Shorts from related `/next` results for seedVideoId
+        if (cleanSeed.length in 10..12) {
+            runCatching {
+                val related = executeNextRequest(cleanSeed)
+                for (item in related) {
+                    if (item.videoId != cleanSeed && item.isShort) {
+                        collected.putIfAbsent(item.videoId, item.copy(isShort = true))
+                    }
+                }
+            }
+        }
+
+        // 3. Top up queue with Shorts search if fewer than 10 items were returned
+        if (collected.size < 10) {
+            runCatching {
+                val shortsPage = executeSearchRequest(
+                    query = "trending shorts #shorts",
+                    continuationToken = null,
+                    isShortsFilter = true
+                )
+                for (item in shortsPage.items) {
+                    if (item.videoId != cleanSeed) {
+                        collected.putIfAbsent(
+                            item.videoId,
+                            item.copy(
+                                isShort = true,
+                                durationText = if (item.durationText.isBlank() || item.durationText == "VIDEO") "SHORTS" else item.durationText
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        collected.values.toList()
+    }
+
+    private fun harvestReelSequenceItems(node: Any?, out: LinkedHashMap<String, VideoFeedItem>, depth: Int = 0) {
+        if (node == null || depth > 24) return
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("reelItemRenderer")?.let { reel ->
+                    parseReelItemRenderer(reel)?.let { out.putIfAbsent(it.videoId, it) }
+                }
+                node.optJSONObject("shortsLockupViewModel")?.let { lockup ->
+                    parseShortsLockupViewModel(lockup)?.let { out.putIfAbsent(it.videoId, it) }
+                }
+                node.optJSONObject("reelWatchEndpoint")?.let { rwe ->
+                    val vid = extractValidVideoIdFromCandidate(rwe.optString("videoId"))
+                    if (vid.isNotEmpty() && !out.containsKey(vid)) {
+                        val thumb = extractBestThumbnailUrl(rwe.optJSONObject("thumbnail"), vid)
+                        out[vid] = VideoFeedItem(
+                            videoId = vid,
+                            title = "YouTube Short",
+                            channelName = "YouTube Shorts",
+                            channelAvatarUrl = "",
+                            thumbnailUrl = thumb,
+                            durationText = "SHORTS",
+                            viewCountText = "Shorts",
+                            publishedTimeText = "Shorts",
+                            isShort = true,
+                            isLive = false
+                        )
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    harvestReelSequenceItems(node.opt(keys.next()), out, depth + 1)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    harvestReelSequenceItems(node.opt(i), out, depth + 1)
+                }
+            }
+        }
+    }
+
+    private fun extractValidVideoIdFromCandidate(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length in 10..12 && trimmed.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+            return trimmed
+        }
+        val shortsMatch = Regex("""/shorts/([A-Za-z0-9_-]{11})""").find(trimmed)
+        if (shortsMatch != null) return shortsMatch.groupValues[1]
+        val watchMatch = Regex("""[?&]v=([A-Za-z0-9_-]{11})""").find(trimmed)
+        if (watchMatch != null) return watchMatch.groupValues[1]
+        return ""
+    }
+
     private fun parseStandardVideoRenderer(
         renderer: JSONObject,
         isShortDefault: Boolean
     ): VideoFeedItem? {
-        val videoId = renderer.optString("videoId").trim()
+        val rawId = renderer.optString("videoId").trim().ifEmpty {
+            renderer.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("reelWatchEndpoint")
+                ?.optString("videoId")
+                .orEmpty()
+                .ifEmpty {
+                    renderer.optJSONObject("navigationEndpoint")
+                        ?.optJSONObject("commandMetadata")
+                        ?.optJSONObject("webCommandMetadata")
+                        ?.optString("url")
+                        .orEmpty()
+                }
+        }
+        val videoId = extractValidVideoIdFromCandidate(rawId)
         if (videoId.length !in 10..12) return null
 
         val title = extractText(renderer.optJSONObject("title"))
@@ -2204,15 +2341,20 @@ object YouTubeFeedRepository {
         val channelAvatarUrl = extractChannelAvatarUrl(renderer)
         val thumbnailUrl = extractBestThumbnailUrl(renderer.optJSONObject("thumbnail"), videoId)
 
-        var isShort = isShortDefault
+        var isShort = isShortDefault ||
+            renderer.optJSONObject("navigationEndpoint")?.optJSONObject("reelWatchEndpoint") != null
         val navUrl = renderer.optJSONObject("navigationEndpoint")
             ?.optJSONObject("commandMetadata")
             ?.optJSONObject("webCommandMetadata")
             ?.optString("url")
             .orEmpty()
-        if (navUrl.startsWith("/shorts/")) {
+        if (navUrl.contains("/shorts/", ignoreCase = true)) {
             isShort = true
         }
+
+        var isLive = renderer.optBoolean("isLive", false) ||
+            renderer.optBoolean("isLiveNow", false) ||
+            renderer.optJSONObject("liveBroadcastDetails")?.optBoolean("isLiveNow", false) == true
 
         var durationText = extractText(renderer.optJSONObject("lengthText")).trim()
         if (durationText.isBlank()) {
@@ -2223,33 +2365,35 @@ object YouTubeFeedRepository {
                 durationText = String.format(Locale.US, "%d:%02d", mins, secs)
             }
         }
-        if (durationText.isBlank()) {
-            val overlays = renderer.optJSONArray("thumbnailOverlays")
-            if (overlays != null) {
-                for (i in 0 until overlays.length()) {
-                    val timeOverlay = overlays.optJSONObject(i)
-                        ?.optJSONObject("thumbnailOverlayTimeStatusRenderer")
-                    if (timeOverlay != null) {
-                        val style = timeOverlay.optString("style")
-                        if (style.equals("SHORTS", ignoreCase = true)) {
-                            isShort = true
-                        }
-                        val t = extractText(timeOverlay.optJSONObject("text")).trim()
-                        if (t.isNotBlank()) {
-                            durationText = t
-                            break
-                        }
+        val overlays = renderer.optJSONArray("thumbnailOverlays")
+        if (overlays != null) {
+            for (i in 0 until overlays.length()) {
+                val timeOverlay = overlays.optJSONObject(i)
+                    ?.optJSONObject("thumbnailOverlayTimeStatusRenderer")
+                if (timeOverlay != null) {
+                    val style = timeOverlay.optString("style")
+                    val t = extractText(timeOverlay.optJSONObject("text")).trim()
+                    if (style.equals("SHORTS", ignoreCase = true) || t.equals("SHORTS", ignoreCase = true)) {
+                        isShort = true
+                    }
+                    if (style.equals("LIVE", ignoreCase = true) || t.equals("LIVE", ignoreCase = true)) {
+                        isLive = true
+                    }
+                    if (durationText.isBlank() && t.isNotBlank()) {
+                        durationText = t
                     }
                 }
             }
         }
-        if (durationText.isBlank()) {
-            val badges = renderer.optJSONArray("badges")
-            val isLive = badges?.toString()?.contains("LIVE", ignoreCase = true) == true
-            durationText = when {
-                isLive -> "LIVE"
-                isShort -> "SHORT"
-                else -> "VIDEO"
+        val badges = renderer.optJSONArray("badges")
+        if (badges != null) {
+            for (i in 0 until badges.length()) {
+                val br = badges.optJSONObject(i)?.optJSONObject("metadataBadgeRenderer") ?: continue
+                val style = br.optString("style")
+                val label = br.optString("label")
+                if (style.contains("LIVE", ignoreCase = true) || label.equals("LIVE", ignoreCase = true)) {
+                    isLive = true
+                }
             }
         }
 
@@ -2263,10 +2407,24 @@ object YouTubeFeedRepository {
 
         val rawViews = extractText(renderer.optJSONObject("shortViewCountText"))
             .ifBlank { extractText(renderer.optJSONObject("viewCountText")) }
-            .ifBlank { videoInfoParts.firstOrNull { it.contains("view", ignoreCase = true) }.orEmpty() }
+            .ifBlank { videoInfoParts.firstOrNull { it.contains("view", ignoreCase = true) || it.contains("watching", ignoreCase = true) }.orEmpty() }
             .trim()
-        val viewCountText = normalizeViewCount(rawViews)
+        if (rawViews.contains("watching now", ignoreCase = true) ||
+            (rawViews.contains("watching", ignoreCase = true) && durationText.isBlank())
+        ) {
+            isLive = true
+        }
+        if (isShort) {
+            isLive = false
+        }
 
+        if (isLive) {
+            durationText = "LIVE"
+        } else if (durationText.isBlank()) {
+            durationText = if (isShort) "SHORTS" else "VIDEO"
+        }
+
+        val viewCountText = normalizeViewCount(rawViews)
         val publishedTimeText = extractText(renderer.optJSONObject("publishedTimeText"))
             .ifBlank { videoInfoParts.firstOrNull { it.contains("ago", ignoreCase = true) }.orEmpty() }
             .trim()
@@ -2280,12 +2438,26 @@ object YouTubeFeedRepository {
             durationText = durationText,
             viewCountText = viewCountText,
             publishedTimeText = publishedTimeText,
-            isShort = isShort
+            isShort = isShort,
+            isLive = isLive
         )
     }
 
     private fun parseReelItemRenderer(renderer: JSONObject): VideoFeedItem? {
-        val videoId = renderer.optString("videoId").trim()
+        val rawId = renderer.optString("videoId").trim().ifEmpty {
+            renderer.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("reelWatchEndpoint")
+                ?.optString("videoId")
+                .orEmpty()
+                .ifEmpty {
+                    renderer.optJSONObject("navigationEndpoint")
+                        ?.optJSONObject("commandMetadata")
+                        ?.optJSONObject("webCommandMetadata")
+                        ?.optString("url")
+                        .orEmpty()
+                }
+        }
+        val videoId = extractValidVideoIdFromCandidate(rawId)
         if (videoId.length !in 10..12) return null
 
         val title = extractText(renderer.optJSONObject("headline"))
@@ -2303,15 +2475,85 @@ object YouTubeFeedRepository {
             channelName = "YouTube Shorts",
             channelAvatarUrl = "",
             thumbnailUrl = thumbnailUrl,
-            durationText = "SHORT",
+            durationText = "SHORTS",
             viewCountText = viewCountText,
             publishedTimeText = "Shorts",
-            isShort = true
+            isShort = true,
+            isLive = false
+        )
+    }
+
+    private fun parseShortsLockupViewModel(shortsLockup: JSONObject): VideoFeedItem? {
+        val tapCommand = shortsLockup.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+        val rawId = tapCommand?.optJSONObject("reelWatchEndpoint")?.optString("videoId").orEmpty()
+            .ifBlank {
+                tapCommand?.optJSONObject("commandMetadata")
+                    ?.optJSONObject("webCommandMetadata")
+                    ?.optString("url")
+                    .orEmpty()
+            }
+            .ifBlank {
+                shortsLockup.optString("entityId").removePrefix("shorts-shelf-item-")
+            }
+        val videoId = extractValidVideoIdFromCandidate(rawId)
+        if (videoId.length !in 10..12) return null
+
+        val overlayMetadata = shortsLockup.optJSONObject("overlayMetadata")
+        val title = overlayMetadata?.optJSONObject("primaryText")?.optString("content").orEmpty()
+            .ifBlank {
+                shortsLockup.optJSONObject("accessibilityText")?.optString("content").orEmpty()
+            }
+            .ifBlank {
+                shortsLockup.optString("accessibilityText")
+            }
+            .trim()
+        if (title.isBlank()) return null
+
+        val rawViews = overlayMetadata?.optJSONObject("secondaryText")?.optString("content").orEmpty().trim()
+        val viewCountText = normalizeViewCount(rawViews)
+
+        val thumbSources = shortsLockup.optJSONObject("thumbnail")
+            ?.optJSONArray("sources")
+            ?: shortsLockup.optJSONObject("thumbnailViewModel")
+                ?.optJSONObject("thumbnailViewModel")
+                ?.optJSONObject("image")
+                ?.optJSONArray("sources")
+        val thumbUrl = if (thumbSources != null && thumbSources.length() > 0) {
+            normalizeImageUrl(thumbSources.optJSONObject(thumbSources.length() - 1)?.optString("url").orEmpty())
+        } else {
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        }
+
+        return VideoFeedItem(
+            videoId = videoId,
+            title = title,
+            channelName = "YouTube Shorts",
+            channelAvatarUrl = "",
+            thumbnailUrl = thumbUrl.ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            durationText = "SHORTS",
+            viewCountText = viewCountText,
+            publishedTimeText = "Shorts",
+            isShort = true,
+            isLive = false
         )
     }
 
     private fun parseLockupViewModel(lockup: JSONObject): VideoFeedItem? {
-        val contentId = lockup.optString("contentId").trim()
+        val tapCommand = lockup.optJSONObject("rendererContext")
+            ?.optJSONObject("commandContext")
+            ?.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+        val reelVideoId = tapCommand?.optJSONObject("reelWatchEndpoint")?.optString("videoId").orEmpty()
+        val navUrl = tapCommand?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("url")
+            .orEmpty()
+
+        val rawContentId = lockup.optString("contentId").trim()
+            .ifEmpty { reelVideoId }
+            .ifEmpty { navUrl }
+        val contentId = extractValidVideoIdFromCandidate(rawContentId)
         if (contentId.length !in 10..12) return null
 
         val metadataRows = lockup.optJSONObject("metadata")
@@ -2326,6 +2568,7 @@ object YouTubeFeedRepository {
         var channelName = "YouTube"
         var viewCountText = ""
         var publishedTimeText = ""
+        var isLive = false
 
         val rowsArray = metadataRows
             ?.optJSONObject("metadata")
@@ -2341,9 +2584,13 @@ object YouTubeFeedRepository {
                         .orEmpty()
                         .trim()
                     if (partText.isBlank()) continue
+                    if (partText.contains("watching now", ignoreCase = true)) {
+                        isLive = true
+                    }
                     when {
                         i == 0 && j == 0 -> channelName = partText
-                        partText.contains("view", ignoreCase = true) -> viewCountText = normalizeViewCount(partText)
+                        partText.contains("view", ignoreCase = true) ||
+                            partText.contains("watching", ignoreCase = true) -> viewCountText = normalizeViewCount(partText)
                         partText.contains("ago", ignoreCase = true) ||
                             partText.contains("streamed", ignoreCase = true) -> publishedTimeText = partText
                     }
@@ -2362,6 +2609,12 @@ object YouTubeFeedRepository {
             ?.optString("url")
             .orEmpty()
 
+        val contentType = lockup.optString("contentType", "")
+        var isShort = reelVideoId.isNotEmpty() ||
+            navUrl.contains("/shorts/", ignoreCase = true) ||
+            contentType.contains("SHORT", ignoreCase = true) ||
+            contentType.contains("REEL", ignoreCase = true)
+
         var durationText = "VIDEO"
         val overlays = lockup.optJSONObject("contentImage")
             ?.optJSONObject("thumbnailViewModel")
@@ -2371,16 +2624,29 @@ object YouTubeFeedRepository {
                 val badges = overlays.optJSONObject(i)
                     ?.optJSONObject("thumbnailOverlayBadgeViewModel")
                     ?.optJSONArray("thumbnailBadges")
-                val badgeText = badges?.optJSONObject(0)
-                    ?.optJSONObject("thumbnailBadgeViewModel")
-                    ?.optString("text")
-                    .orEmpty()
-                    .trim()
-                if (badgeText.isNotBlank()) {
-                    durationText = badgeText
-                    break
+                if (badges != null) {
+                    for (b in 0 until badges.length()) {
+                        val badgeVm = badges.optJSONObject(b)?.optJSONObject("thumbnailBadgeViewModel") ?: continue
+                        val badgeText = badgeVm.optString("text").trim()
+                        val badgeStyle = badgeVm.optString("badgeStyle").trim()
+                        if (badgeStyle.contains("LIVE", ignoreCase = true) || badgeText.equals("LIVE", ignoreCase = true)) {
+                            isLive = true
+                        }
+                        if (badgeStyle.contains("SHORTS", ignoreCase = true) || badgeText.equals("SHORTS", ignoreCase = true)) {
+                            isShort = true
+                        }
+                        if (badgeText.isNotBlank() && durationText == "VIDEO") {
+                            durationText = badgeText
+                        }
+                    }
                 }
             }
+        }
+        if (isShort) {
+            isLive = false
+            if (durationText == "VIDEO") durationText = "SHORTS"
+        } else if (isLive) {
+            durationText = "LIVE"
         }
 
         val thumbSources = lockup.optJSONObject("contentImage")
@@ -2402,7 +2668,8 @@ object YouTubeFeedRepository {
             durationText = durationText,
             viewCountText = viewCountText.ifBlank { "Trending" },
             publishedTimeText = publishedTimeText,
-            isShort = false
+            isShort = isShort,
+            isLive = isLive
         )
     }
 

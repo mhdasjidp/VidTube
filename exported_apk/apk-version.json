@@ -1,11 +1,10 @@
 {
-  "versionCode": 63,
-  "versionName": "1.0.63",
-  "publishedAt": "2026-12-10T10:51:55Z",
+  "versionCode": 72,
+  "versionName": "1.0.72",
+  "publishedAt": "2026-12-10T11:57:41Z",
   "changelog": [
-    "Fixed the minimized mini-player so only the rounded 16:9 video thumbnail is shown inside the mini-player card with zero live video bleeding behind the corners while audio continues playing seamlessly",
-    "Added a native Like button on the Watch screen with live like counts and authenticated YouTube account sync",
-    "Added a native comment and reply composer so signed-in users can post new comments and reply to comment threads directly in the app",
-    "Added a YouTube-style horizontal Subscribed Channels avatar bar in the Subscriptions tab with one-tap channel filtering and an All Channels view"
+    "Added a dedicated ad-free vertical Shorts player with swipe navigation, auto-loop, Like, Comments, and Quality controls",
+    "Intercepted all Shorts links inside VidTube so they never redirect to the external YouTube app",
+    "Overhauled live streaming with real-time LIVE/DVR status, one-tap Jump to Live, stall auto-recovery, and clean live notifications"
   ]
 }
