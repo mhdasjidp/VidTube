@@ -116,10 +116,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import coil.compose.AsyncImage
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -189,11 +187,6 @@ data class YouTubeCaptionTrack(
         }
 }
 
-enum class PlayerMode {
-    NORMAL,
-    SHORTS
-}
-
 enum class InTreePlayerMenu {
     NONE,
     SUBTITLES,
@@ -227,8 +220,6 @@ data class NativePlayerUiState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isDirectWatchFallbackMode: Boolean = false,
-    val playerMode: PlayerMode = PlayerMode.NORMAL,
-    val isShort: Boolean = false,
     val isLive: Boolean = false,
     val isDvrEnabled: Boolean = false,
     val liveEdgeSeconds: Double = 0.0,
@@ -312,7 +303,7 @@ object NativeYouTubePlayerEngine {
     var onPlaybackFailureFallbackToWeb: ((tabId: String, videoId: String) -> Unit)? = null
     var onVideosHubPlaybackExhausted: ((videoId: String, reason: String) -> Unit)? = null
     var onActiveVideoChangedListener: ((item: VideoFeedItem, isNewVideo: Boolean) -> Unit)? = null
-    var onInterceptedYouTubeUrlListener: ((videoId: String, isShort: Boolean) -> Unit)? = null
+    var onInterceptedYouTubeUrlListener: ((videoId: String) -> Unit)? = null
 
     @Volatile
     private var upNextCandidates: List<VideoFeedItem> = emptyList()
@@ -547,35 +538,12 @@ object NativeYouTubePlayerEngine {
                     'video, video.html5-main-video { ' +
                     'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
                     'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                    'margin: auto !important; transform: none !important; object-fit: contain !important; background: transparent !important; display: block !important; visibility: visible !important; opacity: 1 !important; } ' +
-                    'html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video, html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video.html5-main-video { object-fit: cover !important; } ' +
-                    'html.vidtube-shorts-mode.vidtube-tablet-mode video, html.vidtube-shorts-mode.vidtube-tablet-mode video.html5-main-video { object-fit: contain !important; }';
+                    'margin: auto !important; transform: none !important; object-fit: contain !important; background: transparent !important; display: block !important; visibility: visible !important; opacity: 1 !important; }';
                 (document.head || document.documentElement).appendChild(style);
             }
 
-            window.bravoSetShortsMode = function(isShort, isTablet) {
-                window.__vidtubeIsShortMode = !!isShort;
-                window.__vidtubeIsTabletDevice = !!isTablet;
-                try {
-                    if (document.documentElement) {
-                        if (window.__vidtubeIsShortMode) {
-                            document.documentElement.classList.add('vidtube-shorts-mode');
-                        } else {
-                            document.documentElement.classList.remove('vidtube-shorts-mode');
-                        }
-                        if (window.__vidtubeIsTabletDevice) {
-                            document.documentElement.classList.add('vidtube-tablet-mode');
-                        } else {
-                            document.documentElement.classList.remove('vidtube-tablet-mode');
-                        }
-                    }
-                } catch (e) {}
-            };
-            window.bravoSetShortsMode(!!window.__vidtubeIsShortMode, !!window.__vidtubeIsTabletDevice);
-
             function detectAndReportDirectLiveStatus(v) {
                 try {
-                    if (window.__vidtubeIsShortMode) return;
                     var mp = document.getElementById('movie_player');
                     var isLiveNow = !!window.__vidtubeIsLive;
                     if (mp && typeof mp.getVideoData === 'function') {
@@ -1115,14 +1083,6 @@ object NativeYouTubePlayerEngine {
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(2);
                 });
                 v.addEventListener('ended', function() {
-                    if (window.__vidtubeIsShortMode) {
-                        try {
-                            v.currentTime = 0;
-                            var pr = v.play();
-                            if (pr && pr.catch) pr.catch(function(){});
-                        } catch (e) {}
-                        return;
-                    }
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(0);
                 });
             }
@@ -1214,7 +1174,7 @@ object NativeYouTubePlayerEngine {
                     val rawUrl = request?.url?.toString().orEmpty()
                     if (rawUrl.isBlank()) return false
                     val lower = rawUrl.lowercase()
-                    // Block any external app intent or vnd.youtube scheme so Shorts/videos NEVER open the external YouTube app
+                    // Block any external app intent or vnd.youtube scheme so videos NEVER open the external YouTube app
                     if (lower.startsWith("intent:") ||
                         lower.startsWith("vnd.youtube:") ||
                         lower.startsWith("youtube:") ||
@@ -1222,9 +1182,8 @@ object NativeYouTubePlayerEngine {
                     ) {
                         val extractedFromIntent = YouTubeStreamExtractor.extractVideoId(rawUrl)
                         if (!extractedFromIntent.isNullOrBlank()) {
-                            val isShort = YouTubeStreamExtractor.isShortsUrl(rawUrl) || lower.contains("/shorts/")
                             mainHandler.post {
-                                onInterceptedYouTubeUrlListener?.invoke(extractedFromIntent, isShort)
+                                onInterceptedYouTubeUrlListener?.invoke(extractedFromIntent)
                             }
                         }
                         return true
@@ -1232,25 +1191,24 @@ object NativeYouTubePlayerEngine {
                     // Allow internal embed / fallback watch loads matching currentLoadedVideoId
                     val extractedId = YouTubeStreamExtractor.extractVideoId(rawUrl)
                     if (!extractedId.isNullOrBlank()) {
-                        val isShortUrl = YouTubeStreamExtractor.isShortsUrl(rawUrl)
-                        if (isShortUrl) {
-                            if (isDirectWatchFallbackActive && extractedId == currentLoadedVideoId) {
-                                return false
-                            }
-                            mainHandler.post {
-                                if (extractedId != currentLoadedVideoId || _state.value.playerMode != PlayerMode.SHORTS) {
-                                    onInterceptedYouTubeUrlListener?.invoke(extractedId, true)
+                        if (YouTubeStreamExtractor.isShortsUrl(rawUrl)) {
+                            if (extractedId != currentLoadedVideoId) {
+                                mainHandler.post {
+                                    onInterceptedYouTubeUrlListener?.invoke(extractedId)
                                 }
                             }
-                            // Never allow the WebView to load m.youtube.com/shorts/ web UI outside isolated fallback
+                            // Never allow the WebView to load m.youtube.com/shorts/ web UI or launch external YouTube app
                             return true
                         }
                         if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
                             mainHandler.post {
-                                onInterceptedYouTubeUrlListener?.invoke(extractedId, false)
+                                onInterceptedYouTubeUrlListener?.invoke(extractedId)
                             }
                             return true
                         }
+                    } else if (lower.contains("/shorts/")) {
+                        // Ignore invalid /shorts/ links cleanly without redirecting externally
+                        return true
                     }
                     return false
                 }
@@ -1274,12 +1232,10 @@ object NativeYouTubePlayerEngine {
                     val currentUrl = url.orEmpty()
                     val s = _state.value
                     val maxAudioFlag = s.maxAudioQualityEnabled
-                    val isShortFlag = s.isShort || s.playerMode == PlayerMode.SHORTS
-                    val isTabletFlag = (appContext?.resources?.configuration?.smallestScreenWidthDp ?: 0) >= 600
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
                     view?.evaluateJavascript(
-                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                         null
                     )
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -1288,11 +1244,11 @@ object NativeYouTubePlayerEngine {
                             null
                         )
                     }
-                    if (isDirectWatchFallbackActive && (currentUrl.contains("youtube.com/watch") || currentUrl.contains("youtube.com/shorts"))) {
+                    if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1304,15 +1260,13 @@ object NativeYouTubePlayerEngine {
                     val currentUrl = url.orEmpty()
                     val s = _state.value
                     val maxAudioFlag = s.maxAudioQualityEnabled
-                    val isShortFlag = s.isShort || s.playerMode == PlayerMode.SHORTS
-                    val isTabletFlag = (appContext?.resources?.configuration?.smallestScreenWidthDp ?: 0) >= 600
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
-                    if (isDirectWatchFallbackActive && (currentUrl.contains("youtube.com/watch") || currentUrl.contains("youtube.com/shorts"))) {
+                    if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsShortMode = $isShortFlag; window.__vidtubeIsTabletDevice = $isTabletFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1454,7 +1408,6 @@ object NativeYouTubePlayerEngine {
         ) {
             mainHandler.post {
                 val current = _state.value
-                if (current.isShort || current.playerMode == PlayerMode.SHORTS) return@post
                 val effectiveIsLive = isLive || current.isLive
                 val effectiveEdgeSec = if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) {
                     liveEdgeSeconds
@@ -1516,28 +1469,6 @@ object NativeYouTubePlayerEngine {
                     // Unsolicited pause/cued event during a quality switch, mode switch, or fullscreen transition:
                     // keep player awake and keep UI play state steady while bounded auto-resume guard fires
                     webView?.ensureAwakeAndVisible()
-                    return@post
-                }
-                if (ytState == 0 && (current.isShort || current.playerMode == PlayerMode.SHORTS)) {
-                    // Seamless Auto-Loop for Shorts: loop in-place instead of stopping or advancing to long-form Up Next
-                    webView?.evaluateJavascript(
-                        """
-                        (function() {
-                            if (window.bravoPlayer && typeof window.bravoPlayer.seekTo === 'function') {
-                                window.bravoPlayer.seekTo(0, true);
-                                window.bravoPlayer.playVideo();
-                            } else {
-                                var v = document.querySelector('video');
-                                if (v) {
-                                    v.currentTime = 0;
-                                    var pr = v.play();
-                                    if (pr && pr.catch) pr.catch(function(){});
-                                }
-                            }
-                        })();
-                        """.trimIndent(),
-                        null
-                    )
                     return@post
                 }
                 val userPaused = webView?.userExplicitlyPaused == true
@@ -1667,8 +1598,6 @@ object NativeYouTubePlayerEngine {
                     webView?.userExplicitlyPaused = false
                 }
                 val isEnded = !current.isLive &&
-                    !current.isShort &&
-                    current.playerMode != PlayerMode.SHORTS &&
                     durationSec.isFinite() &&
                     durationSec > 0.0 &&
                     positionSec >= durationSec - 0.4
@@ -1872,7 +1801,6 @@ object NativeYouTubePlayerEngine {
             title = resolvedTitle,
             author = resolvedAuthor,
             thumbnailUrl = resolvedThumbnail,
-            isShort = current.isShort,
             isLive = current.isLive
         )).copy(
             videoId = cleanVideoId,
@@ -1897,10 +1825,9 @@ object NativeYouTubePlayerEngine {
             channelName = resolvedAuthor,
             channelAvatarUrl = "",
             thumbnailUrl = resolvedThumbnail,
-            durationText = if (current.isLive) "LIVE" else if (current.isShort) "SHORTS" else "",
+            durationText = if (current.isLive) "LIVE" else "",
             viewCountText = "",
             publishedTimeText = "",
-            isShort = current.isShort,
             isLive = current.isLive
         )
 
@@ -1915,7 +1842,7 @@ object NativeYouTubePlayerEngine {
 
     private fun tryAutoPlayNextCandidateOnMain(): Boolean {
         val current = _state.value
-        if (current.isShort || current.playerMode == PlayerMode.SHORTS || current.isLive) {
+        if (current.isLive) {
             return false
         }
         val currentVid = current.videoId ?: currentLoadedVideoId
@@ -2045,19 +1972,6 @@ object NativeYouTubePlayerEngine {
         }
     }
 
-    fun setPlayerMode(mode: PlayerMode, isTablet: Boolean = false) {
-        val current = _state.value
-        val isShort = mode == PlayerMode.SHORTS
-        _state.value = current.copy(
-            playerMode = mode,
-            isShort = isShort
-        )
-        playerWebView?.evaluateJavascript(
-            "if (typeof window.bravoSetShortsMode === 'function') window.bravoSetShortsMode($isShort, $isTablet);",
-            null
-        )
-    }
-
     fun isActiveForTab(tabId: String?): Boolean {
         if (tabId.isNullOrBlank()) return false
         val s = _state.value
@@ -2072,7 +1986,6 @@ object NativeYouTubePlayerEngine {
     fun markExtracting(
         tabId: String,
         videoId: String,
-        isShort: Boolean = false,
         isLive: Boolean = false
     ) {
         val prev = _state.value
@@ -2100,9 +2013,7 @@ object NativeYouTubePlayerEngine {
             activeCaptionLanguageCode = null,
             positionMs = 0L,
             durationMs = 0L,
-            playerMode = if (isShort) PlayerMode.SHORTS else PlayerMode.NORMAL,
-            isShort = isShort,
-            isLive = isLive && !isShort,
+            isLive = isLive,
             isDvrEnabled = false,
             liveEdgeSeconds = 0.0,
             isAtLiveEdge = true,
@@ -2122,8 +2033,7 @@ object NativeYouTubePlayerEngine {
         tabId: String,
         stream: ExtractedYouTubeStream,
         coolEcoMode: Boolean,
-        overrideQuality: YouTubeQualityOption? = null,
-        playerMode: PlayerMode? = null
+        overrideQuality: YouTubeQualityOption? = null
     ) {
         ensurePrefsLoaded(context)
         lastCoolEcoMode = coolEcoMode
@@ -2137,10 +2047,7 @@ object NativeYouTubePlayerEngine {
         if (!isAudioOnly) {
             lastNonAudioQuality = desiredQuality
         }
-        val targetPlayerMode = playerMode ?: if (stream.isShort && !isAudioOnly) PlayerMode.SHORTS else PlayerMode.NORMAL
-        val isShortVideo = (stream.isShort || targetPlayerMode == PlayerMode.SHORTS) && !isAudioOnly
-        val isLiveStream = !isShortVideo && stream.isLive
-        val isTabletDevice = context.resources.configuration.smallestScreenWidthDp >= 600
+        val isLiveStream = stream.isLive
 
         val isSameVideo = currentLoadedVideoId == stream.videoId &&
             (isIframeShellLoaded || isDirectWatchFallbackActive) &&
@@ -2162,25 +2069,17 @@ object NativeYouTubePlayerEngine {
 
         val userMutedForVideo = if (isSameVideo) _state.value.isMuted else false
 
-        val normalizedStream = if (isShortVideo && !stream.isShort) {
-            stream.copy(isShort = true)
-        } else {
-            stream
-        }
-
         if (isSameVideo) {
             _state.value = _state.value.copy(
                 activeTabId = tabId,
-                videoId = normalizedStream.videoId,
+                videoId = stream.videoId,
                 isExtracting = false,
-                stream = normalizedStream,
+                stream = stream,
                 selectedQuality = desiredQuality,
                 resolvedQualityBadge = qualityBadge,
                 isAudioOnlyMode = isAudioOnly,
                 isMuted = userMutedForVideo,
                 hasFatalPlaybackError = false,
-                playerMode = targetPlayerMode,
-                isShort = isShortVideo,
                 isLive = isLiveStream || _state.value.isLive,
                 isInTreeMenuOpen = false
             )
@@ -2197,9 +2096,6 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeUserPaused = false;
                     window.__bravoUserPaused = false;
                     window.__bravoInternalAllowPause = false;
-                    if (typeof window.bravoSetShortsMode === 'function') {
-                        window.bravoSetShortsMode($isShortVideo, $isTabletDevice);
-                    }
                     if (window.bravoSetQuality) {
                         window.bravoSetQuality($quotedYtQuality);
                     }
@@ -2230,11 +2126,11 @@ object NativeYouTubePlayerEngine {
 
         _state.value = _state.value.copy(
             activeTabId = tabId,
-            videoId = normalizedStream.videoId,
+            videoId = stream.videoId,
             playbackRequestId = reqId,
             isExtracting = false,
             isPlayerReady = isIframeShellLoaded || isDirectWatchFallbackActive,
-            stream = normalizedStream,
+            stream = stream,
             selectedQuality = desiredQuality,
             resolvedQualityBadge = qualityBadge,
             availableYtQualityLevels = emptyList(),
@@ -2250,8 +2146,6 @@ object NativeYouTubePlayerEngine {
             positionMs = 0L,
             durationMs = 0L,
             isDirectWatchFallbackMode = false,
-            playerMode = targetPlayerMode,
-            isShort = isShortVideo,
             isLive = isLiveStream,
             isDvrEnabled = false,
             liveEdgeSeconds = 0.0,
@@ -2305,9 +2199,7 @@ object NativeYouTubePlayerEngine {
         val quotedYtQuality = JSONObject.quote(targetYtLevel)
         val captionsEnabled = current.captionsEnabled
         val maxAudioEnabled = current.maxAudioQualityEnabled
-        val isShortMode = current.isShort || current.playerMode == PlayerMode.SHORTS
-        val isLiveMode = current.isLive && !isShortMode
-        val isTabletDevice = context.resources.configuration.smallestScreenWidthDp >= 600
+        val isLiveMode = current.isLive
 
         // Reuse the SAME IFrame player instance when switching to a new video
         if (isIframeShellLoaded && !isDirectWatchFallbackActive) {
@@ -2326,12 +2218,7 @@ object NativeYouTubePlayerEngine {
                     window.__bravoUserMuted = false;
                     window.__bravoUserPaused = false;
                     window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
-                    window.__vidtubeIsShortMode = $isShortMode;
-                    window.__vidtubeIsTabletDevice = $isTabletDevice;
                     window.__vidtubeIsLive = $isLiveMode;
-                    if (typeof window.bravoSetShortsMode === 'function') {
-                        window.bravoSetShortsMode($isShortMode, $isTabletDevice);
-                    }
                     if (typeof window.bravoSetMaxAudioEnabled === 'function') {
                         window.bravoSetMaxAudioEnabled($maxAudioEnabled);
                     }
@@ -2355,8 +2242,6 @@ object NativeYouTubePlayerEngine {
                 initialPlaybackRate = current.playbackSpeed,
                 initialCaptionsEnabled = captionsEnabled,
                 initialMaxAudioEnabled = maxAudioEnabled,
-                initialIsShortMode = isShortMode,
-                initialIsTabletDevice = isTabletDevice,
                 initialIsLiveMode = isLiveMode
             )
             webView.loadDataWithBaseURL(
@@ -2380,8 +2265,6 @@ object NativeYouTubePlayerEngine {
         initialPlaybackRate: Float,
         initialCaptionsEnabled: Boolean,
         initialMaxAudioEnabled: Boolean,
-        initialIsShortMode: Boolean = false,
-        initialIsTabletDevice: Boolean = false,
         initialIsLiveMode: Boolean = false
     ): String {
         val quotedVideoId = JSONObject.quote(initialVideoId)
@@ -2445,14 +2328,6 @@ object NativeYouTubePlayerEngine {
                         display: block !important;
                         visibility: visible !important;
                         opacity: 1 !important;
-                    }
-                    html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video,
-                    html.vidtube-shorts-mode:not(.vidtube-tablet-mode) video.html5-main-video {
-                        object-fit: cover !important;
-                    }
-                    html.vidtube-shorts-mode.vidtube-tablet-mode video,
-                    html.vidtube-shorts-mode.vidtube-tablet-mode video.html5-main-video {
-                        object-fit: contain !important;
                     }
                     .ytp-unmute,
                     .ytp-unmute-icon,
@@ -2542,8 +2417,6 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeCaptionRetryTimers = [];
                     window.__vidtubeFirstPlayingCaptionEnforced = false;
                     window.__vidtubeMaxAudioEnabled = $initialMaxAudioEnabled;
-                    window.__vidtubeIsShortMode = $initialIsShortMode;
-                    window.__vidtubeIsTabletDevice = $initialIsTabletDevice;
                     window.__vidtubeIsLive = $initialIsLiveMode;
                     window.__vidtubeLiveStallRetries = 0;
                     window.__bravoInitialPlayUnmutedForVideo = false;
@@ -2554,26 +2427,6 @@ object NativeYouTubePlayerEngine {
                     var firstFrameCheckTimer = null;
                     var liveStallTimer = null;
 
-                    window.bravoSetShortsMode = function(isShort, isTablet) {
-                        window.__vidtubeIsShortMode = !!isShort;
-                        window.__vidtubeIsTabletDevice = !!isTablet;
-                        try {
-                            if (document.documentElement) {
-                                if (window.__vidtubeIsShortMode) {
-                                    document.documentElement.classList.add('vidtube-shorts-mode');
-                                } else {
-                                    document.documentElement.classList.remove('vidtube-shorts-mode');
-                                }
-                                if (window.__vidtubeIsTabletDevice) {
-                                    document.documentElement.classList.add('vidtube-tablet-mode');
-                                } else {
-                                    document.documentElement.classList.remove('vidtube-tablet-mode');
-                                }
-                            }
-                        } catch (e) {}
-                    };
-                    window.bravoSetShortsMode(window.__vidtubeIsShortMode, window.__vidtubeIsTabletDevice);
-
                     function detectAndReportLiveStatus(p) {
                         try {
                             var targetPlayer = p || window.bravoPlayer;
@@ -2583,7 +2436,7 @@ object NativeYouTubePlayerEngine {
                             var liveBadge = document.querySelector('.ytp-live-badge, .ytp-live');
                             var dur = (typeof targetPlayer.getDuration === 'function') ? (targetPlayer.getDuration() || 0) : 0;
                             var cur = (typeof targetPlayer.getCurrentTime === 'function') ? (targetPlayer.getCurrentTime() || 0) : 0;
-                            var isLiveDetected = !window.__vidtubeIsShortMode && !!(
+                            var isLiveDetected = !!(
                                 window.__vidtubeIsLive ||
                                 (data && (data.isLive === true || data.isLiveNow === true || data.isLiveHeadPlayable === true)) ||
                                 (v && v.duration === Infinity) ||
@@ -3589,14 +3442,6 @@ object NativeYouTubePlayerEngine {
                                     );
                                 },
                                 onStateChange: function(event) {
-                                    if (event.data === 0 && window.__vidtubeIsShortMode) {
-                                        try {
-                                            event.target.seekTo(0, true);
-                                            event.target.playVideo();
-                                            window.enforceBravoUnmute();
-                                        } catch (e) {}
-                                        return;
-                                    }
                                     if (event.data === 1 || event.data === 3 || event.data === 5) {
                                         if (event.data === 1 || event.data === 3) {
                                             syncPauseFlagsToIframes(false, false);
@@ -4619,8 +4464,7 @@ fun BravoNativeYouTubePlayer(
         }
 
         // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
-        //    (In SHORTS mode, VideosHubScreen's VidTubeShortsHudOverlay handles vertical swipes & single-tap play/pause)
-        if (!isFullyMinimized && playerState.playerMode != PlayerMode.SHORTS) {
+        if (!isFullyMinimized) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -4656,9 +4500,7 @@ fun BravoNativeYouTubePlayer(
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
         // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
-        //    Hidden in SHORTS mode because VidTubeShortsHudOverlay renders the dedicated vertical Shorts HUD.
-        val shouldShowFullControls = playerState.playerMode != PlayerMode.SHORTS &&
-            !isCompactMiniMode &&
+        val shouldShowFullControls = !isCompactMiniMode &&
             !isFullyMinimized &&
             (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
             playerState.isVideoReadyForDisplay
@@ -6081,20 +5923,6 @@ fun BravoNativeYouTubePlayer(
                     ) { /* block touches to underlying WebView while loading curtain is active */ }
                     .testTag("bravo_video_loading_curtain")
             ) {
-                if ((playerState.playerMode == PlayerMode.SHORTS || playerState.isShort) && !isCompactMiniMode) {
-                    val shortThumbUrl = playerState.stream?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: playerState.videoId?.takeIf { it.isNotBlank() }?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
-                    if (!shortThumbUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = shortThumbUrl,
-                            contentDescription = null,
-                            contentScale = if (isTablet) ContentScale.Fit else ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { alpha = 0.42f }
-                        )
-                    }
-                }
                 if (!playerState.hasFatalPlaybackError) {
                     if (isCompactMiniMode) {
                         CircularProgressIndicator(
@@ -6108,13 +5936,13 @@ fun BravoNativeYouTubePlayer(
                             verticalArrangement = Arrangement.Center
                         ) {
                             CircularProgressIndicator(
-                                color = if (playerState.playerMode == PlayerMode.SHORTS) Color(0xFFE60000) else Color(0xFF34D399),
+                                color = Color(0xFF34D399),
                                 strokeWidth = 2.75.dp,
                                 modifier = Modifier.size(38.dp)
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = if (playerState.playerMode == PlayerMode.SHORTS) "Loading Short..." else if (playerState.isLive) "Connecting live stream..." else "Starting video...",
+                                text = if (playerState.isLive) "Connecting live stream..." else "Starting video...",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontWeight = FontWeight.Medium,
                                     fontSize = 12.5.sp

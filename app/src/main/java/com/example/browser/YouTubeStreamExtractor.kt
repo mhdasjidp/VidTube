@@ -145,7 +145,6 @@ data class ExtractedYouTubeStream(
     val preferHlsOverProgressiveMuxed: Boolean = true,
     val fallbackStreams: List<ExtractedYouTubeStream> = emptyList(),
     val extractedAtMs: Long = System.currentTimeMillis(),
-    val isShort: Boolean = false,
     val isLive: Boolean = false
 ) {
     fun availableQualities(): List<YouTubeQualityOption> = YouTubeQualityOption.entries
@@ -270,17 +269,13 @@ object YouTubeStreamExtractor {
      * with zero network delay.
      */
     fun buildFromFeedItem(item: VideoFeedItem): ExtractedYouTubeStream {
-        val isShortVideo = item.isShort ||
-            item.durationText.equals("SHORT", ignoreCase = true) ||
-            item.durationText.equals("SHORTS", ignoreCase = true)
-        val isLiveStream = !isShortVideo && (item.isLive || item.durationText.equals("LIVE", ignoreCase = true))
+        val isLiveStream = item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
         val stream = ExtractedYouTubeStream(
             videoId = item.videoId,
             title = item.title.ifBlank { "YouTube Video" },
             author = item.channelName.ifBlank { "YouTube" },
             thumbnailUrl = item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
             durationSeconds = parseDurationTextToSeconds(item.durationText),
-            isShort = isShortVideo,
             isLive = isLiveStream
         )
         streamCache[item.videoId] = stream
