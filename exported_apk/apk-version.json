@@ -1,7 +1,7 @@
 {
-  "versionCode": 82,
-  "versionName": "1.0.82",
-  "publishedAt": "2026-12-10T20:24:45Z",
+  "versionCode": 85,
+  "versionName": "1.0.85",
+  "publishedAt": "2026-12-10T20:44:10Z",
   "changelog": [
     "Removed the Shorts player to keep VidTube focused on smooth long-form videos and live streams",
     "Filtered Shorts shelves and vertical clips out of Home, Search, Subscriptions, Channels, and Up Next feeds"

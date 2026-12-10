@@ -28,6 +28,46 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Re-sign VidTube-latest.apk with persistent keystore
+        env:
+          VIDTUBE_KEYSTORE_BASE64: ${{ secrets.VIDTUBE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="/tmp/vidtube.keystore"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+
+          if [ -z "${VIDTUBE_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: Required GitHub Actions secret VIDTUBE_KEYSTORE_BASE64 is missing or empty." >&2
+            exit 1
+          fi
+
+          if [ ! -f "exported_apk/VidTube-latest.apk" ]; then
+            echo "ERROR: exported_apk/VidTube-latest.apk not found." >&2
+            exit 1
+          fi
+
+          printf '%s' "$VIDTUBE_KEYSTORE_BASE64" | tr -d '\r\n\t ' | base64 -d > "$KEYSTORE_PATH"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "ERROR: Android SDK apksigner not found under $SDK_ROOT/build-tools." >&2
+            exit 1
+          fi
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            exported_apk/VidTube-latest.apk
+
+          "$APKSIGNER" verify --print-certs exported_apk/VidTube-latest.apk
+          rm -f "$KEYSTORE_PATH"
+
       - name: Build GitHub Pages artifact (_site/update.json, APK, and index.html)
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
