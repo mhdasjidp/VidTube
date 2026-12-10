@@ -27,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -241,7 +242,13 @@ class MainActivity : FragmentActivity() {
                     modifier = Modifier
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
-                        .let { if (!nativePlayerState.isFullscreen) it.statusBarsPadding() else it }
+                        .let {
+                            if (!nativePlayerState.isFullscreen) {
+                                it.statusBarsPadding().displayCutoutPadding()
+                            } else {
+                                it
+                            }
+                        }
                         .imePadding()
                 ) {
                     VideosHubScreen(

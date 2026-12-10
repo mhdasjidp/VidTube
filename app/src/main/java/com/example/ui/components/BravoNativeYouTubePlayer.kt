@@ -47,6 +47,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -54,6 +55,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -115,6 +117,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -3689,8 +3692,12 @@ fun BravoNativeYouTubePlayer(
         lastInteractionTick = System.currentTimeMillis()
     }
 
-    // True Immersive Fullscreen: hide status bar, navigation bar & cutout offset without pause/play side effects
-    DisposableEffect(playerState.isFullscreen) {
+    val configuration = LocalConfiguration.current
+    val isTablet = configuration.smallestScreenWidthDp >= 600
+
+    // True Immersive Fullscreen: hide status bar, navigation bar & cutout offset without pause/play side effects.
+    // On tablets (isTablet == true), NEVER force requestedOrientation — keep SCREEN_ORIENTATION_UNSPECIFIED.
+    DisposableEffect(playerState.isFullscreen, isTablet) {
         val activity = context as? Activity
         val window = activity?.window
         val insetsController = if (window != null) {
@@ -3710,13 +3717,17 @@ fun BravoNativeYouTubePlayer(
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity?.requestedOrientation = if (isTablet) {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             insetsController?.hide(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
             )
             NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         } else {
-            if (wasFullscreen) {
+            if (wasFullscreen || isTablet) {
                 wasFullscreen = false
                 activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 insetsController?.show(
@@ -3809,8 +3820,7 @@ fun BravoNativeYouTubePlayer(
             .testTag("bravo_native_youtube_player_fullscreen")
     } else {
         modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 9f)
+            .fillMaxSize()
             .background(Color.Black)
             .testTag("bravo_native_youtube_player_docked")
     }
@@ -4679,7 +4689,7 @@ fun BravoNativeYouTubePlayer(
                 .fillMaxSize()
                 .zIndex(8f)
         ) {
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.65f))
@@ -4696,6 +4706,7 @@ fun BravoNativeYouTubePlayer(
                 } else {
                     Alignment.Center
                 }
+                val maxPickerHeight = (maxHeight * 0.78f).coerceAtLeast(180.dp)
 
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -4704,7 +4715,8 @@ fun BravoNativeYouTubePlayer(
                     modifier = Modifier
                         .align(panelAlignment)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .widthIn(min = 230.dp, max = 330.dp)
+                        .widthIn(min = 230.dp, max = if (isTablet) 420.dp else 330.dp)
+                        .heightIn(max = maxPickerHeight)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
