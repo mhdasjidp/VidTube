@@ -3645,6 +3645,33 @@ object NativeYouTubePlayerEngine {
             thumbnailUrl = resolvedThumbnail
         )
     }
+
+    /**
+     * When the player is collapsed into the bottom mini-player (`isMinimized == true`),
+     * keeps [playerWebView] and [persistentHolderFrame] strictly [View.VISIBLE] and attached
+     * in the View tree (so Chromium never pauses or throttles audio decoding), while setting
+     * `alpha = 0f` on the Android views so zero live video pixels leak behind the rounded
+     * thumbnail mini-player card. Immediately restores `alpha = 1f` when expanding.
+     */
+    fun setMinimizedSurfaceAlpha(isMinimized: Boolean) {
+        val targetAlpha = if (isMinimized) 0f else 1f
+        playerWebView?.let { wv ->
+            if (wv.visibility != View.VISIBLE) {
+                wv.visibility = View.VISIBLE
+            }
+            if (wv.alpha != targetAlpha) {
+                wv.alpha = targetAlpha
+            }
+        }
+        persistentHolderFrame?.let { frame ->
+            if (frame.visibility != View.VISIBLE) {
+                frame.visibility = View.VISIBLE
+            }
+            if (frame.alpha != targetAlpha) {
+                frame.alpha = targetAlpha
+            }
+        }
+    }
 }
 
 /**
@@ -3662,6 +3689,7 @@ fun BravoNativeYouTubePlayer(
     onSwitchToWebPlayer: (videoId: String) -> Unit,
     modifier: Modifier = Modifier,
     isCompactMiniMode: Boolean = false,
+    isFullyMinimized: Boolean = false,
     onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
     onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
     onCompactMiniPlayerTap: (() -> Unit)? = null
@@ -3674,6 +3702,11 @@ fun BravoNativeYouTubePlayer(
     }
 
     val persistentHolder = remember(context) { NativeYouTubePlayerEngine.getOrCreatePersistentHolder(context) }
+
+    LaunchedEffect(isFullyMinimized, playerState.videoId) {
+        NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
+    }
+
     var controlsVisible by remember { mutableStateOf(true) }
     var activeInTreeMenu by remember { mutableStateOf(InTreePlayerMenu.NONE) }
     var isDraggingSlider by remember { mutableStateOf(false) }
@@ -3835,16 +3868,18 @@ fun BravoNativeYouTubePlayer(
         AndroidView(
             factory = {
                 (persistentHolder.parent as? ViewGroup)?.removeView(persistentHolder)
+                NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
                 persistentHolder
             },
             update = {
                 // Keep persistentHolder mounted in-place without detaching or removing children
+                NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
             },
             modifier = Modifier.fillMaxSize()
         )
 
         // 2. Audio-Only low-power visualization backdrop covering the player when Audio-Only mode is active
-        if (playerState.isAudioOnlyMode) {
+        if (playerState.isAudioOnlyMode && !isFullyMinimized) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -3901,10 +3936,11 @@ fun BravoNativeYouTubePlayer(
             }
         }
 
-        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen or while scrubbing the seekbar)
+        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen, when fully minimized, or while scrubbing the seekbar)
         val currentIsFullscreen by rememberUpdatedState(playerState.isFullscreen)
         val currentIsDraggingSlider by rememberUpdatedState(isDraggingSlider)
         val currentIsCompactMiniMode by rememberUpdatedState(isCompactMiniMode)
+        val currentIsFullyMinimized by rememberUpdatedState(isFullyMinimized)
         val currentDragDeltaCallback by rememberUpdatedState(onPortraitVerticalDragDelta)
         val currentDragEndCallback by rememberUpdatedState(onPortraitVerticalDragEnd)
         val currentMiniTapCallback by rememberUpdatedState(onCompactMiniPlayerTap)
@@ -3916,7 +3952,7 @@ fun BravoNativeYouTubePlayer(
             try {
                 detectVerticalDragGestures(
                     onDragStart = {
-                        if (currentIsFullscreen || currentIsDraggingSlider || currentDragDeltaCallback == null) {
+                        if (currentIsFullscreen || currentIsFullyMinimized || currentIsDraggingSlider || currentDragDeltaCallback == null) {
                             return@detectVerticalDragGestures
                         }
                         velocityTracker.resetTracking()
@@ -3925,7 +3961,7 @@ fun BravoNativeYouTubePlayer(
                     },
                     onVerticalDrag = { change, dragAmount ->
                         val deltaCb = currentDragDeltaCallback
-                        if (currentIsFullscreen || currentIsDraggingSlider || deltaCb == null) {
+                        if (currentIsFullscreen || currentIsFullyMinimized || currentIsDraggingSlider || deltaCb == null) {
                             return@detectVerticalDragGestures
                         }
                         isDraggingNow = true
@@ -3967,26 +4003,28 @@ fun BravoNativeYouTubePlayer(
         }
 
         // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(portraitVerticalSwipeModifier)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    if (currentIsCompactMiniMode) {
-                        currentMiniTapCallback?.invoke()
-                    } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
-                        markControlInteraction()
-                        activeInTreeMenu = InTreePlayerMenu.NONE
-                    } else {
-                        controlsVisible = !controlsVisible
+        if (!isFullyMinimized) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(portraitVerticalSwipeModifier)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        if (currentIsCompactMiniMode) {
+                            currentMiniTapCallback?.invoke()
+                        } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+                            markControlInteraction()
+                            activeInTreeMenu = InTreePlayerMenu.NONE
+                        } else {
+                            controlsVisible = !controlsVisible
+                        }
+                        lastInteractionTick = System.currentTimeMillis()
                     }
-                    lastInteractionTick = System.currentTimeMillis()
-                }
-                .testTag("native_yt_tap_overlay")
-        )
+                    .testTag("native_yt_tap_overlay")
+            )
+        }
 
         // Theme-independent dark glass tokens for video player overlays (always legible over bright or dark video frames)
         val playerPillFill = Color(0xCC11161F)
@@ -4001,6 +4039,7 @@ fun BravoNativeYouTubePlayer(
 
         // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
         val shouldShowFullControls = !isCompactMiniMode &&
+            !isFullyMinimized &&
             (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode) &&
             playerState.isVideoReadyForDisplay
         val controlsOverlayAlpha by animateFloatAsState(

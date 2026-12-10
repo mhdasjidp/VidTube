@@ -1,5 +1,6 @@
 package com.example.browser
 
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -8,6 +9,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -132,6 +134,20 @@ data class VideoFeedPage(
     val continuationToken: String? = null
 )
 
+enum class VideoLikeStatus {
+    LIKE,
+    DISLIKE,
+    INDIFFERENT
+}
+
+data class SubscribedChannel(
+    val channelId: String,
+    val title: String,
+    val avatarUrl: String,
+    val hasNewContent: Boolean = false,
+    val videosParams: String? = null
+)
+
 enum class CommentSortOrder(val label: String) {
     TOP("Top"),
     NEWEST("Newest")
@@ -147,6 +163,7 @@ data class YouTubeCommentItem(
     val replyCount: Int = 0,
     val replyCountText: String = "",
     val repliesContinuationToken: String? = null,
+    val createReplyParams: String? = null,
     val isPinned: Boolean = false,
     val hasCreatorHeart: Boolean = false
 )
@@ -157,7 +174,11 @@ data class VideoCommentsPage(
     val totalCountText: String = "",
     val topCommentsToken: String? = null,
     val newestCommentsToken: String? = null,
-    val commentsDisabled: Boolean = false
+    val commentsDisabled: Boolean = false,
+    val createCommentParams: String? = null,
+    val videoLikeCountText: String = "",
+    val videoLikeCountNumeric: Long = 0L,
+    val videoLikeStatus: VideoLikeStatus = VideoLikeStatus.INDIFFERENT
 )
 
 data class VideoCommentRepliesPage(
@@ -166,19 +187,30 @@ data class VideoCommentRepliesPage(
 )
 
 /**
- * Pure-Kotlin InnerTube Feed, Search, Personal Library, Related-Videos & Native Comments Service (`YouTubeFeedRepository.kt`).
+ * Pure-Kotlin InnerTube Feed, Search, Personal Library, Related-Videos, Likes, Subscriptions & Native Comments Service (`YouTubeFeedRepository.kt`).
  *
- * Queries `youtubei/v1/browse`, `youtubei/v1/search`, and `youtubei/v1/next` asynchronously on
- * [Dispatchers.IO] using [OkHttpClient] and [JSONObject] without any third-party wrapper library.
+ * Queries `youtubei/v1/browse`, `youtubei/v1/search`, `youtubei/v1/next`, `youtubei/v1/like/like`, and `youtubei/v1/comment/create_comment`
+ * asynchronously on [Dispatchers.IO] using [OkHttpClient] and [JSONObject] without any third-party wrapper library.
  */
 object YouTubeFeedRepository {
 
+    private const val YOUTUBE_ORIGIN = "https://www.youtube.com"
     private const val BROWSE_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val SEARCH_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val NEXT_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+    private const val LIKE_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false"
+    private const val REMOVE_LIKE_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false"
+    private const val CREATE_COMMENT_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false"
+    private const val CREATE_COMMENT_REPLY_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/comment/create_comment_reply?prettyPrint=false"
+
+    private const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
 
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -199,10 +231,546 @@ object YouTubeFeedRepository {
 
     private val feedCache = ConcurrentHashMap<String, CachedPage>()
     private val relatedCache = ConcurrentHashMap<String, List<VideoFeedItem>>()
+    private val channelVideosCache = ConcurrentHashMap<String, CachedPage>()
+    @Volatile
+    private var cachedSubscribedChannels: List<SubscribedChannel> = emptyList()
+    @Volatile
+    private var cachedSubscribedChannelsTimestampMs: Long = 0L
     private const val CACHE_TTL_MS = 8 * 60 * 1000L
 
     fun clearCache() {
         feedCache.clear()
+        channelVideosCache.clear()
+        cachedSubscribedChannels = emptyList()
+        cachedSubscribedChannelsTimestampMs = 0L
+    }
+
+    /**
+     * Shared Authenticated InnerTube Write Helper (`SAPISIDHASH` using existing cookies in [CookieManager]).
+     * Extracts `SAPISID` (or fallback `__Secure-3PAPISID` / `__Secure-1PAPISID`) from
+     * `CookieManager.getInstance().getCookie("https://www.youtube.com")`, computes
+     * `SAPISIDHASH <epochSeconds>_<sha1("$epochSeconds $sapisid https://www.youtube.com")>`,
+     * and returns `Authorization`, `Cookie`, `Origin`, `X-Origin`, and `X-Goog-AuthUser` headers.
+     */
+    fun buildAuthenticatedWriteHeaders(): Map<String, String> {
+        val rawCookies = runCatching {
+            CookieManager.getInstance().getCookie(YOUTUBE_ORIGIN).orEmpty()
+        }.getOrDefault("")
+        if (rawCookies.isBlank()) return emptyMap()
+
+        val cookieMap = LinkedHashMap<String, String>()
+        rawCookies.split(';').forEach { pair ->
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0) {
+                val k = pair.substring(0, eqIdx).trim()
+                val v = pair.substring(eqIdx + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    cookieMap[k] = v
+                }
+            }
+        }
+
+        val sapisid = cookieMap["SAPISID"]
+            ?: cookieMap["__Secure-3PAPISID"]
+            ?: cookieMap["__Secure-1PAPISID"]
+            ?: return emptyMap()
+
+        val epochSeconds = System.currentTimeMillis() / 1000L
+        val digestInput = "$epochSeconds $sapisid $YOUTUBE_ORIGIN"
+        val sha1Hex = runCatching {
+            val md = MessageDigest.getInstance("SHA-1")
+            val bytes = md.digest(digestInput.toByteArray(Charsets.UTF_8))
+            buildString(bytes.size * 2) {
+                for (b in bytes) {
+                    append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+                }
+            }
+        }.getOrDefault("")
+        if (sha1Hex.isBlank()) return emptyMap()
+
+        val sapisidHash = "SAPISIDHASH ${epochSeconds}_$sha1Hex"
+        return mapOf(
+            "Cookie" to rawCookies,
+            "Authorization" to sapisidHash,
+            "Origin" to YOUTUBE_ORIGIN,
+            "X-Origin" to YOUTUBE_ORIGIN,
+            "X-Goog-AuthUser" to "0"
+        )
+    }
+
+    /**
+     * Executes an authenticated InnerTube POST write (`like`, `removelike`, `create_comment`, `create_comment_reply`)
+     * on [Dispatchers.IO] using [buildAuthenticatedWriteHeaders].
+     */
+    private fun postAuthenticatedInnerTubeWrite(
+        endpoint: String,
+        payload: JSONObject
+    ): Result<JSONObject> {
+        val authHeaders = buildAuthenticatedWriteHeaders()
+            .ifEmpty { YouTubeAuthManager.buildAuthHeaders() }
+        if (authHeaders.isEmpty()) {
+            return Result.failure(IllegalStateException("Please sign in to YouTube to perform this action."))
+        }
+
+        val requestBuilder = Request.Builder()
+            .url(endpoint)
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("X-YouTube-Client-Name", "1")
+            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
+            .header("Referer", "$YOUTUBE_ORIGIN/")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+
+        authHeaders.forEach { (k, v) ->
+            requestBuilder.header(k, v)
+        }
+
+        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+            if (response.code == 401 || response.code == 403) {
+                return Result.failure(IllegalStateException("Your YouTube session expired. Please sign in again."))
+            }
+            if (!response.isSuccessful) {
+                return Result.failure(IllegalStateException("Action failed (HTTP ${response.code})."))
+            }
+            val raw = response.body?.string().orEmpty()
+            val json = if (raw.isNotBlank()) {
+                runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            } else {
+                JSONObject()
+            }
+            return Result.success(json)
+        }
+    }
+
+    /**
+     * Likes (`like = true`) or removes like (`like = false`) for [videoId] via InnerTube
+     * `youtubei/v1/like/like` or `youtubei/v1/like/removelike`.
+     */
+    suspend fun setVideoLikeStatus(
+        videoId: String,
+        like: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = videoId.trim()
+            require(cleanId.isNotEmpty()) { "Invalid video ID" }
+            val endpoint = if (like) LIKE_ENDPOINT else REMOVE_LIKE_ENDPOINT
+            val payload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("target", JSONObject().apply {
+                    put("videoId", cleanId)
+                })
+            }
+            postAuthenticatedInnerTubeWrite(endpoint, payload).getOrThrow()
+            // Invalidate Liked videos cache so Liked tab reflects the update immediately
+            feedCache.remove("auth:cat:${VideoFeedCategory.LIKED.name}")
+            Unit
+        }
+    }
+
+    /**
+     * Submits a new top-level comment on [videoId] via `youtubei/v1/comment/create_comment`.
+     * Immediately parses the returned comment renderer / entity (or constructs an optimistic signed-in
+     * [YouTubeCommentItem] when YouTube returns an action-only acknowledgment) so the UI can prepend it at once.
+     */
+    suspend fun createComment(
+        createCommentParams: String?,
+        videoId: String,
+        commentText: String
+    ): Result<YouTubeCommentItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmedText = commentText.trim()
+            require(trimmedText.isNotEmpty()) { "Comment cannot be empty." }
+            val resolvedParams = createCommentParams?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fetchFreshCreateCommentParams(videoId)
+            require(!resolvedParams.isNullOrBlank()) { "Comments are unavailable for this video." }
+
+            val payload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("commentText", trimmedText)
+                put("createCommentParams", resolvedParams)
+            }
+            val responseRoot = postAuthenticatedInnerTubeWrite(CREATE_COMMENT_ENDPOINT, payload).getOrThrow()
+            parseCreatedCommentFromResponse(
+                root = responseRoot,
+                fallbackCommentText = trimmedText
+            )
+        }
+    }
+
+    /**
+     * Submits a reply to an existing comment via `youtubei/v1/comment/create_comment_reply`.
+     */
+    suspend fun createCommentReply(
+        createReplyParams: String?,
+        parentCommentId: String,
+        commentText: String
+    ): Result<YouTubeCommentItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmedText = commentText.trim()
+            require(trimmedText.isNotEmpty()) { "Reply cannot be empty." }
+            val resolvedParams = createReplyParams?.trim()?.takeIf { it.isNotEmpty() }
+            require(!resolvedParams.isNullOrBlank()) {
+                "Replies are not supported on this comment thread."
+            }
+
+            val payload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("commentText", trimmedText)
+                put("createReplyParams", resolvedParams)
+            }
+            val responseRoot = postAuthenticatedInnerTubeWrite(CREATE_COMMENT_REPLY_ENDPOINT, payload).getOrThrow()
+            parseCreatedCommentFromResponse(
+                root = responseRoot,
+                fallbackCommentText = trimmedText,
+                fallbackIdPrefix = "${parentCommentId}_reply"
+            )
+        }
+    }
+
+    private fun fetchFreshCreateCommentParams(videoId: String): String? {
+        val cleanId = videoId.trim()
+        if (cleanId.isEmpty()) return null
+        val nextPayload = JSONObject().apply {
+            put("context", buildWebContextJson())
+            put("videoId", cleanId)
+        }
+        val nextRoot = postInnerTubeJson(NEXT_ENDPOINT, nextPayload) ?: return null
+        val meta = extractCommentsEntryMetadataFromNext(nextRoot)
+        if (!meta.createCommentParams.isNullOrBlank()) return meta.createCommentParams
+        val initialToken = meta.topToken ?: meta.defaultToken ?: meta.newestToken ?: return null
+        val contPage = executeCommentsContinuationRequest(
+            continuationToken = initialToken,
+            fallbackCountText = meta.commentCountText,
+            fallbackTopToken = meta.topToken,
+            fallbackNewestToken = meta.newestToken
+        )
+        return contPage.createCommentParams
+    }
+
+    private fun parseCreatedCommentFromResponse(
+        root: JSONObject,
+        fallbackCommentText: String,
+        fallbackIdPrefix: String = "local_comment"
+    ): YouTubeCommentItem {
+        val parsedPage = parseCommentsContinuationResponse(root)
+        parsedPage.comments.firstOrNull()?.let { return it }
+
+        // Also walk any `createCommentAction` / `createCommentReplyAction` node in `actions`
+        var extractedItem: YouTubeCommentItem? = null
+        fun walkActions(node: Any?, depth: Int) {
+            if (node == null || depth > 18 || extractedItem != null) return
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("commentRenderer")?.let { cr ->
+                        extractedItem = parseLegacyCommentRenderer(
+                            renderer = cr,
+                            repliesToken = null,
+                            overrideReplyText = "",
+                            forcePinned = false
+                        )
+                        if (extractedItem != null) return
+                    }
+                    node.optJSONObject("commentEntityPayload")?.let { cep ->
+                        extractedItem = buildCommentFromEntityPayload(
+                            cep = cep,
+                            fallbackId = cep.optString("key"),
+                            repliesToken = null,
+                            overrideReplyText = "",
+                            isPinned = false,
+                            isHeartedFromState = false,
+                            fallbackReplyParams = null
+                        )
+                        if (extractedItem != null) return
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        walkActions(node.opt(keys.next()), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walkActions(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+        walkActions(root, 0)
+        extractedItem?.let { return it }
+
+        val authState = YouTubeAuthManager.state.value
+        val displayAuthor = authState.accountName.ifBlank { "You" }
+        return YouTubeCommentItem(
+            commentId = "${fallbackIdPrefix}_${System.currentTimeMillis()}",
+            authorName = displayAuthor,
+            authorAvatarUrl = authState.avatarUrl,
+            publishedTimeText = "Just now",
+            contentText = fallbackCommentText,
+            likeCountText = "",
+            replyCount = 0,
+            replyCountText = "",
+            repliesContinuationToken = null,
+            createReplyParams = null,
+            isPinned = false,
+            hasCreatorHeart = false
+        )
+    }
+
+    /**
+     * Fetches the signed-in user's subscribed channels for the YouTube-style horizontal Subscribed Channels row
+     * inside the **Subscriptions** tab.
+     *
+     * Queries `browseId = "FEchannels"` (and supplements with channel metadata parsed from `FEsubscriptions`
+     * channel/shelf/video renderers so the strip is populated even when YouTube serves a combined shelf).
+     */
+    suspend fun fetchSubscribedChannels(
+        forceRefresh: Boolean = false
+    ): Result<List<SubscribedChannel>> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!YouTubeAuthManager.isSignedIn()) {
+                return@runCatching emptyList()
+            }
+            val now = System.currentTimeMillis()
+            if (!forceRefresh &&
+                cachedSubscribedChannels.isNotEmpty() &&
+                now - cachedSubscribedChannelsTimestampMs < CACHE_TTL_MS
+            ) {
+                return@runCatching cachedSubscribedChannels
+            }
+
+            val collected = LinkedHashMap<String, SubscribedChannel>()
+
+            // 1. Query `FEchannels` (dedicated subscribed channels list)
+            val channelsPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", "FEchannels")
+            }
+            postInnerTubeJson(BROWSE_ENDPOINT, channelsPayload)?.let { root ->
+                parseSubscribedChannelsFromJson(root, collected)
+            }
+
+            // 2. Also query or inspect `FEsubscriptions` to capture channels with recent uploads & channel Guide/Shelf entries
+            val subsPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", "FEsubscriptions")
+            }
+            postInnerTubeJson(BROWSE_ENDPOINT, subsPayload)?.let { subsRoot ->
+                parseSubscribedChannelsFromJson(subsRoot, collected)
+            }
+
+            val resultList = collected.values.toList()
+            if (resultList.isNotEmpty()) {
+                cachedSubscribedChannels = resultList
+                cachedSubscribedChannelsTimestampMs = now
+            }
+            resultList
+        }
+    }
+
+    /**
+     * Fetches videos uploaded by a specific subscribed channel ([channelId]) when the user taps
+     * a channel avatar in the Subscriptions tab's Subscribed Channels strip.
+     */
+    suspend fun fetchChannelVideos(
+        channelId: String,
+        videosParams: String? = null,
+        continuationToken: String? = null,
+        forceRefresh: Boolean = false
+    ): Result<VideoFeedPage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanChannelId = channelId.trim()
+            require(cleanChannelId.isNotEmpty()) { "Invalid channel ID" }
+            val cacheKey = "channel:$cleanChannelId"
+
+            if (!forceRefresh && continuationToken.isNullOrBlank()) {
+                channelVideosCache[cacheKey]?.let { cached ->
+                    if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
+                        cached.page.items.isNotEmpty()
+                    ) {
+                        return@runCatching cached.page
+                    }
+                }
+            }
+
+            if (!continuationToken.isNullOrBlank()) {
+                val contPayload = JSONObject().apply {
+                    put("context", buildWebContextJson())
+                    put("continuation", continuationToken)
+                }
+                val contRoot = postInnerTubeJson(BROWSE_ENDPOINT, contPayload)
+                    ?: return@runCatching VideoFeedPage(emptyList(), null)
+                return@runCatching parseVideoFeedPageFromJson(contRoot)
+            }
+
+            // First try with Videos tab params (`EgZ2aWRlb3PyBgQKAjoA` or channel-provided params)
+            val primaryPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", cleanChannelId)
+                put("params", videosParams?.takeIf { it.isNotBlank() } ?: DEFAULT_CHANNEL_VIDEOS_PARAMS)
+            }
+            val primaryRoot = postInnerTubeJson(BROWSE_ENDPOINT, primaryPayload)
+            var page = primaryRoot?.let { parseVideoFeedPageFromJson(it) } ?: VideoFeedPage(emptyList(), null)
+
+            // Fallback to default channel browse (Home tab) if Videos tab params returned empty
+            if (page.items.isEmpty()) {
+                val fallbackPayload = JSONObject().apply {
+                    put("context", buildWebContextJson())
+                    put("browseId", cleanChannelId)
+                }
+                val fallbackRoot = postInnerTubeJson(BROWSE_ENDPOINT, fallbackPayload)
+                if (fallbackRoot != null) {
+                    page = parseVideoFeedPageFromJson(fallbackRoot)
+                }
+            }
+
+            if (page.items.isNotEmpty()) {
+                channelVideosCache[cacheKey] = CachedPage(page)
+            }
+            page
+        }
+    }
+
+    private fun parseSubscribedChannelsFromJson(
+        root: JSONObject,
+        outMap: LinkedHashMap<String, SubscribedChannel>
+    ) {
+        fun addChannelCandidate(
+            rawChannelId: String,
+            rawTitle: String,
+            rawAvatarUrl: String,
+            hasNew: Boolean = false
+        ) {
+            val cleanId = rawChannelId.trim()
+            val cleanTitle = rawTitle.trim()
+            if (!cleanId.startsWith("UC") || cleanId.length < 16 || cleanTitle.isBlank()) return
+            val cleanAvatar = normalizeImageUrl(rawAvatarUrl)
+            val existing = outMap[cleanId]
+            if (existing == null) {
+                outMap[cleanId] = SubscribedChannel(
+                    channelId = cleanId,
+                    title = cleanTitle,
+                    avatarUrl = cleanAvatar,
+                    hasNewContent = hasNew
+                )
+            } else {
+                outMap[cleanId] = existing.copy(
+                    avatarUrl = existing.avatarUrl.ifBlank { cleanAvatar },
+                    hasNewContent = existing.hasNewContent || hasNew
+                )
+            }
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 28 || outMap.size >= 150) return
+            when (node) {
+                is JSONObject -> {
+                    // 1. Standard channelRenderer / gridChannelRenderer / compactChannelRenderer
+                    val channelNode = node.optJSONObject("channelRenderer")
+                        ?: node.optJSONObject("gridChannelRenderer")
+                        ?: node.optJSONObject("compactChannelRenderer")
+                    if (channelNode != null) {
+                        val cid = channelNode.optString("channelId").trim().ifEmpty {
+                            channelNode.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("browseEndpoint")
+                                ?.optString("browseId")
+                                .orEmpty()
+                        }
+                        val title = extractText(channelNode.optJSONObject("title"))
+                            .ifBlank { extractText(channelNode.optJSONObject("displayName")) }
+                        val thumbs = channelNode.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        val avatar = if (thumbs != null && thumbs.length() > 0) {
+                            thumbs.optJSONObject(thumbs.length() - 1)?.optString("url").orEmpty()
+                        } else {
+                            ""
+                        }
+                        addChannelCandidate(cid, title, avatar, hasNew = false)
+                    }
+
+                    // 2. channelListItemRenderer / guideEntryRenderer (subscription bar items)
+                    val guideNode = node.optJSONObject("channelListItemRenderer")
+                        ?: node.optJSONObject("guideEntryRenderer")
+                    if (guideNode != null) {
+                        val cid = guideNode.optString("channelId").trim().ifEmpty {
+                            guideNode.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("browseEndpoint")
+                                ?.optString("browseId")
+                                .orEmpty()
+                        }
+                        val title = extractText(guideNode.optJSONObject("title"))
+                            .ifBlank { guideNode.optString("formattedTitle") }
+                        val thumbs = guideNode.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        val avatar = if (thumbs != null && thumbs.length() > 0) {
+                            thumbs.optJSONObject(thumbs.length() - 1)?.optString("url").orEmpty()
+                        } else {
+                            ""
+                        }
+                        val presentationStyle = guideNode.optString("presentationStyle")
+                        val hasNew = presentationStyle.contains("NEW_CONTENT", ignoreCase = true) ||
+                            guideNode.optJSONObject("entryData")?.toString()?.contains("NEW", ignoreCase = true) == true
+                        addChannelCandidate(cid, title, avatar, hasNew = hasNew)
+                    }
+
+                    // 3. Extract channel owners from `videoRenderer` inside `FEsubscriptions` so active channels appear immediately
+                    node.optJSONObject("videoRenderer")?.let { vr ->
+                        val ownerRuns = vr.optJSONObject("ownerText")?.optJSONArray("runs")
+                            ?: vr.optJSONObject("longBylineText")?.optJSONArray("runs")
+                            ?: vr.optJSONObject("shortBylineText")?.optJSONArray("runs")
+                        val firstRun = ownerRuns?.optJSONObject(0)
+                        val title = firstRun?.optString("text").orEmpty().trim()
+                        val cid = firstRun?.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId")
+                            .orEmpty()
+                        val avatar = extractChannelAvatarUrl(vr)
+                        val pubTime = extractText(vr.optJSONObject("publishedTimeText")).lowercase(Locale.US)
+                        val isRecent = pubTime.contains("hour") || pubTime.contains("minute") || pubTime.contains("day")
+                        addChannelCandidate(cid, title, avatar, hasNew = isRecent)
+                    }
+
+                    // 4. Modern lockupViewModel with channel avatar & browseEndpoint inside FEsubscriptions
+                    node.optJSONObject("lockupMetadataViewModel")?.let { metaVm ->
+                        val avatarVm = metaVm.optJSONObject("image")
+                            ?.optJSONObject("decoratedAvatarViewModel")
+                        val cid = avatarVm?.optJSONObject("rendererContext")
+                            ?.optJSONObject("commandContext")
+                            ?.optJSONObject("onTap")
+                            ?.optJSONObject("innertubeCommand")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId")
+                            .orEmpty()
+                        val avatar = avatarVm?.optJSONObject("avatar")
+                            ?.optJSONObject("avatarViewModel")
+                            ?.optJSONObject("image")
+                            ?.optJSONArray("sources")
+                            ?.optJSONObject(0)
+                            ?.optString("url")
+                            .orEmpty()
+                        val rowsArray = metaVm.optJSONObject("metadata")
+                            ?.optJSONObject("contentMetadataViewModel")
+                            ?.optJSONArray("metadataRows")
+                        val channelTitle = rowsArray?.optJSONObject(0)
+                            ?.optJSONArray("metadataParts")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("text")
+                            ?.optString("content")
+                            .orEmpty()
+                        addChannelCandidate(cid, channelTitle, avatar, hasNew = true)
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        walk(node.opt(keys.next()), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
     }
 
     /**
@@ -419,12 +987,13 @@ object YouTubeFeedRepository {
     }
 
     /**
-     * Pure-Kotlin Native Video Comments fetcher on [Dispatchers.IO].
+     * Pure-Kotlin Native Video Comments & Engagement Metadata fetcher on [Dispatchers.IO].
      * Works in BOTH Guest Mode (zero auth headers) and Signed-In Mode.
      *
      * - When [explicitContinuationToken] is null, calls `POST https://www.youtube.com/youtubei/v1/next` with [videoId]
      *   to extract the comments continuation token (`comment-item-section` / `comments-section` / `engagement-panel-comments-section`),
-     *   comment count label, and **Top comments** / **Newest first** sort tokens, then fetches the first page of comments.
+     *   comment count label, **Top comments** / **Newest first** sort tokens, `createCommentParams`, and the video's
+     *   initial like count + user like status (`LIKE`, `DISLIKE`, `INDIFFERENT`), then fetches the first page of comments.
      * - When [explicitContinuationToken] is provided (for sort switching or **"Load more comments"** pagination),
      *   directly fetches that continuation token from `youtubei/v1/next`.
      */
@@ -452,7 +1021,7 @@ object YouTubeFeedRepository {
                 return@runCatching page
             }
 
-            // Step 1: Call /youtubei/v1/next with videoId to discover comments continuation tokens & header metadata
+            // Step 1: Call /youtubei/v1/next with videoId to discover comments continuation tokens, like metadata & header metadata
             val nextPayload = JSONObject().apply {
                 put("context", buildWebContextJson())
                 put("videoId", cleanId)
@@ -465,7 +1034,11 @@ object YouTubeFeedRepository {
                 return@runCatching VideoCommentsPage(
                     comments = emptyList(),
                     totalCountText = extractedMeta.commentCountText,
-                    commentsDisabled = true
+                    commentsDisabled = true,
+                    createCommentParams = extractedMeta.createCommentParams,
+                    videoLikeCountText = extractedMeta.videoLikeCountText,
+                    videoLikeCountNumeric = extractedMeta.videoLikeCountNumeric,
+                    videoLikeStatus = extractedMeta.videoLikeStatus
                 )
             }
 
@@ -478,7 +1051,11 @@ object YouTubeFeedRepository {
                 return@runCatching VideoCommentsPage(
                     comments = emptyList(),
                     totalCountText = extractedMeta.commentCountText,
-                    commentsDisabled = true
+                    commentsDisabled = true,
+                    createCommentParams = extractedMeta.createCommentParams,
+                    videoLikeCountText = extractedMeta.videoLikeCountText,
+                    videoLikeCountNumeric = extractedMeta.videoLikeCountNumeric,
+                    videoLikeStatus = extractedMeta.videoLikeStatus
                 )
             }
 
@@ -490,22 +1067,35 @@ object YouTubeFeedRepository {
                 fallbackNewestToken = extractedMeta.newestToken
             )
 
+            val enrichedFirstPage = firstPage.copy(
+                createCommentParams = firstPage.createCommentParams ?: extractedMeta.createCommentParams,
+                videoLikeCountText = extractedMeta.videoLikeCountText,
+                videoLikeCountNumeric = extractedMeta.videoLikeCountNumeric,
+                videoLikeStatus = extractedMeta.videoLikeStatus
+            )
+
             // If user requested NEWEST and the newest token was only discovered in the commentsHeaderRenderer
             // of the first continuation response, immediately load the newest token
             if (sortOrder == CommentSortOrder.NEWEST &&
                 extractedMeta.newestToken.isNullOrBlank() &&
-                !firstPage.newestCommentsToken.isNullOrBlank() &&
-                firstPage.newestCommentsToken != initialToken
+                !enrichedFirstPage.newestCommentsToken.isNullOrBlank() &&
+                enrichedFirstPage.newestCommentsToken != initialToken
             ) {
-                return@runCatching executeCommentsContinuationRequest(
-                    continuationToken = firstPage.newestCommentsToken,
-                    fallbackCountText = firstPage.totalCountText.ifBlank { extractedMeta.commentCountText },
-                    fallbackTopToken = firstPage.topCommentsToken ?: extractedMeta.topToken,
-                    fallbackNewestToken = firstPage.newestCommentsToken
+                val newestPage = executeCommentsContinuationRequest(
+                    continuationToken = enrichedFirstPage.newestCommentsToken,
+                    fallbackCountText = enrichedFirstPage.totalCountText.ifBlank { extractedMeta.commentCountText },
+                    fallbackTopToken = enrichedFirstPage.topCommentsToken ?: extractedMeta.topToken,
+                    fallbackNewestToken = enrichedFirstPage.newestCommentsToken
+                )
+                return@runCatching newestPage.copy(
+                    createCommentParams = newestPage.createCommentParams ?: enrichedFirstPage.createCommentParams,
+                    videoLikeCountText = extractedMeta.videoLikeCountText,
+                    videoLikeCountNumeric = extractedMeta.videoLikeCountNumeric,
+                    videoLikeStatus = extractedMeta.videoLikeStatus
                 )
             }
 
-            firstPage
+            enrichedFirstPage
         }
     }
 
@@ -538,7 +1128,11 @@ object YouTubeFeedRepository {
         val topToken: String? = null,
         val newestToken: String? = null,
         val commentCountText: String = "",
-        val commentsDisabled: Boolean = false
+        val commentsDisabled: Boolean = false,
+        val createCommentParams: String? = null,
+        val videoLikeCountText: String = "",
+        val videoLikeCountNumeric: Long = 0L,
+        val videoLikeStatus: VideoLikeStatus = VideoLikeStatus.INDIFFERENT
     )
 
     private fun extractCommentsEntryMetadataFromNext(root: JSONObject): CommentsEntryMeta {
@@ -547,6 +1141,29 @@ object YouTubeFeedRepository {
         var newestToken: String? = null
         var commentCountText = ""
         var commentsDisabled = false
+        var createCommentParams: String? = null
+        var videoLikeCountText = ""
+        var videoLikeCountNumeric = 0L
+        var videoLikeStatus = VideoLikeStatus.INDIFFERENT
+
+        // 0. Check frameworkUpdates for `likeStatusEntity`
+        val mutations = root.optJSONObject("frameworkUpdates")
+            ?.optJSONObject("entityBatchUpdate")
+            ?.optJSONArray("mutations")
+        if (mutations != null) {
+            for (i in 0 until mutations.length()) {
+                val payload = mutations.optJSONObject(i)?.optJSONObject("payload") ?: continue
+                val statusStr = payload.optJSONObject("likeStatusEntity")
+                    ?.optString("likeStatus")
+                    .orEmpty()
+                    .trim()
+                if (statusStr.equals("LIKE", ignoreCase = true)) {
+                    videoLikeStatus = VideoLikeStatus.LIKE
+                } else if (statusStr.equals("DISLIKE", ignoreCase = true)) {
+                    videoLikeStatus = VideoLikeStatus.DISLIKE
+                }
+            }
+        }
 
         // 1. Check engagementPanels for `engagement-panel-comments-section`
         val panels = root.optJSONArray("engagementPanels")
@@ -597,12 +1214,95 @@ object YouTubeFeedRepository {
             }
         }
 
-        // 2. Walk contents for `itemSectionRenderer` with `sectionIdentifier == "comment-item-section"`
-        //    or `targetId == "comments-section"`, or `commentsEntryPointHeaderRenderer`
-        fun walkForCommentSection(node: Any?, depth: Int) {
-            if (node == null || depth > 26) return
+        // 2. Walk contents for comment section, `createCommentParams`, and video like button metadata
+        fun walkForCommentAndLikeSection(node: Any?, depth: Int) {
+            if (node == null || depth > 28) return
             when (node) {
                 is JSONObject -> {
+                    // Extract `createCommentParams` if present
+                    node.optJSONObject("createCommentEndpoint")?.let { ep ->
+                        val p = ep.optString("createCommentParams").trim()
+                        if (p.isNotEmpty() && createCommentParams.isNullOrBlank()) {
+                            createCommentParams = p
+                        }
+                    }
+
+                    // Extract video like status & count from `likeButtonViewModel` / `segmentedLikeDislikeButtonViewModel`
+                    node.optJSONObject("likeButtonViewModel")?.let { lbvm ->
+                        val statusStr = lbvm.optJSONObject("likeStatusEntity")
+                            ?.optString("likeStatus")
+                            .orEmpty()
+                            .ifBlank { lbvm.optString("likeStatus") }
+                            .trim()
+                        if (statusStr.equals("LIKE", ignoreCase = true)) {
+                            videoLikeStatus = VideoLikeStatus.LIKE
+                        } else if (statusStr.equals("DISLIKE", ignoreCase = true)) {
+                            videoLikeStatus = VideoLikeStatus.DISLIKE
+                        }
+
+                        val toggleVm = lbvm.optJSONObject("toggleButtonViewModel")
+                            ?.optJSONObject("toggleButtonViewModel")
+                        val defaultBtnVm = toggleVm?.optJSONObject("defaultButtonViewModel")
+                            ?.optJSONObject("buttonViewModel")
+                        val toggledBtnVm = toggleVm?.optJSONObject("toggledButtonViewModel")
+                            ?.optJSONObject("buttonViewModel")
+                        if (toggleVm?.optBoolean("isToggled", false) == true) {
+                            videoLikeStatus = VideoLikeStatus.LIKE
+                        }
+                        val activeVm = if (videoLikeStatus == VideoLikeStatus.LIKE) {
+                            toggledBtnVm ?: defaultBtnVm
+                        } else {
+                            defaultBtnVm ?: toggledBtnVm
+                        }
+                        val titleStr = activeVm?.optString("title").orEmpty().trim()
+                        val a11yStr = activeVm?.optString("accessibilityText").orEmpty().trim()
+                        if (titleStr.isNotEmpty() && !titleStr.equals("Like", ignoreCase = true) && videoLikeCountText.isBlank()) {
+                            videoLikeCountText = titleStr
+                        }
+                        if (videoLikeCountNumeric == 0L) {
+                            videoLikeCountNumeric = parseCompactCountLong(a11yStr.ifBlank { titleStr })
+                        }
+                    }
+
+                    // Legacy `segmentedLikeDislikeButtonRenderer` / `toggleButtonRenderer` / `likeButtonRenderer`
+                    node.optJSONObject("segmentedLikeDislikeButtonRenderer")?.let { seg ->
+                        val likeToggle = seg.optJSONObject("likeButton")?.optJSONObject("toggleButtonRenderer")
+                        if (likeToggle != null) {
+                            if (likeToggle.optBoolean("isToggled", false)) {
+                                videoLikeStatus = VideoLikeStatus.LIKE
+                            }
+                            val countLabel = extractText(
+                                if (likeToggle.optBoolean("isToggled", false)) {
+                                    likeToggle.optJSONObject("toggledText") ?: likeToggle.optJSONObject("defaultText")
+                                } else {
+                                    likeToggle.optJSONObject("defaultText")
+                                }
+                            ).trim()
+                            if (countLabel.isNotBlank() && !countLabel.equals("Like", ignoreCase = true) && videoLikeCountText.isBlank()) {
+                                videoLikeCountText = countLabel
+                            }
+                            if (videoLikeCountNumeric == 0L) {
+                                videoLikeCountNumeric = parseCompactCountLong(countLabel)
+                            }
+                        }
+                    }
+
+                    node.optJSONObject("likeButtonRenderer")?.let { lbr ->
+                        val status = lbr.optString("likeStatus").trim()
+                        if (status.equals("LIKE", ignoreCase = true)) {
+                            videoLikeStatus = VideoLikeStatus.LIKE
+                        } else if (status.equals("DISLIKE", ignoreCase = true)) {
+                            videoLikeStatus = VideoLikeStatus.DISLIKE
+                        }
+                        val countInt = lbr.optLong("likeCount", 0L)
+                        if (countInt > 0L && videoLikeCountNumeric == 0L) {
+                            videoLikeCountNumeric = countInt
+                            if (videoLikeCountText.isBlank()) {
+                                videoLikeCountText = formatCompactLikeCount(countInt)
+                            }
+                        }
+                    }
+
                     node.optJSONObject("commentsEntryPointHeaderRenderer")?.let { entryHeader ->
                         if (commentCountText.isBlank()) {
                             commentCountText = extractText(entryHeader.optJSONObject("commentCount")).trim()
@@ -630,27 +1330,71 @@ object YouTubeFeedRepository {
                     val keys = node.keys()
                     while (keys.hasNext()) {
                         val k = keys.next()
-                        walkForCommentSection(node.opt(k), depth + 1)
+                        walkForCommentAndLikeSection(node.opt(k), depth + 1)
                     }
                 }
 
                 is JSONArray -> {
                     for (i in 0 until node.length()) {
-                        walkForCommentSection(node.opt(i), depth + 1)
+                        walkForCommentAndLikeSection(node.opt(i), depth + 1)
                     }
                 }
             }
         }
 
-        walkForCommentSection(root.optJSONObject("contents"), 0)
+        walkForCommentAndLikeSection(root.optJSONObject("contents"), 0)
+
+        if (videoLikeCountText.isBlank() && videoLikeCountNumeric > 0L) {
+            videoLikeCountText = formatCompactLikeCount(videoLikeCountNumeric)
+        } else if (videoLikeCountNumeric == 0L && videoLikeCountText.isNotBlank()) {
+            videoLikeCountNumeric = parseCompactCountLong(videoLikeCountText)
+        }
 
         return CommentsEntryMeta(
             defaultToken = defaultToken ?: topToken ?: newestToken,
             topToken = topToken,
             newestToken = newestToken,
             commentCountText = commentCountText,
-            commentsDisabled = commentsDisabled && defaultToken == null && topToken == null
+            commentsDisabled = commentsDisabled && defaultToken == null && topToken == null,
+            createCommentParams = createCommentParams,
+            videoLikeCountText = videoLikeCountText,
+            videoLikeCountNumeric = videoLikeCountNumeric,
+            videoLikeStatus = videoLikeStatus
         )
+    }
+
+    fun formatCompactLikeCount(count: Long): String {
+        if (count <= 0L) return "Like"
+        return when {
+            count >= 1_000_000_000L -> String.format(Locale.US, "%.1fB", count / 1_000_000_000.0).removeSuffix(".0B") + if (String.format(Locale.US, "%.1fB", count / 1_000_000_000.0).endsWith(".0B")) "B" else ""
+            count >= 1_000_000L -> {
+                val formatted = String.format(Locale.US, "%.1f", count / 1_000_000.0).removeSuffix(".0")
+                "${formatted}M"
+            }
+            count >= 1_000L -> {
+                val formatted = String.format(Locale.US, "%.1f", count / 1_000.0).removeSuffix(".0")
+                "${formatted}K"
+            }
+            else -> count.toString()
+        }
+    }
+
+    private fun parseCompactCountLong(raw: String): Long {
+        if (raw.isBlank()) return 0L
+        val cleaned = raw.lowercase(Locale.US)
+            .replace("likes", "")
+            .replace("like", "")
+            .replace(",", "")
+            .trim()
+        val token = cleaned.split(" ").firstOrNull { it.any { ch -> ch.isDigit() } } ?: return 0L
+        return runCatching {
+            when {
+                token.endsWith("b") -> (token.removeSuffix("b").toDouble() * 1_000_000_000L).toLong()
+                token.endsWith("m") -> (token.removeSuffix("m").toDouble() * 1_000_000L).toLong()
+                token.endsWith("k") -> (token.removeSuffix("k").toDouble() * 1_000L).toLong()
+                else -> token.filter { it.isDigit() }.toLongOrNull() ?: 0L
+            }
+        }.getOrDefault(0L)
     }
 
     private fun executeCommentsContinuationRequest(
@@ -683,7 +1427,8 @@ object YouTubeFeedRepository {
      * 1. Modern `frameworkUpdates.entityBatchUpdate.mutations[*].payload.commentEntityPayload`
      *    (matched with `commentKey` from `commentThreadRenderer.commentViewModel.commentViewModel.commentKey`
      *    or `commentViewModel.commentKey` inside `onResponseReceivedEndpoints`), AND
-     * 2. Legacy `commentThreadRenderer.comment.commentRenderer` / `commentRenderer`.
+     * 2. Legacy `commentThreadRenderer.comment.commentRenderer` / `commentRenderer`,
+     * as well as `createCommentParams` (for posting top-level comments) and per-comment `createReplyParams`.
      */
     internal fun parseCommentsContinuationResponse(
         root: JSONObject,
@@ -695,6 +1440,7 @@ object YouTubeFeedRepository {
         val entityByKey = LinkedHashMap<String, JSONObject>()
         val entityByCommentId = LinkedHashMap<String, JSONObject>()
         val heartedStateKeys = HashSet<String>()
+        val replyParamsByEntityKey = LinkedHashMap<String, String>()
 
         val mutations = root.optJSONObject("frameworkUpdates")
             ?.optJSONObject("entityBatchUpdate")
@@ -714,6 +1460,13 @@ object YouTubeFeedRepository {
                     }
                 }
 
+                payload.optJSONObject("engagementToolbarSurfaceEntityPayload")?.let { surface ->
+                    val rp = findCreateReplyParams(surface)
+                    if (!rp.isNullOrBlank() && entityKey.isNotEmpty()) {
+                        replyParamsByEntityKey[entityKey] = rp
+                    }
+                }
+
                 payload.optJSONObject("commentEntityPayload")?.let { cep ->
                     val cepKey = cep.optString("key").trim().ifEmpty { entityKey }
                     val commentId = cep.optJSONObject("properties")?.optString("commentId").orEmpty().trim()
@@ -726,6 +1479,11 @@ object YouTubeFeedRepository {
                     if (commentId.isNotEmpty()) {
                         entityByCommentId[commentId] = cep
                     }
+                    val rp = findCreateReplyParams(cep)
+                    if (!rp.isNullOrBlank()) {
+                        if (cepKey.isNotEmpty()) replyParamsByEntityKey[cepKey] = rp
+                        if (commentId.isNotEmpty()) replyParamsByEntityKey[commentId] = rp
+                    }
                 }
             }
         }
@@ -734,6 +1492,7 @@ object YouTubeFeedRepository {
         var topToken: String? = fallbackTopToken
         var newestToken: String? = fallbackNewestToken
         var nextContinuationToken: String? = null
+        var createCommentParams: String? = null
         val collectedComments = LinkedHashMap<String, YouTubeCommentItem>()
 
         fun processContinuationItemsArray(itemsArray: JSONArray?) {
@@ -741,13 +1500,16 @@ object YouTubeFeedRepository {
             for (i in 0 until itemsArray.length()) {
                 val itemObj = itemsArray.optJSONObject(i) ?: continue
 
-                // A. Header with total comment count and Top / Newest sort tokens
+                // A. Header with total comment count, Top / Newest sort tokens, and createCommentParams
                 itemObj.optJSONObject("commentsHeaderRenderer")?.let { header ->
                     val countStr = extractText(header.optJSONObject("countText"))
                         .ifBlank { extractText(header.optJSONObject("commentsCount")) }
                         .trim()
                     if (countStr.isNotBlank()) {
                         totalCountText = countStr
+                    }
+                    if (createCommentParams.isNullOrBlank()) {
+                        createCommentParams = findCreateCommentParams(header)
                     }
                     val subMenuItems = header.optJSONObject("sortMenu")
                         ?.optJSONObject("sortFilterSubMenuRenderer")
@@ -791,6 +1553,7 @@ object YouTubeFeedRepository {
                     }.trim()
 
                     val threadHasPin = thread.toString().contains("pinnedCommentBadge", ignoreCase = true)
+                    val threadReplyParams = findCreateReplyParams(thread)
 
                     // 1) Modern commentViewModel inside commentThreadRenderer
                     val rawVm = thread.optJSONObject("commentViewModel")
@@ -801,9 +1564,14 @@ object YouTubeFeedRepository {
                         val commentKey = cvm.optString("commentKey").trim()
                         val commentId = cvm.optString("commentId").trim()
                         val toolbarStateKey = cvm.optString("toolbarStateKey").trim()
+                        val toolbarSurfaceKey = cvm.optString("toolbarSurfaceKey").trim()
                         val pinnedText = cvm.optString("pinnedText").trim()
                         val cep = entityByKey[commentKey]
                             ?: entityByCommentId[commentId]
+                        val resolvedReplyParams = threadReplyParams
+                            ?: replyParamsByEntityKey[toolbarSurfaceKey]
+                            ?: replyParamsByEntityKey[commentKey]
+                            ?: replyParamsByEntityKey[commentId]
                         if (cep != null) {
                             parsedComment = buildCommentFromEntityPayload(
                                 cep = cep,
@@ -811,7 +1579,8 @@ object YouTubeFeedRepository {
                                 repliesToken = repliesToken,
                                 overrideReplyText = repliesButtonLabel,
                                 isPinned = threadHasPin || pinnedText.isNotEmpty(),
-                                isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys)
+                                isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys),
+                                fallbackReplyParams = resolvedReplyParams
                             )
                         }
                     }
@@ -825,7 +1594,8 @@ object YouTubeFeedRepository {
                                 renderer = legacyRenderer,
                                 repliesToken = repliesToken,
                                 overrideReplyText = repliesButtonLabel,
-                                forcePinned = threadHasPin
+                                forcePinned = threadHasPin,
+                                fallbackReplyParams = threadReplyParams
                             )
                         }
                     }
@@ -841,8 +1611,12 @@ object YouTubeFeedRepository {
                     val commentKey = cvm.optString("commentKey").trim()
                     val commentId = cvm.optString("commentId").trim()
                     val toolbarStateKey = cvm.optString("toolbarStateKey").trim()
+                    val toolbarSurfaceKey = cvm.optString("toolbarSurfaceKey").trim()
                     val pinnedText = cvm.optString("pinnedText").trim()
                     val cep = entityByKey[commentKey] ?: entityByCommentId[commentId]
+                    val resolvedReplyParams = replyParamsByEntityKey[toolbarSurfaceKey]
+                        ?: replyParamsByEntityKey[commentKey]
+                        ?: replyParamsByEntityKey[commentId]
                     if (cep != null) {
                         val parsedReply = buildCommentFromEntityPayload(
                             cep = cep,
@@ -850,7 +1624,8 @@ object YouTubeFeedRepository {
                             repliesToken = null,
                             overrideReplyText = "",
                             isPinned = pinnedText.isNotEmpty(),
-                            isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys)
+                            isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys),
+                            fallbackReplyParams = resolvedReplyParams
                         )
                         if (parsedReply != null) {
                             collectedComments.putIfAbsent(parsedReply.commentId, parsedReply)
@@ -894,17 +1669,23 @@ object YouTubeFeedRepository {
             }
         }
 
+        if (createCommentParams.isNullOrBlank()) {
+            createCommentParams = findCreateCommentParams(root)
+        }
+
         // Fallback: if `onResponseReceivedEndpoints` used an alternate wrapper, consume any remaining
         // `commentEntityPayload` mutations in order so comments never fail to render.
         if (collectedComments.isEmpty() && entityByKey.isNotEmpty()) {
             for (cep in entityByKey.values) {
+                val cepKey = cep.optString("key")
                 val item = buildCommentFromEntityPayload(
                     cep = cep,
-                    fallbackId = cep.optString("key"),
+                    fallbackId = cepKey,
                     repliesToken = null,
                     overrideReplyText = "",
                     isPinned = false,
-                    isHeartedFromState = false
+                    isHeartedFromState = false,
+                    fallbackReplyParams = replyParamsByEntityKey[cepKey]
                 )
                 if (item != null) {
                     collectedComments.putIfAbsent(item.commentId, item)
@@ -918,8 +1699,67 @@ object YouTubeFeedRepository {
             totalCountText = totalCountText,
             topCommentsToken = topToken,
             newestCommentsToken = newestToken,
-            commentsDisabled = false
+            commentsDisabled = false,
+            createCommentParams = createCommentParams
         )
+    }
+
+    private fun findCreateCommentParams(node: Any?, depth: Int = 0): String? {
+        if (node == null || depth > 16) return null
+        when (node) {
+            is JSONObject -> {
+                val direct = node.optString("createCommentParams").trim()
+                if (direct.isNotEmpty()) return direct
+                node.optJSONObject("createCommentEndpoint")
+                    ?.optString("createCommentParams")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findCreateCommentParams(node.opt(keys.next()), depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findCreateCommentParams(node.opt(i), depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findCreateReplyParams(node: Any?, depth: Int = 0): String? {
+        if (node == null || depth > 16) return null
+        when (node) {
+            is JSONObject -> {
+                val direct = node.optString("createReplyParams").trim()
+                if (direct.isNotEmpty()) return direct
+                node.optJSONObject("createCommentReplyEndpoint")
+                    ?.optString("createReplyParams")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+                node.optJSONObject("createCommentReplyDialogEndpoint")
+                    ?.optJSONObject("dialog")
+                    ?.optJSONObject("commentReplyDialogRenderer")
+                    ?.optJSONObject("replyButton")
+                    ?.optJSONObject("buttonRenderer")
+                    ?.optJSONObject("serviceEndpoint")
+                    ?.optJSONObject("createCommentReplyEndpoint")
+                    ?.optString("createReplyParams")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findCreateReplyParams(node.opt(keys.next()), depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findCreateReplyParams(node.opt(i), depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     private fun toolbarStateKeysMatch(key: String, heartedKeys: Set<String>): Boolean {
@@ -932,7 +1772,8 @@ object YouTubeFeedRepository {
         repliesToken: String?,
         overrideReplyText: String,
         isPinned: Boolean,
-        isHeartedFromState: Boolean
+        isHeartedFromState: Boolean,
+        fallbackReplyParams: String? = null
     ): YouTubeCommentItem? {
         val properties = cep.optJSONObject("properties")
         val author = cep.optJSONObject("author")
@@ -991,6 +1832,8 @@ object YouTubeFeedRepository {
         val hasHeart = isHeartedFromState ||
             toolbar?.optString("heartActiveTooltip").orEmpty().isNotBlank()
 
+        val createReplyParams = fallbackReplyParams ?: findCreateReplyParams(cep)
+
         return YouTubeCommentItem(
             commentId = commentId,
             authorName = authorName,
@@ -1001,6 +1844,7 @@ object YouTubeFeedRepository {
             replyCount = numericReplyCount,
             replyCountText = replyCountText,
             repliesContinuationToken = repliesToken,
+            createReplyParams = createReplyParams,
             isPinned = isPinned,
             hasCreatorHeart = hasHeart
         )
@@ -1010,7 +1854,8 @@ object YouTubeFeedRepository {
         renderer: JSONObject,
         repliesToken: String?,
         overrideReplyText: String,
-        forcePinned: Boolean
+        forcePinned: Boolean,
+        fallbackReplyParams: String? = null
     ): YouTubeCommentItem? {
         val commentId = renderer.optString("commentId").trim()
         if (commentId.isEmpty()) return null
@@ -1044,6 +1889,8 @@ object YouTubeFeedRepository {
             else -> ""
         }
 
+        val createReplyParams = fallbackReplyParams ?: findCreateReplyParams(renderer)
+
         return YouTubeCommentItem(
             commentId = commentId,
             authorName = authorName,
@@ -1054,6 +1901,7 @@ object YouTubeFeedRepository {
             replyCount = rawReplyCount,
             replyCountText = replyCountText,
             repliesContinuationToken = repliesToken,
+            createReplyParams = createReplyParams,
             isPinned = isPinned,
             hasCreatorHeart = hasCreatorHeart
         )

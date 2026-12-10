@@ -1,3 +1,4 @@
-Added YouTube-style two-column tablet watch screen with manual-only fullscreen (no auto-fullscreen on play or rotation)
-Fixed tablet feed grids, independent Up Next scrolling, floating corner mini-player, and constrained overlay sizing
-Preserved zero-detach seamless playback across tablet rotation, split-screen, and fullscreen toggles
+- Fixed the minimized mini-player so only the rounded 16:9 video thumbnail is shown inside the mini-player card with zero live video bleeding behind the corners while audio continues playing seamlessly
+- Added a native Like button on the Watch screen with live like counts and authenticated YouTube account sync
+- Added a native comment and reply composer so signed-in users can post new comments and reply to comment threads directly in the app
+- Added a YouTube-style horizontal Subscribed Channels avatar bar in the Subscriptions tab with one-tap channel filtering and an All Channels view

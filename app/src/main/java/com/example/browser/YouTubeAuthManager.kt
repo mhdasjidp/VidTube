@@ -33,7 +33,14 @@ data class YouTubeAuthState(
     val isFetchingProfile: Boolean = false,
     val isAccountCardVisible: Boolean = false,
     val isSignInWebViewVisible: Boolean = false
-)
+) {
+    val avatarUrl: String
+        get() = profile?.avatarUrl.orEmpty()
+    val accountName: String
+        get() = profile?.displayName.orEmpty()
+    val accountTitle: String
+        get() = profile?.displayName.orEmpty()
+}
 
 /**
  * 100% Optional Guest-First YouTube Account & `SAPISIDHASH` InnerTube Authentication Manager.

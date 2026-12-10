@@ -43,7 +43,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -53,6 +55,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -67,6 +71,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
 import androidx.compose.material.icons.rounded.Subscriptions
 import androidx.compose.material.icons.rounded.ThumbUp
@@ -80,18 +85,24 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -113,7 +124,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.browser.CommentSortOrder
+import com.example.browser.SubscribedChannel
 import com.example.browser.VideoFeedCategory
+import com.example.browser.VideoLikeStatus
 import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
 import com.example.browser.YouTubeCommentItem
@@ -140,7 +153,16 @@ data class VideoCommentsUiState(
     val nextContinuationToken: String? = null,
     val commentsDisabled: Boolean = false,
     val errorMessage: String? = null,
-    val repliesByCommentId: Map<String, CommentRepliesUiState> = emptyMap()
+    val repliesByCommentId: Map<String, CommentRepliesUiState> = emptyMap(),
+    val createCommentParams: String? = null,
+    val isPostingComment: Boolean = false,
+    val postErrorMessage: String? = null,
+    val postSuccessMessage: String? = null,
+    val replyTargetComment: YouTubeCommentItem? = null,
+    val videoLikeCountText: String = "",
+    val videoLikeCountNumeric: Long = 0L,
+    val videoLikeStatus: VideoLikeStatus = VideoLikeStatus.INDIFFERENT,
+    val isLikeRequestInFlight: Boolean = false
 )
 
 /**
@@ -356,7 +378,7 @@ fun VidTubeOptionalAccountCardOverlay(
             shadowElevation = 18.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 420.dp)
+                .widthIn(max = 440.dp)
                 .heightIn(max = maxCardHeight)
                 .clickable(
                     interactionSource = cardInteraction,
@@ -450,7 +472,7 @@ fun VidTubeOptionalAccountCardOverlay(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Ad-free video streaming, search, background audio, and reading video comments & replies work completely without signing in. Sign in only if you want your personal Subscriptions, History, Watch Later, and Liked playlists.",
+                                text = "Ad-free video streaming, search, background audio, and reading video comments & replies work completely without signing in. Sign in only if you want your personal Subscriptions, History, Watch Later, Liked playlists, or to post likes & comments.",
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     fontSize = 12.5.sp,
                                     lineHeight = 18.sp
@@ -1002,15 +1024,17 @@ fun VidTubeOptionalGoogleSignInOverlay(
 /**
  * Sleek Comments Preview Card rendered below the video title/channel info (and above "Up Next").
  * - Shows `"Comments • <count>"` and the top comment snippet, or `"Comments are turned off"` / `"No comments yet"`.
- * - Tapping opens the in-tree Compose Comments panel anchored below the active player.
+ * - Includes a YouTube-style `"Add a comment..."` bar with the signed-in user's avatar/initial (or Guest icon)
+ *   so users can tap to compose a comment directly.
  */
 @Composable
 fun VidTubeCommentsPreviewCard(
     commentsState: VideoCommentsUiState,
+    authState: YouTubeAuthState,
     onOpenCommentsPanel: () -> Unit,
+    onOpenComposerInPanel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val topComment = commentsState.comments.firstOrNull()
 
@@ -1177,31 +1201,141 @@ fun VidTubeCommentsPreviewCard(
                     )
                 }
             }
+
+            if (!commentsState.commentsDisabled) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onOpenComposerInPanel() }
+                        .testTag("watch_preview_add_comment_bar")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        if (authState.isSignedIn) {
+                            CommentAvatarBadge(
+                                avatarUrl = authState.avatarUrl,
+                                authorName = authState.accountName.ifBlank { "Y" },
+                                sizeDp = 24
+                            )
+                        } else {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(colorScheme.surfaceVariant)
+                                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PersonOutline,
+                                    contentDescription = null,
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(9.dp))
+                        Text(
+                            text = "Add a comment...",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 /**
- * In-Tree Compose Comments Panel anchored directly below the active 16:9 video player.
+ * In-Tree Compose Comments Panel anchored directly below the active 16:9 video player (or in the right pane on tablets).
  * NEVER uses ModalBottomSheet, DropdownMenu, or Popup so video playback and fullscreen remain 100% undisturbed.
+ *
+ * Includes:
+ * - YouTube-style `"Add a comment..."` bar at the top of the panel with the signed-in user's avatar/initial (or Guest icon).
+ * - Multi-line inline comment & reply composer that rises above the soft keyboard (`Modifier.imePadding()`) without
+ *   detaching or shrinking [BackgroundAwareWebView].
+ * - Compact **Reply** button on each comment card that targets the composer (`Replying to @author`).
+ * - Friendly non-blocking Guest sign-in prompt with a one-tap **Sign In** button when in Guest mode.
  */
 @Composable
 fun VidTubeInTreeCommentsPanel(
     commentsState: VideoCommentsUiState,
+    authState: YouTubeAuthState,
+    autoFocusComposer: Boolean = false,
+    onConsumeAutoFocusComposer: () -> Unit = {},
     onClosePanel: () -> Unit,
     onSelectSortOrder: (CommentSortOrder) -> Unit,
     onLoadMoreComments: () -> Unit,
     onToggleReplies: (YouTubeCommentItem) -> Unit,
     onLoadMoreReplies: (YouTubeCommentItem, String) -> Unit,
     onRetryInitial: () -> Unit,
+    onStartSignIn: () -> Unit = {},
+    onSubmitComment: (String) -> Unit = {},
+    onSelectReplyTarget: (YouTubeCommentItem?) -> Unit = {},
+    onSubmitReply: (YouTubeCommentItem, String) -> Unit = { _, _ -> },
+    onClearPostNotice: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    var isComposerExpanded by rememberSaveable(commentsState.videoId) { mutableStateOf(false) }
+    var draftCommentText by rememberSaveable(commentsState.videoId) { mutableStateOf("") }
+    var showGuestCommentSignInPrompt by rememberSaveable(commentsState.videoId) { mutableStateOf(false) }
+    val composerFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(autoFocusComposer, authState.isSignedIn) {
+        if (autoFocusComposer) {
+            onConsumeAutoFocusComposer()
+            if (authState.isSignedIn) {
+                isComposerExpanded = true
+            } else {
+                showGuestCommentSignInPrompt = true
+            }
+        }
+    }
+
+    LaunchedEffect(commentsState.replyTargetComment, authState.isSignedIn) {
+        if (commentsState.replyTargetComment != null) {
+            if (authState.isSignedIn) {
+                isComposerExpanded = true
+            } else {
+                showGuestCommentSignInPrompt = true
+            }
+        }
+    }
+
+    LaunchedEffect(isComposerExpanded) {
+        if (isComposerExpanded && authState.isSignedIn) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
+    // Clear draft text automatically when a post succeeds
+    LaunchedEffect(commentsState.postSuccessMessage) {
+        if (!commentsState.postSuccessMessage.isNullOrBlank()) {
+            draftCommentText = ""
+            isComposerExpanded = false
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(colorScheme.background)
+            .imePadding()
             .testTag("watch_in_tree_comments_panel")
     ) {
         // Panel Header Bar: Title + Count, Top / Newest Sort Pills, and Close Button
@@ -1327,6 +1461,377 @@ fun VidTubeInTreeCommentsPanel(
                         }
                     }
                 }
+
+                // YouTube-style "Add a comment..." bar & inline multi-line composer at the top of the Comments section
+                if (!commentsState.commentsDisabled) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        if (showGuestCommentSignInPrompt && !authState.isSignedIn) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .testTag("comments_guest_signin_prompt")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        text = "Sign in to post comments and replies",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.5.sp
+                                        ),
+                                        color = colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                showGuestCommentSignInPrompt = false
+                                                onStartSignIn()
+                                            }
+                                            .testTag("comments_guest_signin_action_button")
+                                    ) {
+                                        Text(
+                                            text = "Sign In",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.5.sp
+                                            ),
+                                            color = colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    IconButton(
+                                        onClick = {
+                                            showGuestCommentSignInPrompt = false
+                                            onSelectReplyTarget(null)
+                                        },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Dismiss sign-in prompt",
+                                            tint = colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!commentsState.postErrorMessage.isNullOrBlank() || !commentsState.postSuccessMessage.isNullOrBlank()) {
+                            val isError = !commentsState.postErrorMessage.isNullOrBlank()
+                            val noticeText = commentsState.postErrorMessage ?: commentsState.postSuccessMessage.orEmpty()
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isError) {
+                                    colorScheme.primary.copy(alpha = 0.12f)
+                                } else {
+                                    ShieldEmerald.copy(alpha = 0.14f)
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isError) colorScheme.primary.copy(alpha = 0.4f) else ShieldEmerald.copy(alpha = 0.45f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clickable { onClearPostNotice() }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = noticeText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.5.sp
+                                        ),
+                                        color = if (isError) colorScheme.primary else ShieldEmerald,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss notice",
+                                        tint = colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!isComposerExpanded || !authState.isSignedIn) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        onClearPostNotice()
+                                        if (authState.isSignedIn) {
+                                            isComposerExpanded = true
+                                        } else {
+                                            showGuestCommentSignInPrompt = true
+                                        }
+                                    }
+                                    .testTag("comments_panel_add_comment_bar")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    if (authState.isSignedIn) {
+                                        CommentAvatarBadge(
+                                            avatarUrl = authState.avatarUrl,
+                                            authorName = authState.accountName.ifBlank { "Y" },
+                                            sizeDp = 28
+                                        )
+                                    } else {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(colorScheme.surfaceVariant)
+                                                .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PersonOutline,
+                                                contentDescription = null,
+                                                tint = colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = if (commentsState.replyTargetComment != null) {
+                                            "Replying to ${commentsState.replyTargetComment.authorName}..."
+                                        } else {
+                                            "Add a comment..."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        color = colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
+                            // Expanded Inline Comment / Reply Composer (Signed-In)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("comments_inline_composer_box")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp)
+                                ) {
+                                    val replyTarget = commentsState.replyTargetComment
+                                    if (replyTarget != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 6.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                                    contentDescription = null,
+                                                    tint = colorScheme.primary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "Replying to ${replyTarget.authorName}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 11.5.sp
+                                                    ),
+                                                    color = colorScheme.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onSelectReplyTarget(null) },
+                                                modifier = Modifier.size(22.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Cancel reply target",
+                                                    tint = colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        CommentAvatarBadge(
+                                            avatarUrl = authState.avatarUrl,
+                                            authorName = authState.accountName.ifBlank { "Y" },
+                                            sizeDp = 30
+                                        )
+                                        Spacer(modifier = Modifier.width(9.dp))
+                                        OutlinedTextField(
+                                            value = draftCommentText,
+                                            onValueChange = { draftCommentText = it },
+                                            placeholder = {
+                                                Text(
+                                                    text = if (replyTarget != null) {
+                                                        "Add a reply..."
+                                                    } else {
+                                                        "Add a comment..."
+                                                    },
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
+                                                )
+                                            },
+                                            minLines = 1,
+                                            maxLines = 4,
+                                            enabled = !commentsState.isPostingComment,
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = colorScheme.primary,
+                                                unfocusedBorderColor = colorScheme.outlineVariant,
+                                                focusedContainerColor = colorScheme.surface,
+                                                unfocusedContainerColor = colorScheme.surface
+                                            ),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .focusRequester(composerFocusRequester)
+                                                .testTag("comments_composer_text_field")
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.height(8.dp))
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.End,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = Color.Transparent,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable(enabled = !commentsState.isPostingComment) {
+                                                    isComposerExpanded = false
+                                                    onSelectReplyTarget(null)
+                                                }
+                                        ) {
+                                            Text(
+                                                text = "Cancel",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp
+                                                ),
+                                                color = colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.width(8.dp))
+
+                                        val canSend = draftCommentText.trim().isNotEmpty() && !commentsState.isPostingComment
+                                        Surface(
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (canSend) colorScheme.primary else colorScheme.surfaceVariant,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable(enabled = canSend) {
+                                                    val textToSend = draftCommentText.trim()
+                                                    if (textToSend.isNotEmpty()) {
+                                                        if (replyTarget != null) {
+                                                            onSubmitReply(replyTarget, textToSend)
+                                                        } else {
+                                                            onSubmitComment(textToSend)
+                                                        }
+                                                    }
+                                                }
+                                                .testTag("comments_composer_send_button")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                            ) {
+                                                if (commentsState.isPostingComment) {
+                                                    CircularProgressIndicator(
+                                                        color = colorScheme.onPrimary,
+                                                        strokeWidth = 2.dp,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Posting...",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        ),
+                                                        color = colorScheme.onPrimary
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                                                        contentDescription = "Post comment",
+                                                        tint = if (canSend) colorScheme.onPrimary else colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(5.dp))
+                                                    Text(
+                                                        text = if (replyTarget != null) "Reply" else "Post",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 12.sp
+                                                        ),
+                                                        color = if (canSend) colorScheme.onPrimary else colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider(color = colorScheme.outlineVariant)
             }
         }
@@ -1402,7 +1907,7 @@ fun VidTubeInTreeCommentsPanel(
                         .padding(24.dp)
                 ) {
                     Text(
-                        text = "No comments yet.",
+                        text = "No comments yet. Be the first to comment!",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colorScheme.onSurfaceVariant
                     )
@@ -1428,6 +1933,16 @@ fun VidTubeInTreeCommentsPanel(
                             comment = comment,
                             repliesState = repliesState,
                             onToggleReplies = { onToggleReplies(comment) },
+                            onReplyClick = {
+                                onClearPostNotice()
+                                if (authState.isSignedIn) {
+                                    onSelectReplyTarget(comment)
+                                    isComposerExpanded = true
+                                } else {
+                                    onSelectReplyTarget(comment)
+                                    showGuestCommentSignInPrompt = true
+                                }
+                            },
                             onLoadMoreReplies = { nextToken ->
                                 onLoadMoreReplies(comment, nextToken)
                             }
@@ -1480,6 +1995,7 @@ private fun VidTubeCommentThreadCard(
     comment: YouTubeCommentItem,
     repliesState: CommentRepliesUiState,
     onToggleReplies: () -> Unit,
+    onReplyClick: () -> Unit,
     onLoadMoreReplies: (String) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -1592,10 +2108,10 @@ private fun VidTubeCommentThreadCard(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Like Count, Creator Heart & Expand Replies Row
+                    // Like Count, Creator Heart, Compact Reply Button & Expand Replies Row
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1642,11 +2158,44 @@ private fun VidTubeCommentThreadCard(
                             }
                         }
 
+                        // Compact Reply button on every comment card
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onReplyClick)
+                                .testTag("comment_reply_button_${comment.commentId}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                    contentDescription = "Reply to ${comment.authorName}",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Reply",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                            }
+                        }
+
                         val hasReplies = !comment.repliesContinuationToken.isNullOrBlank() ||
                             comment.replyCount > 0 ||
-                            comment.replyCountText.isNotBlank()
+                            comment.replyCountText.isNotBlank() ||
+                            repliesState.replies.isNotEmpty()
 
-                        if (hasReplies && !comment.repliesContinuationToken.isNullOrBlank()) {
+                        if (hasReplies && (!comment.repliesContinuationToken.isNullOrBlank() || repliesState.replies.isNotEmpty())) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = colorScheme.primary.copy(alpha = 0.12f),
@@ -1892,3 +2441,511 @@ private fun CommentAvatarBadge(
         }
     }
 }
+
+/**
+ * YouTube-style horizontal Subscribed Channels row pinned above the Subscriptions video feed.
+ * - First item: **"All"** avatar/pill to view all subscribed channels combined (selected by default).
+ * - Next items: circular channel avatars (`56.dp` on phones, `64.dp` on tablets) with `ContentScale.Crop`,
+ *   selection ring when active, optional tiny unread indicator dot when `hasNewContent == true`,
+ *   and 1-line ellipsized channel name (`maxLines = 1`) centered underneath.
+ * - Trailing **"All"** text button on the right edge that opens the in-tree [VidTubeAllSubscribedChannelsOverlay].
+ */
+@Composable
+fun VidTubeSubscribedChannelsStrip(
+    channels: List<SubscribedChannel>,
+    selectedChannel: SubscribedChannel?,
+    isTablet: Boolean,
+    onSelectChannel: (SubscribedChannel?) -> Unit,
+    onOpenAllChannelsOverlay: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val avatarSize = if (isTablet) 64.dp else 56.dp
+    val itemWidth = if (isTablet) 76.dp else 68.dp
+
+    Surface(
+        color = colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("subscriptions_channels_strip")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp)
+            ) {
+                LazyRow(
+                    contentPadding = PaddingValues(start = 14.dp, end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    // 1. "All" combined Subscriptions item
+                    item(key = "subscribed_channel_all_pill") {
+                        val isAllSelected = selectedChannel == null
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(itemWidth)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectChannel(null) }
+                                .padding(vertical = 4.dp)
+                                .testTag("subscribed_channel_item_all")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(avatarSize)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isAllSelected) {
+                                            colorScheme.primary.copy(alpha = 0.16f)
+                                        } else {
+                                            colorScheme.surfaceContainerHigh
+                                        }
+                                    )
+                                    .border(
+                                        width = if (isAllSelected) 2.dp else 1.dp,
+                                        color = if (isAllSelected) colorScheme.primary else colorScheme.outlineVariant,
+                                        shape = CircleShape
+                                    )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Subscriptions,
+                                    contentDescription = "All Subscriptions",
+                                    tint = if (isAllSelected) colorScheme.primary else colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(if (isTablet) 26.dp else 22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = "All",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = if (isAllSelected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 11.5.sp
+                                ),
+                                color = if (isAllSelected) colorScheme.primary else colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+
+                    // 2. Subscribed channel avatars
+                    items(
+                        items = channels,
+                        key = { it.channelId }
+                    ) { channel ->
+                        val isSelected = selectedChannel?.channelId == channel.channelId
+                        val initial = channel.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "C"
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(itemWidth)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    if (isSelected) {
+                                        onSelectChannel(null)
+                                    } else {
+                                        onSelectChannel(channel)
+                                    }
+                                }
+                                .padding(vertical = 4.dp)
+                                .testTag("subscribed_channel_item_${channel.channelId}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.size(avatarSize)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                        .background(colorScheme.surfaceContainerHigh)
+                                        .border(
+                                            width = if (isSelected) 2.5.dp else 1.dp,
+                                            color = if (isSelected) colorScheme.primary else colorScheme.outlineVariant,
+                                            shape = CircleShape
+                                        )
+                                ) {
+                                    Text(
+                                        text = initial,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = colorScheme.primary
+                                    )
+                                    if (channel.avatarUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = ImageRequest.Builder(context)
+                                                .data(channel.avatarUrl)
+                                                .crossfade(true)
+                                                .build(),
+                                            contentDescription = channel.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .clip(CircleShape)
+                                        )
+                                    }
+                                }
+
+                                // Tiny unread / new-content indicator dot on bottom-end
+                                if (channel.hasNewContent && !isSelected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(2.dp)
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(colorScheme.primary)
+                                            .border(1.5.dp, colorScheme.surface, CircleShape)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = channel.title,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 11.sp
+                                ),
+                                color = if (isSelected) colorScheme.primary else colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+
+                // Trailing "All" text button on the right edge
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .padding(end = 12.dp, start = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenAllChannelsOverlay)
+                        .testTag("subscribed_channels_trailing_all_button")
+                ) {
+                    Text(
+                        text = "All",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp
+                        ),
+                        color = colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = colorScheme.outlineVariant)
+        }
+    }
+}
+
+/**
+ * In-tree scrollable/searchable **All Subscribed Channels** overlay (`widthIn(max = 440.dp)` on tablets)
+ * showing every subscribed channel alphabetically when the user taps the trailing **"All"** button.
+ */
+@Composable
+fun VidTubeAllSubscribedChannelsOverlay(
+    channels: List<SubscribedChannel>,
+    selectedChannel: SubscribedChannel?,
+    onSelectChannel: (SubscribedChannel?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    var searchFilter by rememberSaveable { mutableStateOf("") }
+    val backdropInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    val sortedFilteredChannels = remember(channels, searchFilter) {
+        val sorted = channels.sortedBy { it.title.lowercase() }
+        val q = searchFilter.trim().lowercase()
+        if (q.isEmpty()) {
+            sorted
+        } else {
+            sorted.filter { it.title.lowercase().contains(q) }
+        }
+    }
+
+    BoxWithConstraints(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.65f))
+            .clickable(
+                interactionSource = backdropInteraction,
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(horizontal = 20.dp, vertical = 24.dp)
+            .testTag("all_subscribed_channels_overlay")
+    ) {
+        val maxCardHeight = (maxHeight * 0.80f).coerceAtLeast(260.dp)
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = colorScheme.surface,
+            border = BorderStroke(1.dp, colorScheme.outlineVariant),
+            tonalElevation = 8.dp,
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 440.dp)
+                .heightIn(max = maxCardHeight)
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {}
+                )
+                .testTag("all_subscribed_channels_card")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Text(
+                            text = "All Subscribed Channels",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 17.sp
+                            ),
+                            color = colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${channels.size} CHANNELS • ALPHABETICAL",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            ),
+                            color = colorScheme.primary
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(colorScheme.surfaceContainerHigh)
+                            .testTag("all_subscribed_channels_close_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close all subscribed channels",
+                            tint = colorScheme.onSurface,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = searchFilter,
+                    onValueChange = { searchFilter = it },
+                    placeholder = {
+                        Text(
+                            text = "Filter channels...",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchFilter.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchFilter = "" },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear channel filter",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colorScheme.primary,
+                        unfocusedBorderColor = colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("all_subscribed_channels_search_input")
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                ) {
+                    item(key = "all_channels_combined_row") {
+                        val isAllSelected = selectedChannel == null
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isAllSelected) {
+                                colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isAllSelected) colorScheme.primary else colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSelectChannel(null)
+                                    onDismiss()
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Subscriptions,
+                                    contentDescription = null,
+                                    tint = colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = "All Subscriptions (Combined Feed)",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp
+                                    ),
+                                    color = colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    items(
+                        items = sortedFilteredChannels,
+                        key = { it.channelId }
+                    ) { channel ->
+                        val isSelected = selectedChannel?.channelId == channel.channelId
+                        val initial = channel.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "C"
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) {
+                                colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) colorScheme.primary else colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSelectChannel(channel)
+                                    onDismiss()
+                                }
+                                .testTag("all_channels_overlay_row_${channel.channelId}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(colorScheme.surfaceVariant)
+                                        .border(1.dp, colorScheme.outlineVariant, CircleShape)
+                                ) {
+                                    Text(
+                                        text = initial,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = colorScheme.primary
+                                    )
+                                    if (channel.avatarUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = ImageRequest.Builder(context)
+                                                .data(channel.avatarUrl)
+                                                .crossfade(true)
+                                                .build(),
+                                            contentDescription = channel.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .clip(CircleShape)
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Text(
+                                    text = channel.title,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        fontSize = 13.5.sp
+                                    ),
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                if (channel.hasNewContent) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(colorScheme.primary)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
