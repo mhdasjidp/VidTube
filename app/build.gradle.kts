@@ -202,6 +202,8 @@ abstract class ExportVidTubeApkTask : org.gradle.api.DefaultTask() {
     rootDirFile.resolve("app/src/videos").deleteRecursively()
     rootDirFile.resolve("app/src/browser").deleteRecursively()
 
+    val apkOutputsCanonicalPrefix = apkOutputsRoot.canonicalPath + File.separator
+
     if (debugApkDir.exists()) {
       val builtApks = debugApkDir.walkTopDown()
         .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) }
@@ -211,15 +213,15 @@ abstract class ExportVidTubeApkTask : org.gradle.api.DefaultTask() {
         newestApk.copyTo(targetApk, overwrite = true)
         didExportApkSuccessfully = targetApk.exists() && targetApk.length() > 0L
       }
-      builtApks.forEach { it.delete() }
     }
 
-    // Delete any other intermediate or stale .apk files anywhere in the project
+    // Delete any stale .apk files outside standard Gradle build outputs and exported_apk/VidTube-latest.apk
     rootDirFile.walkTopDown()
       .filter {
         it.isFile &&
           it.extension.equals("apk", ignoreCase = true) &&
-          it.canonicalPath != allowedCanonicalPath
+          it.canonicalPath != allowedCanonicalPath &&
+          !it.canonicalPath.startsWith(apkOutputsCanonicalPrefix)
       }
       .forEach { it.delete() }
     rootDirFile.resolve("apk").deleteRecursively()

@@ -1,10 +1,9 @@
 {
-  "versionCode": 72,
-  "versionName": "1.0.72",
-  "publishedAt": "2026-12-10T11:57:41Z",
+  "versionCode": 75,
+  "versionName": "1.0.75",
+  "publishedAt": "2026-12-10T18:52:41Z",
   "changelog": [
-    "Added a dedicated ad-free vertical Shorts player with swipe navigation, auto-loop, Like, Comments, and Quality controls",
-    "Intercepted all Shorts links inside VidTube so they never redirect to the external YouTube app",
-    "Overhauled live streaming with real-time LIVE/DVR status, one-tap Jump to Live, stall auto-recovery, and clean live notifications"
+    "Restored missing .env.example configuration file required for Gradle builds",
+    "Fixed APK export task so standard debug APK build outputs remain intact alongside VidTube-latest.apk"
   ]
 }
