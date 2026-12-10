@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome reversed VidTube emblem: horizontal super-rounded squircle rectangle outline with 100% transparent interior -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M38.5,35.4 Q54,34.5 69.5,35.4 Q80.6,36.1 81.2,46.5 Q81.6,54 81.2,61.5 Q80.6,71.9 69.5,72.6 Q54,73.5 38.5,72.6 Q27.4,71.9 26.8,61.5 Q26.4,54 26.8,46.5 Q27.4,36.1 38.5,35.4 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.3" />
+
+    <!-- Optically centered monochrome (#FFFFFF) right-pointing play triangle with gently rounded corners -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M47.5,46.2 Q47.5,43.8 49.6,45.0 L62.3,52.6 Q64.5,54.0 62.3,55.4 L49.6,63.0 Q47.5,64.2 47.5,61.8 Z" />
+</vector>

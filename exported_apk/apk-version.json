@@ -1,10 +1,9 @@
 {
-  "versionCode": 49,
-  "versionName": "1.0.49",
-  "publishedAt": "2026-12-10T08:19:38Z",
+  "versionCode": 55,
+  "versionName": "1.0.55",
+  "publishedAt": "2026-12-10T09:10:59Z",
   "changelog": [
-    "Moved Quality, Subtitles, and Speed controls to the top-right player bar to eliminate accidental progress bar touches",
-    "Replaced the oversized slider with a sleek custom precision seekbar featuring a live scrub preview bubble",
-    "Added strict touch isolation and a 250ms accidental-seek guard around player buttons and menus"
+    "Updated VidTube's app icon and in-app logo to the new reversed transparent-outline red play emblem on a crisp white launcher badge",
+    "Added matching Android 13+ monochrome themed icon and notification silhouette"
   ]
 }

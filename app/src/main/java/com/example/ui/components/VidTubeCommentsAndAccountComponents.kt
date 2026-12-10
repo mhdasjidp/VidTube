@@ -21,6 +21,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -88,6 +89,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -132,6 +138,63 @@ data class VideoCommentsUiState(
     val errorMessage: String? = null,
     val repliesByCommentId: Map<String, CommentRepliesUiState> = emptyMap()
 )
+
+/**
+ * Reusable VidTube reversed minimalist emblem:
+ * - Clean horizontal super-rounded squircle rectangle outline with 100% transparent interior
+ * - Drawn with a bold, uniform crimson-red stroke (#E60000, crisp rounded joins)
+ * - Optically centered solid crimson-red (#E60000) right-pointing play triangle with gently rounded corners
+ */
+@Composable
+fun VidTubeLogoMark(
+    modifier: Modifier = Modifier.size(width = 36.dp, height = 26.dp),
+    tint: Color = Color(0xFFE60000)
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width.coerceAtLeast(1f)
+        val h = size.height.coerceAtLeast(1f)
+        fun mapX(vx: Float): Float = (w / 2f) + ((vx - 54f) / 56f) * (w * 0.90f)
+        fun mapY(vy: Float): Float = (h / 2f) + ((vy - 54f) / 40f) * (h * 0.88f)
+
+        val outlinePath = Path().apply {
+            moveTo(mapX(38.5f), mapY(35.4f))
+            quadraticTo(mapX(54.0f), mapY(34.5f), mapX(69.5f), mapY(35.4f))
+            quadraticTo(mapX(80.6f), mapY(36.1f), mapX(81.2f), mapY(46.5f))
+            quadraticTo(mapX(81.6f), mapY(54.0f), mapX(81.2f), mapY(61.5f))
+            quadraticTo(mapX(80.6f), mapY(71.9f), mapX(69.5f), mapY(72.6f))
+            quadraticTo(mapX(54.0f), mapY(73.5f), mapX(38.5f), mapY(72.6f))
+            quadraticTo(mapX(27.4f), mapY(71.9f), mapX(26.8f), mapY(61.5f))
+            quadraticTo(mapX(26.4f), mapY(54.0f), mapX(26.8f), mapY(46.5f))
+            quadraticTo(mapX(27.4f), mapY(36.1f), mapX(38.5f), mapY(35.4f))
+            close()
+        }
+        val strokePx = (minOf(w / 56f, h / 40f) * 3.5f).coerceAtLeast(1.8.dp.toPx())
+        drawPath(
+            path = outlinePath,
+            color = tint,
+            style = Stroke(
+                width = strokePx,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+
+        val playPath = Path().apply {
+            moveTo(mapX(47.5f), mapY(46.2f))
+            quadraticTo(mapX(47.5f), mapY(43.8f), mapX(49.6f), mapY(45.0f))
+            lineTo(mapX(62.3f), mapY(52.6f))
+            quadraticTo(mapX(64.5f), mapY(54.0f), mapX(62.3f), mapY(55.4f))
+            lineTo(mapX(49.6f), mapY(63.0f))
+            quadraticTo(mapX(47.5f), mapY(64.2f), mapX(47.5f), mapY(61.8f))
+            close()
+        }
+        drawPath(
+            path = playPath,
+            color = tint,
+            style = Fill
+        )
+    }
+}
 
 /**
  * Unobtrusive Account Icon Button placed in the top bar beside Dark Mode and Update buttons.
@@ -311,24 +374,9 @@ fun VidTubeOptionalAccountCardOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(colorScheme.primary.copy(alpha = 0.14f))
-                        ) {
-                            Icon(
-                                imageVector = if (authState.isSignedIn) {
-                                    Icons.Rounded.VerifiedUser
-                                } else {
-                                    Icons.Rounded.AccountCircle
-                                },
-                                contentDescription = null,
-                                tint = colorScheme.primary,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
+                        VidTubeLogoMark(
+                            modifier = Modifier.size(width = 36.dp, height = 26.dp)
+                        )
                         Column {
                             Text(
                                 text = if (authState.isSignedIn) "YouTube Account" else "Guest Mode",

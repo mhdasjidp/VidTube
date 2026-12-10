@@ -155,6 +155,7 @@ import com.example.ui.components.CommentRepliesUiState
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.components.VidTubeCommentsPreviewCard
 import com.example.ui.components.VidTubeInTreeCommentsPanel
+import com.example.ui.components.VidTubeLogoMark
 import com.example.ui.components.VidTubeOptionalAccountCardOverlay
 import com.example.ui.components.VidTubeOptionalGoogleSignInOverlay
 import com.example.ui.components.VidTubeTopBarAccountButton
@@ -1125,21 +1126,12 @@ private fun VideosHubTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // YouTube-inspired Crimson Red Play Button Badge (#FF0000) with White Play Triangle
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    // Reversed VidTube emblem: transparent-interior crimson-red super-rounded rectangle outline + centered rounded play triangle
+                    VidTubeLogoMark(
                         modifier = Modifier
                             .size(width = 36.dp, height = 26.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(Color(0xFFE60000))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "VidTube",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+                            .testTag("vidtube_header_logo_mark")
+                    )
                     Column {
                         Text(
                             text = "VidTube",
@@ -2353,16 +2345,18 @@ private fun NativeVideoWatchOverlay(
                             .size(width = miniPlayerVideoWidth, height = miniPlayerVideoHeight)
                             .background(Color(0xFF0B0E14))
                     ) {
-                        Icon(
-                            imageVector = if (playerState.isAudioOnlyMode) {
-                                Icons.Rounded.Headphones
-                            } else {
-                                Icons.Rounded.PlayArrow
-                            },
-                            contentDescription = null,
-                            tint = Color(0xFFE60000).copy(alpha = 0.75f),
-                            modifier = Modifier.size(24.dp)
-                        )
+                        if (playerState.isAudioOnlyMode) {
+                            Icon(
+                                imageVector = Icons.Rounded.Headphones,
+                                contentDescription = null,
+                                tint = Color(0xFFE60000).copy(alpha = 0.75f),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        } else {
+                            VidTubeLogoMark(
+                                modifier = Modifier.size(width = 30.dp, height = 22.dp)
+                            )
+                        }
                         if (resolvedMiniThumbUrl.isNotBlank()) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
@@ -2647,11 +2641,8 @@ private fun VideosOfflineRetryState(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.padding(24.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.WifiOff,
-                    contentDescription = null,
-                    tint = colorScheme.primary,
-                    modifier = Modifier.size(40.dp)
+                VidTubeLogoMark(
+                    modifier = Modifier.size(width = 48.dp, height = 34.dp)
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
@@ -2726,15 +2717,23 @@ private fun VidTubeAboutVersionFooter(modifier: Modifier = Modifier) {
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
-            Text(
-                text = versionLabel,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.5.sp
-                ),
-                color = colorScheme.onSurface
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                VidTubeLogoMark(
+                    modifier = Modifier.size(width = 22.dp, height = 16.dp)
+                )
+                Text(
+                    text = versionLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp
+                    ),
+                    color = colorScheme.onSurface
+                )
+            }
             Text(
                 text = "AD-FREE • MAX AUDIO",
                 style = MaterialTheme.typography.labelSmall.copy(
@@ -2839,25 +2838,9 @@ private fun VidTubeUpdatePopupOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(crimsonPrimary.copy(alpha = 0.14f))
-                                .border(
-                                    1.dp,
-                                    crimsonPrimary.copy(alpha = 0.45f),
-                                    RoundedCornerShape(10.dp)
-                                )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SystemUpdate,
-                                contentDescription = null,
-                                tint = crimsonAccent,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
+                        VidTubeLogoMark(
+                            modifier = Modifier.size(width = 36.dp, height = 26.dp)
+                        )
                         Column {
                             Text(
                                 text = "VidTube Update",

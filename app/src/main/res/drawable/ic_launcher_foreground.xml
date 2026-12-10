@@ -1,38 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Subtle dark drop shadow beneath the crimson play badge (safe 66dp zone: 21..87) -->
+    <!-- Reversed VidTube emblem: horizontal super-rounded squircle rectangle outline with 100% transparent interior (safe 66dp zone: 27..81 x 35..73) -->
     <path
-        android:fillColor="#40000000"
-        android:pathData="M38,38 L70,38 A10,10 0 0,1 80,48 L80,64 A10,10 0 0,1 70,74 L38,74 A10,10 0 0,1 28,64 L28,48 A10,10 0 0,1 38,38 Z" />
+        android:fillColor="#00000000"
+        android:pathData="M38.5,35.4 Q54,34.5 69.5,35.4 Q80.6,36.1 81.2,46.5 Q81.6,54 81.2,61.5 Q80.6,71.9 69.5,72.6 Q54,73.5 38.5,72.6 Q27.4,71.9 26.8,61.5 Q26.4,54 26.8,46.5 Q27.4,36.1 38.5,35.4 Z"
+        android:strokeColor="#E60000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.3" />
 
-    <!-- YouTube-inspired rounded-rectangle video play button in rich crimson red (#FF0000 to #E60000) -->
+    <!-- Optically centered solid crimson-red (#E60000) right-pointing play triangle with gently rounded corners -->
     <path
-        android:pathData="M38,36 L70,36 A10,10 0 0,1 80,46 L80,62 A10,10 0 0,1 70,72 L38,72 A10,10 0 0,1 28,62 L28,46 A10,10 0 0,1 38,36 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:startX="28"
-                android:startY="36"
-                android:endX="80"
-                android:endY="72"
-                android:type="linear">
-                <item
-                    android:color="#FF0000"
-                    android:offset="0.0" />
-                <item
-                    android:color="#E60000"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-
-    <!-- Crisp white #FFFFFF right-pointing play triangle centered inside the crimson badge -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M48,45 L48,63 L64,54 Z" />
+        android:fillColor="#E60000"
+        android:pathData="M47.5,46.2 Q47.5,43.8 49.6,45.0 L62.3,52.6 Q64.5,54.0 62.3,55.4 L49.6,63.0 Q47.5,64.2 47.5,61.8 Z" />
 </vector>

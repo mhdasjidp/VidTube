@@ -414,7 +414,7 @@ open class MediaPlaybackService : Service() {
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_vidtube)
             .setSubText(brandLabel)
             .setContentTitle(title)
             .setContentText(statusText)
