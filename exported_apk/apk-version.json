@@ -1,10 +1,9 @@
 {
-  "versionCode": 40,
-  "versionName": "1.0.40",
-  "publishedAt": "2026-12-09T23:54:12Z",
+  "versionCode": 44,
+  "versionName": "1.0.44",
+  "publishedAt": "2026-12-10T01:09:13Z",
   "changelog": [
-    "Fixed background audio stuttering, distortion, and clash sounds when switching between apps",
-    "Pinned WebView renderer priority and added WakeLock-backed proactive media service for smooth background audio",
-    "Paused background UI polling during app switches and added a one-tap Battery Stability shortcut in settings"
+    "Fixed default 360p selection acting like Auto on startup by automatically applying the manual quality lock on video load",
+    "Synced default and saved video quality preferences cleanly between the player UI and YouTube stream engine"
   ]
 }
