@@ -1,8 +1,8 @@
 {
-  "versionCode": 115,
-  "versionName": "1.0.115",
-  "publishedAt": "2026-12-11T02:06:39Z",
+  "versionCode": 118,
+  "versionName": "1.0.118",
+  "publishedAt": "2026-12-11T02:45:17Z",
   "changelog": [
-    "Fixed 1:1 Music album art and square videos shifting to the top-right corner of the player viewport"
+    "Fixed 1:1 Music album art and square videos to scale cleanly to full player height and stay perfectly centered"
   ]
 }

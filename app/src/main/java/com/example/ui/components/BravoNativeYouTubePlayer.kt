@@ -1716,21 +1716,19 @@ object NativeYouTubePlayerEngine {
                     '.ytp-unmute, .ytp-unmute-icon, .ytp-unmute-inner, .ytm-unmute-button, ' +
                     'button[class*="unmute"], button[aria-label*="Unmute" i], .ytp-error, ytm-player-error-message-renderer { ' +
                     'display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; } ' +
+                    'html, body, #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container { ' +
+                    'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
+                    'margin: 0 !important; padding: 0 !important; overflow: hidden !important; direction: ltr !important; } ' +
                     '#player-container-id { ' +
                     'position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'width: 100vw !important; height: 100vh !important; max-height: 100vh !important; ' +
-                    'margin: 0 !important; padding: 0 !important; direction: ltr !important; z-index: 9999 !important; } ' +
-                    '#movie_player, .html5-video-player { ' +
-                    'width: 100% !important; height: 100% !important; direction: ltr !important; background: transparent !important; } ' +
-                    '.html5-video-container { ' +
-                    'position: relative !important; width: 100% !important; height: 100% !important; ' +
-                    'left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'margin: 0 !important; padding: 0 !important; direction: ltr !important; background: transparent !important; } ' +
+                    'z-index: 9999 !important; } ' +
+                    '#movie_player, .html5-video-player, .html5-video-container { ' +
+                    'background: transparent !important; } ' +
                     'video.html5-main-video { ' +
-                    'position: absolute !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                    'margin: auto !important; transform: none !important; object-fit: contain !important; ' +
-                    'object-position: center center !important; background: transparent !important; } ';
+                    'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                    'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
+                    'margin: 0 !important; object-fit: contain !important; object-position: center center !important; ' +
+                    'transform: none !important; background: transparent !important; } ';
                 if (hideBuiltInControls) {
                     css +=
                         '.player-controls-overlay, .player-controls-content, #player-control-overlay, ' +
@@ -1803,17 +1801,16 @@ object NativeYouTubePlayerEngine {
             if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return;
 
             var CENTER_CSS =
-                '#player-container-id, .html5-video-player { ' +
-                'direction: ltr !important; text-align: left !important; } ' +
-                '.html5-video-container { ' +
-                'position: relative !important; width: 100% !important; height: 100% !important; ' +
-                'left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                'margin: 0 !important; padding: 0 !important; direction: ltr !important; background: transparent !important; } ' +
+                'html, body, #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container { ' +
+                'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
+                'margin: 0 !important; padding: 0 !important; overflow: hidden !important; direction: ltr !important; } ' +
+                '#player-container-id, .html5-video-player { text-align: left !important; } ' +
+                '#movie_player, .html5-video-player, .html5-video-container { background: transparent !important; } ' +
                 'video.html5-main-video { ' +
-                'position: absolute !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                'margin: auto !important; transform: none !important; object-fit: contain !important; ' +
-                'object-position: center center !important; background: transparent !important; }';
+                'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
+                'margin: 0 !important; object-fit: contain !important; object-position: center center !important; ' +
+                'transform: none !important; background: transparent !important; }';
 
             function applyLtrToPlayerContainers() {
                 try {
@@ -3185,8 +3182,10 @@ object NativeYouTubePlayerEngine {
                     html, body {
                         margin: 0 !important;
                         padding: 0 !important;
-                        width: 100% !important;
-                        height: 100% !important;
+                        width: 100vw !important;
+                        height: 100vh !important;
+                        max-width: 100vw !important;
+                        max-height: 100vh !important;
                         overflow: hidden !important;
                         direction: ltr !important;
                         background: #0B0E14 !important;
@@ -3197,19 +3196,20 @@ object NativeYouTubePlayerEngine {
                         visibility: hidden !important;
                         opacity: 0 !important;
                     }
-                    #player, #player-container-id, #movie_player, .html5-video-player, iframe {
+                    #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container, iframe {
                         position: fixed !important;
                         inset: 0 !important;
                         top: 0 !important;
                         left: 0 !important;
                         right: 0 !important;
                         bottom: 0 !important;
-                        width: 100% !important;
-                        height: 100% !important;
-                        max-width: 100% !important;
-                        max-height: 100% !important;
+                        width: 100vw !important;
+                        height: 100vh !important;
+                        max-width: 100vw !important;
+                        max-height: 100vh !important;
                         margin: 0 !important;
                         padding: 0 !important;
+                        overflow: hidden !important;
                         border: 0 !important;
                         direction: ltr !important;
                         transform: none !important;
@@ -3217,31 +3217,18 @@ object NativeYouTubePlayerEngine {
                         opacity: 1 !important;
                         visibility: visible !important;
                     }
-                    .html5-video-container {
-                        position: relative !important;
-                        width: 100% !important;
-                        height: 100% !important;
-                        left: 0 !important;
-                        top: 0 !important;
-                        right: 0 !important;
-                        bottom: 0 !important;
-                        margin: 0 !important;
-                        padding: 0 !important;
-                        direction: ltr !important;
-                        background: transparent !important;
-                    }
                     video, video.html5-main-video {
-                        position: absolute !important;
+                        position: fixed !important;
                         inset: 0 !important;
                         top: 0 !important;
                         left: 0 !important;
                         right: 0 !important;
                         bottom: 0 !important;
-                        width: 100% !important;
-                        height: 100% !important;
-                        max-width: 100% !important;
-                        max-height: 100% !important;
-                        margin: auto !important;
+                        width: 100vw !important;
+                        height: 100vh !important;
+                        max-width: 100vw !important;
+                        max-height: 100vh !important;
+                        margin: 0 !important;
                         transform: none !important;
                         object-fit: contain !important;
                         object-position: center center !important;
