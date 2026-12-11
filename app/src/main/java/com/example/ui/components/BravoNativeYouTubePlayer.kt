@@ -6517,7 +6517,7 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // Auto-hide controls after 3.5s while playing in foreground when no in-tree menu or slider drag is active
+    // Auto-hide controls after 3s while playing in foreground (including Audio-Only mode) when no in-tree menu or slider drag is active
     LaunchedEffect(
         controlsVisible,
         playerState.isPlaying,
@@ -6532,7 +6532,7 @@ fun BravoNativeYouTubePlayer(
             activeInTreeMenu == InTreePlayerMenu.NONE &&
             !isDraggingSlider
         ) {
-            delay(3500L)
+            delay(3000L)
             controlsVisible = false
         }
     }
@@ -6574,6 +6574,22 @@ fun BravoNativeYouTubePlayer(
                 .clipToBounds()
         )
 
+        // Shared controls visibility & smooth cross-fade alpha (auto-hides in Audio-Only mode too)
+        val shouldShowFullControls = !isCompactMiniMode &&
+            !isFullyMinimized &&
+            (controlsVisible || !playerState.isPlaying || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
+            playerState.isVideoReadyForDisplay
+        val controlsOverlayAlpha by animateFloatAsState(
+            targetValue = if (shouldShowFullControls) 1f else 0f,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "bravo_controls_overlay_alpha"
+        )
+        val audioOnlyStatusAlpha by animateFloatAsState(
+            targetValue = if (shouldShowFullControls) 0f else 1f,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "bravo_audio_only_status_alpha"
+        )
+
         // 2. Audio-Only low-power visualization backdrop covering the player when Audio-Only mode is active
         if (playerState.isAudioOnlyMode && !isFullyMinimized) {
             Box(
@@ -6593,8 +6609,11 @@ fun BravoNativeYouTubePlayer(
                         tint = Color(0xFF34D399),
                         modifier = Modifier.size(22.dp)
                     )
-                } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                } else if (audioOnlyStatusAlpha > 0.005f) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.graphicsLayer { alpha = audioOnlyStatusAlpha }
+                    ) {
                         Surface(
                             shape = CircleShape,
                             color = Color(0xFF10B981).copy(alpha = 0.22f),
@@ -6960,16 +6979,6 @@ fun BravoNativeYouTubePlayer(
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
         // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
-        val shouldShowFullControls = !isCompactMiniMode &&
-            !isFullyMinimized &&
-            (controlsVisible || !playerState.isPlaying || playerState.isAudioOnlyMode || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
-            playerState.isVideoReadyForDisplay
-        val controlsOverlayAlpha by animateFloatAsState(
-            targetValue = if (shouldShowFullControls) 1f else 0f,
-            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-            label = "bravo_controls_overlay_alpha"
-        )
-
         if (controlsOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier

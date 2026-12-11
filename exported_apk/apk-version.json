@@ -1,8 +1,8 @@
 {
-  "versionCode": 156,
-  "versionName": "1.0.156",
-  "publishedAt": "2026-12-11T11:57:01Z",
+  "versionCode": 157,
+  "versionName": "1.0.157",
+  "publishedAt": "2026-12-11T12:06:34Z",
   "changelog": [
-    "Upgraded the background playback notification to native Android MediaStyle with Previous, Play/Pause, and Next controls"
+    "Fixed Play/Pause and 10s skip buttons staying stuck over the \"Background Audio Active\" status in Audio-Only mode"
   ]
 }

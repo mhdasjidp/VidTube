@@ -1,1 +1,1 @@
-- Upgraded the background playback notification to native Android MediaStyle with Previous, Play/Pause, and Next controls
+- Fixed Play/Pause and 10s skip buttons staying stuck over the "Background Audio Active" status in Audio-Only mode
