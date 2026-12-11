@@ -93,6 +93,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
@@ -132,6 +133,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -161,9 +163,11 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.example.BuildConfig
 import com.example.browser.CommentSortOrder
+import com.example.browser.MusicMoodChip
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoFeedItem
+import com.example.browser.VideoFeedPage
 import com.example.browser.VideoLikeStatus
 import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
@@ -225,6 +229,14 @@ internal fun resolveFeedGridColumns(maxWidth: Dp): Int = when {
     maxWidth < 1200.dp -> 3
     else -> 4
 }
+
+private val FALLBACK_MUSIC_MOOD_CHIPS = listOf(
+    MusicMoodChip(label = "All", params = ""),
+    MusicMoodChip(label = "Trending", params = "fallback:trending official audio songs"),
+    MusicMoodChip(label = "Chill", params = "fallback:chill acoustic lofi songs official audio"),
+    MusicMoodChip(label = "Workout", params = "fallback:workout gym upbeat songs official audio"),
+    MusicMoodChip(label = "Focus", params = "fallback:focus instrumental ambient music songs")
+)
 
 /**
  * Dedicated VidMate-Style Native Ad-Free YouTube Video Feed & Watch Hub (`VideosHubScreen.kt`).
@@ -292,6 +304,10 @@ fun VideosHubScreen(
     var subscribedChannels by remember { mutableStateOf<List<SubscribedChannel>>(emptyList()) }
     var isLoadingSubscribedChannels by remember { mutableStateOf(false) }
     var selectedSubscribedChannel by remember { mutableStateOf<SubscribedChannel?>(null) }
+
+    // Music section mood/genre filter chips state
+    var musicMoodChips by remember { mutableStateOf<List<MusicMoodChip>>(emptyList()) }
+    var selectedMusicMood by remember { mutableStateOf<MusicMoodChip?>(null) }
     var isAllChannelsOverlayOpen by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -349,7 +365,10 @@ fun VideosHubScreen(
     }
 
     LaunchedEffect(authState.isSignedIn) {
-        if (authState.isSignedIn && !selectedCategory.isPersonalSection) {
+        if (authState.isSignedIn &&
+            !selectedCategory.isPersonalSection &&
+            selectedCategory != VideoFeedCategory.MUSIC
+        ) {
             selectedCategory = VideoFeedCategory.HOME
         } else if (!authState.isSignedIn) {
             subscribedChannels = emptyList()
@@ -518,9 +537,15 @@ fun VideosHubScreen(
             selectedSubscribedChannel
         } else {
             null
+        },
+        musicMood: MusicMoodChip? = if (category == VideoFeedCategory.MUSIC && query.isBlank()) {
+            selectedMusicMood
+        } else {
+            null
         }
     ) {
-        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}"
+        val moodKey = musicMood?.params.orEmpty()
+        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey"
         val isSwitchingFeed = targetFeedKey != loadedFeedKey
         coroutineScope.launch {
             if (isSwitchingFeed) {
@@ -543,6 +568,71 @@ fun VideosHubScreen(
                         }
                     isLoadingSubscribedChannels = false
                 }
+            }
+            if (category == VideoFeedCategory.MUSIC && query.isBlank()) {
+                val isFallbackMoodQuery = moodKey.startsWith("fallback:")
+                val musicResult: Result<VideoFeedPage> = if (isFallbackMoodQuery) {
+                    val moodSearchQuery = moodKey.removePrefix("fallback:").trim()
+                    YouTubeFeedRepository.fetchFeed(
+                        category = VideoFeedCategory.MUSIC,
+                        searchQuery = moodSearchQuery,
+                        continuationToken = null,
+                        forceRefresh = forceRefresh
+                    ).map { rawPage ->
+                        val strictSongs = withContext(Dispatchers.Default) {
+                            rawPage.items
+                                .asSequence()
+                                .map { song ->
+                                    song.copy(thumbnailUrl = "https://i.ytimg.com/vi/${song.videoId}/hqdefault.jpg")
+                                }
+                                .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
+                                .distinctBy { it.videoId }
+                                .toList()
+                        }
+                        VideoFeedPage(items = strictSongs, continuationToken = rawPage.continuationToken)
+                    }
+                } else {
+                    YouTubeFeedRepository.fetchMusicSongs(
+                        continuation = null,
+                        moodParams = moodKey.takeIf { it.isNotBlank() }
+                    ).map { songsPage ->
+                        if (songsPage.moodChips.isNotEmpty()) {
+                            val normalizedMoodChips = withContext(Dispatchers.Default) {
+                                val dynamic = songsPage.moodChips
+                                    .filterNot { it.label.equals("All", ignoreCase = true) }
+                                    .distinctBy { it.params }
+                                listOf(MusicMoodChip(label = "All", params = "")) + dynamic
+                            }
+                            musicMoodChips = normalizedMoodChips
+                        } else if (musicMoodChips.isEmpty()) {
+                            musicMoodChips = FALLBACK_MUSIC_MOOD_CHIPS
+                        }
+                        VideoFeedPage(
+                            items = songsPage.items,
+                            continuationToken = songsPage.continuationToken
+                        )
+                    }
+                }
+                musicResult.onSuccess { page ->
+                    val dedupedItems = withContext(Dispatchers.Default) {
+                        page.items.distinctBy { it.videoId }
+                    }
+                    loadedFeedKey = targetFeedKey
+                    feedItems = dedupedItems
+                    continuationToken = page.continuationToken
+                    if (relatedVideos.isEmpty()) {
+                        NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
+                    }
+                    if (dedupedItems.isEmpty()) {
+                        feedError = "No songs found for this mood right now."
+                    }
+                }.onFailure {
+                    if (feedItems.isEmpty()) {
+                        feedError = "Unable to load songs. Check your connection and try again."
+                    }
+                }
+                isLoadingInitial = false
+                return@launch
             }
             val result = if (category == VideoFeedCategory.SUBSCRIPTIONS && query.isBlank() && channelFilter != null) {
                 YouTubeFeedRepository.fetchChannelVideos(
@@ -593,23 +683,67 @@ fun VideosHubScreen(
         } else {
             null
         }
+        val musicMood = if (selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank()) {
+            selectedMusicMood
+        } else {
+            null
+        }
         val expectedFeedKey = loadedFeedKey
         coroutineScope.launch {
             isLoadingMore = true
-            val result = if (channelFilter != null) {
-                YouTubeFeedRepository.fetchChannelVideos(
-                    channelId = channelFilter.channelId,
-                    videosParams = channelFilter.videosParams,
-                    continuationToken = token,
-                    forceRefresh = false
-                )
-            } else {
-                YouTubeFeedRepository.fetchFeed(
-                    category = selectedCategory,
-                    searchQuery = activeSearchQuery,
-                    continuationToken = token,
-                    forceRefresh = false
-                )
+            val result = when {
+                selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank() -> {
+                    val moodParams = musicMood?.params.orEmpty()
+                    if (moodParams.startsWith("fallback:")) {
+                        val moodSearchQuery = moodParams.removePrefix("fallback:").trim()
+                        YouTubeFeedRepository.fetchFeed(
+                            category = VideoFeedCategory.MUSIC,
+                            searchQuery = moodSearchQuery,
+                            continuationToken = token,
+                            forceRefresh = false
+                        ).map { rawPage ->
+                            val strictSongs = withContext(Dispatchers.Default) {
+                                rawPage.items
+                                    .asSequence()
+                                    .map { song ->
+                                        song.copy(thumbnailUrl = "https://i.ytimg.com/vi/${song.videoId}/hqdefault.jpg")
+                                    }
+                                    .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
+                                    .distinctBy { it.videoId }
+                                    .toList()
+                            }
+                            VideoFeedPage(items = strictSongs, continuationToken = rawPage.continuationToken)
+                        }
+                    } else {
+                        YouTubeFeedRepository.fetchMusicSongs(
+                            continuation = token,
+                            moodParams = moodParams.takeIf { it.isNotBlank() }
+                        ).map { songsPage ->
+                            VideoFeedPage(
+                                items = songsPage.items,
+                                continuationToken = songsPage.continuationToken
+                            )
+                        }
+                    }
+                }
+
+                channelFilter != null -> {
+                    YouTubeFeedRepository.fetchChannelVideos(
+                        channelId = channelFilter.channelId,
+                        videosParams = channelFilter.videosParams,
+                        continuationToken = token,
+                        forceRefresh = false
+                    )
+                }
+
+                else -> {
+                    YouTubeFeedRepository.fetchFeed(
+                        category = selectedCategory,
+                        searchQuery = activeSearchQuery,
+                        continuationToken = token,
+                        forceRefresh = false
+                    )
+                }
             }
             result.onSuccess { page ->
                 if (loadedFeedKey != expectedFeedKey) return@onSuccess
@@ -934,7 +1068,8 @@ fun VideosHubScreen(
             onShowStatusNotice("Starting background audio: ${item.title}")
         }
 
-        // Fetch related "Up Next" videos in parallel and keep Up Next auto-play candidates synced
+        // Fetch related "Up Next" videos/songs in parallel and keep Up Next auto-play candidates synced
+        val startedFromMusicSection = selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank()
         NativeYouTubePlayerEngine.updateUpNextCandidates(feedItems)
         coroutineScope.launch {
             isLoadingRelated = true
@@ -943,9 +1078,24 @@ fun VideosHubScreen(
                 fallbackTitle = item.title,
                 fallbackChannel = item.channelName
             )
-            relatedVideos = fetchedRelated
+            val resolvedRelated = if (startedFromMusicSection) {
+                val songRelated = withContext(Dispatchers.Default) {
+                    fetchedRelated
+                        .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
+                        .distinctBy { it.videoId }
+                }
+                if (songRelated.size >= 4) {
+                    songRelated
+                } else {
+                    val remainingFeedSongs = feedItems.filter { it.videoId != item.videoId }
+                    (songRelated + remainingFeedSongs).distinctBy { it.videoId }
+                }
+            } else {
+                fetchedRelated
+            }
+            relatedVideos = resolvedRelated
             NativeYouTubePlayerEngine.updateUpNextCandidates(
-                fetchedRelated.ifEmpty { feedItems }
+                resolvedRelated.ifEmpty { feedItems }
             )
             isLoadingRelated = false
         }
@@ -977,13 +1127,23 @@ fun VideosHubScreen(
         }
     }
 
-    LaunchedEffect(selectedCategory, activeSearchQuery, selectedSubscribedChannel?.channelId) {
+    LaunchedEffect(
+        selectedCategory,
+        activeSearchQuery,
+        selectedSubscribedChannel?.channelId,
+        selectedMusicMood?.params
+    ) {
         loadFeed(
             category = selectedCategory,
             query = activeSearchQuery,
             forceRefresh = false,
             channelFilter = if (selectedCategory == VideoFeedCategory.SUBSCRIPTIONS && activeSearchQuery.isBlank()) {
                 selectedSubscribedChannel
+            } else {
+                null
+            },
+            musicMood = if (selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank()) {
+                selectedMusicMood
             } else {
                 null
             }
@@ -1078,7 +1238,7 @@ fun VideosHubScreen(
                 }
             )
 
-            // 2. Horizontal Category Chips Row (Guest: public chips only; Signed In: reveals Home, Subscriptions, History, Watch Later, Liked)
+            // 2. Horizontal Category Chips Row (Guest: All, Music, ...; Signed In: Home, Subscriptions, Music, History, Watch Later, Liked)
             VideosCategoryChipsRow(
                 selectedCategory = selectedCategory,
                 isSignedIn = authState.isSignedIn,
@@ -1092,9 +1252,30 @@ fun VideosHubScreen(
                     if (category != VideoFeedCategory.SUBSCRIPTIONS) {
                         selectedSubscribedChannel = null
                     }
+                    if (category != VideoFeedCategory.MUSIC) {
+                        selectedMusicMood = null
+                    }
                     selectedCategory = category
                 }
             )
+
+            // 2a. Fixed Mood/Genre Filter Chips Header above the Music Grid (never inside LazyVerticalGrid spans)
+            if (selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isEmpty()) {
+                val displayedMoodChips = remember(musicMoodChips) {
+                    musicMoodChips.ifEmpty { FALLBACK_MUSIC_MOOD_CHIPS }
+                }
+                VidTubeMusicMoodChipsStrip(
+                    chips = displayedMoodChips,
+                    selectedMood = selectedMusicMood,
+                    onSelectMood = { chip ->
+                        selectedMusicMood = if (chip.params.isBlank() || selectedMusicMood?.params == chip.params) {
+                            null
+                        } else {
+                            chip
+                        }
+                    }
+                )
+            }
 
             // 2b. YouTube-Style Horizontal Subscribed Channels Avatar Bar inside Subscriptions tab
             val isTabletScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
@@ -1201,9 +1382,11 @@ fun VideosHubScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                val gridColumns = resolveFeedGridColumns(maxWidth)
+                val screenWidthDp = maxWidth.value.toInt()
+                val gridColumns = remember(screenWidthDp) { resolveFeedGridColumns(screenWidthDp.dp) }
+                val gridCells = remember(gridColumns) { GridCells.Fixed(gridColumns) }
                 val isTabletGrid = gridColumns > 1
-                val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}"
+                val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}"
                 val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
 
                 AnimatedContent(
@@ -1261,7 +1444,7 @@ fun VideosHubScreen(
                                 }
                                 LazyVerticalGrid(
                                     state = feedGridState,
-                                    columns = GridCells.Fixed(gridColumns),
+                                    columns = gridCells,
                                     contentPadding = PaddingValues(
                                         start = 16.dp,
                                         end = 16.dp,
@@ -1272,6 +1455,7 @@ fun VideosHubScreen(
                                     verticalArrangement = Arrangement.spacedBy(18.dp),
                                     modifier = Modifier
                                         .fillMaxSize()
+                                        .clipToBounds()
                                         .testTag("videos_hub_tablet_grid")
                                 ) {
                                     itemsIndexed(
@@ -1307,7 +1491,7 @@ fun VideosHubScreen(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(vertical = 16.dp)
+                                                    .height(64.dp)
                                             ) {
                                                 CircularProgressIndicator(
                                                     color = IceCyan,
@@ -1323,7 +1507,14 @@ fun VideosHubScreen(
                                         contentType = "about_footer",
                                         span = { GridItemSpan(maxLineSpan) }
                                     ) {
-                                        VidTubeAboutVersionFooter()
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(56.dp)
+                                        ) {
+                                            VidTubeAboutVersionFooter()
+                                        }
                                     }
                                 }
                             } else {
@@ -2043,6 +2234,7 @@ private fun VideosCategoryChipsRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .clipToBounds()
             .background(colorScheme.surface)
             .testTag("videos_category_chips_row")
     ) {
@@ -2083,15 +2275,26 @@ private fun VideosCategoryChipsRow(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
                 ) {
+                    if (category == VideoFeedCategory.MUSIC) {
+                        Icon(
+                            imageVector = Icons.Rounded.MusicNote,
+                            contentDescription = "Music",
+                            tint = contentColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                     Text(
                         text = category.label,
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                             fontSize = 13.5.sp
                         ),
-                        color = contentColor
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -2099,9 +2302,86 @@ private fun VideosCategoryChipsRow(
     }
 }
 
+@Composable
+private fun VidTubeMusicMoodChipsStrip(
+    chips: List<MusicMoodChip>,
+    selectedMood: MusicMoodChip?,
+    onSelectMood: (MusicMoodChip) -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colorScheme.surface)
+    ) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds()
+                .testTag("music_mood_chips_row")
+        ) {
+            items(
+                items = chips,
+                key = { "music_mood_${it.label}_${it.params}" },
+                contentType = { "music_mood_chip" }
+            ) { chip ->
+                val isSelected = if (selectedMood == null) {
+                    chip.params.isBlank()
+                } else {
+                    selectedMood.params == chip.params
+                }
+                val bgColor = if (isSelected) {
+                    colorScheme.primary.copy(alpha = 0.16f)
+                } else {
+                    colorScheme.surfaceContainerHigh
+                }
+                val borderColor = if (isSelected) {
+                    colorScheme.primary
+                } else {
+                    colorScheme.outlineVariant
+                }
+                val textColor = if (isSelected) {
+                    colorScheme.primary
+                } else {
+                    colorScheme.onSurfaceVariant
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = bgColor,
+                    border = BorderStroke(1.dp, borderColor),
+                    tonalElevation = 0.dp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onSelectMood(chip) }
+                        .testTag("music_mood_chip_${chip.label.lowercase()}")
+                ) {
+                    Text(
+                        text = chip.label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 12.5.sp
+                        ),
+                        color = textColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = colorScheme.outlineVariant.copy(alpha = 0.45f)
+        )
+    }
+}
+
 /**
  * VidMate-style video card matching modern native video feeds in both Dark Mode and Light Mode:
- * - Rounded (16.dp on feed, 12.dp in tablet Up Next) 16:9 thumbnail with subtle centered translucent circular play icon overlay
+ * - Rounded (16.dp on feed, 12.dp in tablet Up Next) 16:9 thumbnail with unobstructed artwork
  * - Bottom-left semi-transparent badge showing view count (e.g., "14K views")
  * - Bottom-right dark pill badge showing video duration (e.g., "16:38")
  * - Below thumbnail: circular channel avatar, 2-line Unicode title, muted subtitle
@@ -2138,7 +2418,7 @@ fun VidMateVideoCard(
             .clickable(onClick = onPlayVideo)
             .testTag("video_feed_card_${item.videoId}")
     ) {
-        // 16:9 Rounded Thumbnail with flat surface + 1.dp hairline border, Centered Play Overlay, Views & Duration
+        // 16:9 Rounded Thumbnail with flat surface + 1.dp hairline border, Views & Duration
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2170,24 +2450,6 @@ fun VidMateVideoCard(
                         )
                     )
             )
-
-            // Centered translucent circular play icon overlay
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xCC000000))
-                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = "Play video",
-                    tint = Color.White,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
 
             // Bottom-left semi-transparent badge showing view count (e.g., "14K views")
             if (item.viewCountText.isNotBlank()) {
@@ -2260,6 +2522,7 @@ fun VidMateVideoCard(
             verticalAlignment = Alignment.Top,
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (isGridCard) Modifier.height(64.dp) else Modifier)
                 .padding(horizontal = 2.dp)
         ) {
             // Circular Channel Avatar
@@ -2297,9 +2560,14 @@ fun VidMateVideoCard(
                 }
                 Text(
                     text = subtitleText,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.5.sp,
+                        lineHeight = 16.sp
+                    ),
                     color = colorScheme.onSurfaceVariant,
+                    minLines = 1,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -2600,7 +2868,7 @@ private fun NativeVideoWatchOverlay(
             }
         }
 
-        val tabletDetailsListState = rememberLazyListState()
+        val leftDetailsListState = rememberLazyListState()
         val tabletUpNextListState = rememberLazyListState()
         val singleColumnWatchListState = rememberLazyListState()
         val playerTargetBoundsState = remember(isTabletTwoColumnWatch, containerWidth, containerHeight) {
@@ -2974,36 +3242,54 @@ private fun NativeVideoWatchOverlay(
                         .testTag("videos_watch_tablet_two_column_row")
                 ) {
                     // Left Primary Column (weight 0.65f, ~65% width):
-                    // Top Video Player Slot placeholder + Independently Scrollable Details & Comments below
+                    // Top 16:9 Video Player Slot strictly pinned & clipped + Dedicated LazyColumn below
                     Column(
                         modifier = Modifier
                             .weight(0.65f)
                             .fillMaxHeight()
+                            .clipToBounds()
                     ) {
-                        // Top Video Player Slot reserving exact space for Layer 1's permanent player container
+                        // Top Video Player Slot strictly pinned at the top and clipped with RectangleShape + clipToBounds
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(expandedPlayerHeight)
+                                .clip(RectangleShape)
+                                .clipToBounds()
                                 .onGloballyPositioned(updatePlayerTargetBounds)
                         )
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .clipToBounds()
-                        ) {
+                        if (isCommentsPanelOpen) {
+                            VidTubeInTreeCommentsPanel(
+                                commentsState = commentsState,
+                                authState = authState,
+                                autoFocusComposer = autoFocusCommentComposer,
+                                onConsumeAutoFocusComposer = onConsumeAutoFocusCommentComposer,
+                                onClosePanel = onCloseCommentsPanel,
+                                onSelectSortOrder = onSelectCommentSort,
+                                onLoadMoreComments = onLoadMoreComments,
+                                onToggleReplies = onToggleCommentReplies,
+                                onLoadMoreReplies = onLoadMoreCommentReplies,
+                                onRetryInitial = onRetryLoadComments,
+                                onStartSignIn = onStartSignIn,
+                                onSubmitComment = onSubmitNewComment,
+                                onSelectReplyTarget = onSelectCommentReplyTarget,
+                                onSubmitReply = onSubmitCommentReply,
+                                onClearPostNotice = onClearCommentPostNotice,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .clipToBounds()
+                            )
+                        } else {
                             LazyColumn(
-                                state = tabletDetailsListState,
+                                state = leftDetailsListState,
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp),
                                 modifier = Modifier
-                                    .fillMaxSize()
+                                    .weight(1f)
+                                    .fillMaxWidth()
                                     .clipToBounds()
-                                    .graphicsLayer {
-                                        alpha = if (isCommentsPanelOpen) 0f else 1f
-                                    }
                             ) {
                                 item(
                                     key = "tablet_watch_metadata_${item.videoId}",
@@ -3028,42 +3314,6 @@ private fun NativeVideoWatchOverlay(
                                 ) {
                                     VidTubeAboutVersionFooter()
                                 }
-                            }
-
-                            // In-Tree Compose Comments Panel expanding smoothly inside the left column below the player
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = isCommentsPanelOpen,
-                                enter = slideInVertically(
-                                    animationSpec = spring(
-                                        dampingRatio = 0.86f,
-                                        stiffness = Spring.StiffnessMedium
-                                    ),
-                                    initialOffsetY = { it / 5 }
-                                ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
-                                exit = slideOutVertically(
-                                    animationSpec = tween(150, easing = FastOutSlowInEasing),
-                                    targetOffsetY = { it / 5 }
-                                ) + fadeOut(tween(140)),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                VidTubeInTreeCommentsPanel(
-                                    commentsState = commentsState,
-                                    authState = authState,
-                                    autoFocusComposer = autoFocusCommentComposer,
-                                    onConsumeAutoFocusComposer = onConsumeAutoFocusCommentComposer,
-                                    onClosePanel = onCloseCommentsPanel,
-                                    onSelectSortOrder = onSelectCommentSort,
-                                    onLoadMoreComments = onLoadMoreComments,
-                                    onToggleReplies = onToggleCommentReplies,
-                                    onLoadMoreReplies = onLoadMoreCommentReplies,
-                                    onRetryInitial = onRetryLoadComments,
-                                    onStartSignIn = onStartSignIn,
-                                    onSubmitComment = onSubmitNewComment,
-                                    onSelectReplyTarget = onSelectCommentReplyTarget,
-                                    onSubmitReply = onSubmitCommentReply,
-                                    onClearPostNotice = onClearCommentPostNotice,
-                                    modifier = Modifier.fillMaxSize()
-                                )
                             }
                         }
                     }
@@ -3379,9 +3629,15 @@ private fun NativeVideoWatchOverlay(
         val playerBoxModifier = if (playerState.isFullscreen) {
             Modifier
                 .fillMaxSize()
+                .clip(RectangleShape)
                 .clipToBounds()
                 .background(Color(0xFF0B0E14))
         } else {
+            val clipShape = if (miniProgress <= 0.001f) {
+                RectangleShape
+            } else {
+                RoundedCornerShape(playerCornerRadius)
+            }
             Modifier
                 .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
                 .graphicsLayer {
@@ -3391,9 +3647,10 @@ private fun NativeVideoWatchOverlay(
                     translationX = currentTranslationX
                     translationY = currentTranslationY
                     alpha = liveVideoAlpha
-                    shape = RoundedCornerShape(playerCornerRadius)
+                    shape = clipShape
                     clip = true
                 }
+                .clip(clipShape)
                 .clipToBounds()
                 .background(Color(0xFF0B0E14))
         }
@@ -3748,12 +4005,15 @@ private fun WatchActionPill(
 @Composable
 private fun VideosShimmerSkeletonList(gridColumns: Int) {
     if (gridColumns > 1) {
+        val shimmerGridCells = remember(gridColumns) { GridCells.Fixed(gridColumns) }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(gridColumns),
+            columns = shimmerGridCells,
             contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
         ) {
             items(
                 count = gridColumns * 3,

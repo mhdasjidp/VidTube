@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
@@ -106,6 +107,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -641,6 +643,7 @@ fun VidTubeOptionalAccountCardOverlay(
                     val quickJumps = listOf(
                         Triple(VideoFeedCategory.HOME, "My Feed", Icons.Rounded.Home),
                         Triple(VideoFeedCategory.SUBSCRIPTIONS, "Subscriptions", Icons.Rounded.Subscriptions),
+                        Triple(VideoFeedCategory.MUSIC, "Music", Icons.Rounded.MusicNote),
                         Triple(VideoFeedCategory.HISTORY, "History", Icons.Rounded.History),
                         Triple(VideoFeedCategory.WATCH_LATER, "Watch Later", Icons.Rounded.BookmarkBorder),
                         Triple(VideoFeedCategory.LIKED, "Liked", Icons.Rounded.FavoriteBorder)
@@ -1963,6 +1966,7 @@ fun VidTubeInTreeCommentsPanel(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .clipToBounds()
                         .testTag("watch_comments_lazy_list")
                 ) {
                     items(

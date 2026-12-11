@@ -1,1 +1,1 @@
-- Fixed embed-restricted videos falling back to the YouTube mobile webpage UI by enforcing clean full-viewport kiosk playback
+- Removed the centered play button overlay from video thumbnails so thumbnail artwork stays completely unobstructed

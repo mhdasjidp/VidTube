@@ -90,22 +90,32 @@ enum class VideoFeedCategory(
     companion object {
         /**
          * Strict Guest-First & Signed-In Tab Filter:
-         * - When signed out (`isSignedIn == false`), returns ONLY public guest categories (zero locked tabs or login nags).
-         * - When signed in (`isSignedIn == true`), returns STRICTLY the 5 personal sections in order:
-         *   1. Home (`FEwhat_to_watch`), 2. Subscriptions (`FEsubscriptions`), 3. History (`FEhistory`),
-         *   4. Watch Later (`VLWL`), 5. Liked (`VLLL`).
+         * - When signed out (`isSignedIn == false`), returns public guest categories with `Music` accessible
+         *   right alongside `All` (Home) without requiring Google Sign-In.
+         * - When signed in (`isSignedIn == true`), returns the 6 sections in exact order:
+         *   1. Home (`FEwhat_to_watch`), 2. Subscriptions (`FEsubscriptions`), 3. Music (`FEmusic_home`),
+         *   4. History (`FEhistory`), 5. Watch Later (`VLWL`), 6. Liked (`VLLL`).
          */
         fun visibleCategories(isSignedIn: Boolean): List<VideoFeedCategory> {
             return if (isSignedIn) {
                 listOf(
                     HOME,
                     SUBSCRIPTIONS,
+                    MUSIC,
                     HISTORY,
                     WATCH_LATER,
                     LIKED
                 )
             } else {
-                entries.filter { !it.isPersonalSection }
+                listOf(
+                    ALL,
+                    MUSIC,
+                    TRENDING,
+                    GAMING,
+                    NEWS,
+                    TECH,
+                    EDUCATION
+                )
             }
         }
     }
@@ -129,6 +139,20 @@ typealias VideoItem = VideoFeedItem
 @Immutable
 data class VideoFeedPage(
     val items: List<VideoFeedItem>,
+    val continuationToken: String? = null
+)
+
+@Immutable
+data class MusicMoodChip(
+    val label: String,
+    val params: String,
+    val isSelected: Boolean = false
+)
+
+@Immutable
+data class MusicSongsPage(
+    val items: List<VideoItem>,
+    val moodChips: List<MusicMoodChip> = emptyList(),
     val continuationToken: String? = null
 )
 
@@ -219,6 +243,30 @@ object YouTubeFeedRepository {
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val WEB_CLIENT_VERSION = "2.20241126.01.00"
+
+    private const val MUSIC_ORIGIN = "https://music.youtube.com"
+    private const val MUSIC_BROWSE_ENDPOINT =
+        "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+    private const val WEB_REMIX_CLIENT_NAME = "WEB_REMIX"
+    private const val WEB_REMIX_CLIENT_ID = "67"
+    private const val WEB_REMIX_CLIENT_VERSION = "1.20241201.01.00"
+    private const val MUSIC_HOME_BROWSE_ID = "FEmusic_home"
+    private const val MUSIC_HUB_FALLBACK_BROWSE_ID = "UC-9-kyTW8ZkZNDHQJ6FgpwQ"
+    private const val MUSIC_FALLBACK_SEARCH_QUERY = "official audio songs"
+    private const val MUSIC_CONT_PREFIX_BROWSE = "yt_music_browse:"
+    private const val MUSIC_CONT_PREFIX_SEARCH = "yt_music_search:"
+    private const val MIN_MUSIC_PRIMARY_TRACKS = 6
+    private const val MIN_SONG_DURATION_SECONDS = 45
+    private const val MAX_SONG_DURATION_SECONDS = 600
+
+    private val STRICT_VIDEO_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
+    private val DURATION_TOKEN_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?$""")
+    private val NON_MUSIC_TITLE_REGEX = Regex(
+        """(?i)(?:\b(?:podcast|podcasts|interview|interviews|trailer|trailers|full\s+movie|vlog|vlogs|reaction|reactions|episode|episodes|gameplay|news)\b|#shorts\b)"""
+    )
+    private val GENERIC_MUSIC_TYPE_LABELS = setOf(
+        "song", "video", "single", "ep", "album", "playlist", "artist", "radio"
+    )
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -2596,5 +2644,646 @@ object YouTubeFeedRepository {
             }
         }
         return clean
+    }
+
+    /**
+     * Pure-Kotlin Song-Only Music Feed Parser (`WEB_REMIX` primary + YouTube Music hub / song search fallback).
+     *
+     * - Primary source: `https://music.youtube.com/youtubei/v1/browse` with InnerTube `WEB_REMIX` context
+     *   (`clientName = "WEB_REMIX"`, `clientVersion = "1.20241201.01.00"`, `browseId = "FEmusic_home"`),
+     *   optional `params = moodParams`, and session cookies when signed in.
+     * - Fallback source: if `WEB_REMIX` yields fewer than 6 filtered songs on an initial load, falls back
+     *   to standard InnerTube `browseId = "UC-9-kyTW8ZkZNDHQJ6FgpwQ"` (YouTube Music hub) and/or
+     *   song-filtered search (`"official audio songs"`).
+     * - Enforces strict song-only filtering (skips Shorts, live streams, playlists/albums without a direct
+     *   11-char `videoId`, durations `< 45s` or `> 10:00`, and non-music titles) and deduplicates by
+     *   `videoId` on [Dispatchers.Default].
+     */
+    suspend fun fetchMusicSongs(
+        continuation: String? = null,
+        moodParams: String? = null
+    ): Result<MusicSongsPage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmedCont = continuation?.trim().orEmpty()
+            val trimmedMood = moodParams?.trim().orEmpty()
+
+            val rawItems = mutableListOf<VideoItem>()
+            var moodChips: List<MusicMoodChip> = emptyList()
+            var nextContinuation: String? = null
+
+            when {
+                trimmedCont.startsWith(MUSIC_CONT_PREFIX_BROWSE) -> {
+                    val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_BROWSE)
+                    val browsePage = executeBrowseRequest(browseId = null, continuationToken = rawToken)
+                    rawItems.addAll(browsePage.items.map(::normalizeFallbackMusicTrack))
+                    nextContinuation = browsePage.continuationToken
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { "$MUSIC_CONT_PREFIX_BROWSE$it" }
+                }
+
+                trimmedCont.startsWith(MUSIC_CONT_PREFIX_SEARCH) -> {
+                    val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_SEARCH)
+                    val searchPage = executeSearchRequest(query = null, continuationToken = rawToken)
+                    rawItems.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
+                    nextContinuation = searchPage.continuationToken
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { "$MUSIC_CONT_PREFIX_SEARCH$it" }
+                }
+
+                trimmedCont.isNotEmpty() -> {
+                    val primaryContPage = executeMusicWebRemixBrowseRequest(
+                        moodParams = null,
+                        continuationToken = trimmedCont
+                    )
+                    rawItems.addAll(primaryContPage.items)
+                    moodChips = primaryContPage.moodChips
+                    nextContinuation = primaryContPage.continuationToken
+                }
+
+                else -> {
+                    val primaryPage = executeMusicWebRemixBrowseRequest(
+                        moodParams = trimmedMood.takeIf { it.isNotBlank() },
+                        continuationToken = null
+                    )
+                    rawItems.addAll(primaryPage.items)
+                    moodChips = primaryPage.moodChips
+                    nextContinuation = primaryPage.continuationToken
+
+                    val filteredPrimaryCount = rawItems
+                        .asSequence()
+                        .filter { isStrictMusicSongItem(it) }
+                        .distinctBy { it.videoId }
+                        .count()
+
+                    if (filteredPrimaryCount < MIN_MUSIC_PRIMARY_TRACKS) {
+                        val hubPage = executeBrowseRequest(
+                            browseId = MUSIC_HUB_FALLBACK_BROWSE_ID,
+                            continuationToken = null
+                        )
+                        val normalizedHub = hubPage.items.map(::normalizeFallbackMusicTrack)
+                        rawItems.addAll(normalizedHub)
+                        if (nextContinuation.isNullOrBlank() && !hubPage.continuationToken.isNullOrBlank()) {
+                            nextContinuation = "$MUSIC_CONT_PREFIX_BROWSE${hubPage.continuationToken}"
+                        }
+
+                        val afterHubCount = rawItems
+                            .asSequence()
+                            .filter { isStrictMusicSongItem(it) }
+                            .distinctBy { it.videoId }
+                            .count()
+
+                        if (afterHubCount < MIN_MUSIC_PRIMARY_TRACKS) {
+                            val searchPage = executeSearchRequest(
+                                query = MUSIC_FALLBACK_SEARCH_QUERY,
+                                continuationToken = null
+                            )
+                            val normalizedSearch = searchPage.items.map(::normalizeFallbackMusicTrack)
+                            rawItems.addAll(normalizedSearch)
+                            if (nextContinuation.isNullOrBlank() && !searchPage.continuationToken.isNullOrBlank()) {
+                                nextContinuation = "$MUSIC_CONT_PREFIX_SEARCH${searchPage.continuationToken}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            withContext(Dispatchers.Default) {
+                val filteredSongs = rawItems
+                    .asSequence()
+                    .filter { isStrictMusicSongItem(it) }
+                    .distinctBy { it.videoId }
+                    .toList()
+
+                val uniqueMoodChips = moodChips
+                    .asSequence()
+                    .filter { it.label.isNotBlank() && it.params.isNotBlank() }
+                    .distinctBy { it.params }
+                    .toList()
+
+                MusicSongsPage(
+                    items = filteredSongs,
+                    moodChips = uniqueMoodChips,
+                    continuationToken = nextContinuation
+                )
+            }
+        }
+    }
+
+    private fun buildWebRemixContextJson(): JSONObject {
+        val country = Locale.getDefault().country.takeIf { it.length == 2 } ?: "IN"
+        val clientJson = JSONObject().apply {
+            put("clientName", WEB_REMIX_CLIENT_NAME)
+            put("clientVersion", WEB_REMIX_CLIENT_VERSION)
+            put("hl", "en")
+            put("gl", country)
+            put("utcOffsetMinutes", 0)
+        }
+        return JSONObject().apply {
+            put("client", clientJson)
+        }
+    }
+
+    private fun buildMusicAuthHeaders(): Map<String, String> {
+        if (!YouTubeAuthManager.state.value.isSignedIn) return emptyMap()
+        val rawCookies = runCatching {
+            CookieManager.getInstance().getCookie(MUSIC_ORIGIN)
+                ?.takeIf { it.isNotBlank() }
+                ?: CookieManager.getInstance().getCookie(YOUTUBE_ORIGIN).orEmpty()
+        }.getOrDefault("")
+        if (rawCookies.isBlank()) return emptyMap()
+
+        val cookieMap = LinkedHashMap<String, String>()
+        rawCookies.split(';').forEach { pair ->
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0) {
+                val k = pair.substring(0, eqIdx).trim()
+                val v = pair.substring(eqIdx + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    cookieMap[k] = v
+                }
+            }
+        }
+
+        val sapisid = cookieMap["SAPISID"]
+            ?: cookieMap["__Secure-3PAPISID"]
+            ?: cookieMap["__Secure-1PAPISID"]
+            ?: return mapOf("Cookie" to rawCookies)
+
+        val epochSeconds = System.currentTimeMillis() / 1000L
+        val digestInput = "$epochSeconds $sapisid $MUSIC_ORIGIN"
+        val sha1Hex = runCatching {
+            val md = MessageDigest.getInstance("SHA-1")
+            val bytes = md.digest(digestInput.toByteArray(Charsets.UTF_8))
+            buildString(bytes.size * 2) {
+                for (b in bytes) {
+                    append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+                }
+            }
+        }.getOrDefault("")
+        if (sha1Hex.isBlank()) return mapOf("Cookie" to rawCookies)
+
+        return mapOf(
+            "Cookie" to rawCookies,
+            "Authorization" to "SAPISIDHASH ${epochSeconds}_$sha1Hex",
+            "Origin" to MUSIC_ORIGIN,
+            "X-Origin" to MUSIC_ORIGIN,
+            "X-Goog-AuthUser" to "0"
+        )
+    }
+
+    private fun postMusicInnerTubeJson(
+        payload: JSONObject,
+        allowAuth: Boolean = true
+    ): JSONObject? {
+        val authHeaders = if (allowAuth) buildMusicAuthHeaders() else emptyMap()
+        val requestBuilder = Request.Builder()
+            .url(MUSIC_BROWSE_ENDPOINT)
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("X-YouTube-Client-Name", WEB_REMIX_CLIENT_ID)
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+            .header("Origin", MUSIC_ORIGIN)
+            .header("Referer", "$MUSIC_ORIGIN/")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+
+        authHeaders.forEach { (k, v) ->
+            requestBuilder.header(k, v)
+        }
+
+        return runCatching {
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
+                    return postMusicInnerTubeJson(payload, allowAuth = false)
+                }
+                if (!response.isSuccessful) return null
+                val raw = response.body?.string().orEmpty()
+                if (raw.isBlank()) return null
+                JSONObject(raw)
+            }
+        }.getOrNull()
+    }
+
+    private fun executeMusicWebRemixBrowseRequest(
+        moodParams: String?,
+        continuationToken: String?
+    ): MusicSongsPage {
+        val payload = JSONObject().apply {
+            put("context", buildWebRemixContextJson())
+            if (!continuationToken.isNullOrBlank()) {
+                put("continuation", continuationToken)
+            } else {
+                put("browseId", MUSIC_HOME_BROWSE_ID)
+                if (!moodParams.isNullOrBlank()) {
+                    put("params", moodParams)
+                }
+            }
+        }
+        val root = postMusicInnerTubeJson(payload) ?: return MusicSongsPage(emptyList())
+        return parseMusicSongsPageFromWebRemixJson(root)
+    }
+
+    internal fun parseMusicSongsPageFromWebRemixJson(root: JSONObject): MusicSongsPage {
+        val collected = LinkedHashMap<String, VideoItem>()
+        val moodChips = mutableListOf<MusicMoodChip>()
+        val seenMoodParams = HashSet<String>()
+        var continuationToken: String? = null
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 30) return
+            when (node) {
+                is JSONObject -> {
+                    // 1. Mood filter chips (chipCloudChipRenderer)
+                    node.optJSONObject("chipCloudChipRenderer")?.let { chip ->
+                        val label = extractText(chip.optJSONObject("text")).trim()
+                        val browseEndpoint = chip.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                        val params = browseEndpoint?.optString("params")?.trim().orEmpty()
+                        val isSelected = chip.optBoolean("isSelected", false)
+                        if (label.isNotBlank() && params.isNotBlank() && seenMoodParams.add(params)) {
+                            moodChips.add(
+                                MusicMoodChip(
+                                    label = label,
+                                    params = params,
+                                    isSelected = isSelected
+                                )
+                            )
+                        }
+                    }
+
+                    // 2. Playable list songs (musicResponsiveListItemRenderer)
+                    node.optJSONObject("musicResponsiveListItemRenderer")?.let { itemJson ->
+                        if (collected.size < 90) {
+                            parseMusicResponsiveListItem(itemJson)?.let { song ->
+                                collected.putIfAbsent(song.videoId, song)
+                            }
+                        }
+                    }
+
+                    // 3. Playable two-row song cards (musicTwoRowItemRenderer)
+                    node.optJSONObject("musicTwoRowItemRenderer")?.let { cardJson ->
+                        if (collected.size < 90) {
+                            parseMusicTwoRowItem(cardJson)?.let { song ->
+                                collected.putIfAbsent(song.videoId, song)
+                            }
+                        }
+                    }
+
+                    // 4. Continuation token extraction
+                    if (continuationToken == null) {
+                        node.optJSONObject("nextContinuationData")
+                            ?.optString("continuation")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { continuationToken = it }
+
+                        node.optJSONObject("continuationItemRenderer")
+                            ?.optJSONObject("continuationEndpoint")
+                            ?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { continuationToken = it }
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        if (key == "musicResponsiveListItemRenderer" ||
+                            key == "musicTwoRowItemRenderer" ||
+                            key == "chipCloudChipRenderer" ||
+                            key == "reelShelfRenderer" ||
+                            key == "reelItemRenderer" ||
+                            key == "shortsLockupViewModel"
+                        ) {
+                            continue
+                        }
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
+        return MusicSongsPage(
+            items = collected.values.toList(),
+            moodChips = moodChips,
+            continuationToken = continuationToken
+        )
+    }
+
+    private fun extractDirectStrictVideoId(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return if (STRICT_VIDEO_ID_REGEX.matches(trimmed)) trimmed else ""
+    }
+
+    private fun parseMusicResponsiveListItem(renderer: JSONObject): VideoItem? {
+        if (containsShortOrReelEndpoint(renderer)) return null
+
+        val directVideoId = extractDirectStrictVideoId(
+            renderer.optJSONObject("playlistItemData")?.optString("videoId")
+        ).ifEmpty {
+            extractDirectStrictVideoId(
+                renderer.optJSONObject("overlay")
+                    ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                    ?.optJSONObject("content")
+                    ?.optJSONObject("musicPlayButtonRenderer")
+                    ?.optJSONObject("playNavigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+            )
+        }.ifEmpty {
+            extractDirectStrictVideoId(
+                renderer.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+            )
+        }.ifEmpty {
+            extractWatchVideoIdFromFlexColumns(renderer.optJSONArray("flexColumns"))
+        }
+        if (directVideoId.isEmpty()) return null
+
+        val flexColumns = renderer.optJSONArray("flexColumns")
+        val title = extractFlexColumnText(flexColumns, 0)
+            .ifBlank { extractText(renderer.optJSONObject("title")) }
+            .trim()
+        if (title.isBlank()) return null
+
+        var artistName = ""
+        var durationText = ""
+        var viewCountText = ""
+        var isLive = false
+
+        // Inspect secondary flex columns (artist, album, plays, duration)
+        if (flexColumns != null) {
+            for (colIdx in 1 until flexColumns.length()) {
+                val textObj = flexColumns.optJSONObject(colIdx)
+                    ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                    ?.optJSONObject("text") ?: continue
+                val runs = textObj.optJSONArray("runs")
+                if (runs != null) {
+                    for (r in 0 until runs.length()) {
+                        val run = runs.optJSONObject(r) ?: continue
+                        val token = run.optString("text").trim()
+                        if (token.isBlank() || token == "•" || token == "·" || token == "-") continue
+                        when {
+                            token.equals("LIVE", ignoreCase = true) ||
+                                token.contains("watching", ignoreCase = true) -> {
+                                isLive = true
+                            }
+                            DURATION_TOKEN_REGEX.matches(token) -> {
+                                durationText = token
+                            }
+                            token.contains("play", ignoreCase = true) ||
+                                token.contains("view", ignoreCase = true) -> {
+                                if (viewCountText.isBlank()) viewCountText = token
+                            }
+                            token.lowercase(Locale.US) in GENERIC_MUSIC_TYPE_LABELS -> Unit
+                            else -> {
+                                val hasBrowseEndpoint = run.optJSONObject("navigationEndpoint")
+                                    ?.optJSONObject("browseEndpoint") != null
+                                if (artistName.isBlank() || (hasBrowseEndpoint && artistName.isBlank())) {
+                                    artistName = token
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val plain = extractText(textObj).trim()
+                    if (DURATION_TOKEN_REGEX.matches(plain)) {
+                        durationText = plain
+                    } else if (artistName.isBlank() && plain.isNotBlank() &&
+                        plain.lowercase(Locale.US) !in GENERIC_MUSIC_TYPE_LABELS
+                    ) {
+                        artistName = plain
+                    }
+                }
+            }
+        }
+
+        // Inspect fixedColumns (often holds exact song duration like "3:42")
+        val fixedColumns = renderer.optJSONArray("fixedColumns")
+        if (fixedColumns != null) {
+            for (i in 0 until fixedColumns.length()) {
+                val fixedText = extractText(
+                    fixedColumns.optJSONObject(i)
+                        ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                        ?.optJSONObject("text")
+                ).trim()
+                if (fixedText.equals("LIVE", ignoreCase = true)) {
+                    isLive = true
+                } else if (DURATION_TOKEN_REGEX.matches(fixedText)) {
+                    durationText = fixedText
+                }
+            }
+        }
+
+        if (hasLiveBadge(renderer.optJSONArray("badges"))) {
+            isLive = true
+        }
+
+        return VideoItem(
+            videoId = directVideoId,
+            title = title,
+            channelName = artistName.ifBlank { "YouTube Music" },
+            channelAvatarUrl = "",
+            thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
+            durationText = durationText,
+            viewCountText = viewCountText,
+            publishedTimeText = "",
+            isLive = isLive
+        )
+    }
+
+    private fun parseMusicTwoRowItem(renderer: JSONObject): VideoItem? {
+        if (containsShortOrReelEndpoint(renderer)) return null
+
+        // Only accept playable songs/tracks with a direct 11-char videoId (skip albums/playlists/artists)
+        val navWatchEndpoint = renderer.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+        val overlayWatchEndpoint = renderer.optJSONObject("thumbnailOverlay")
+            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicPlayButtonRenderer")
+            ?.optJSONObject("playNavigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+
+        val directVideoId = extractDirectStrictVideoId(navWatchEndpoint?.optString("videoId"))
+            .ifEmpty { extractDirectStrictVideoId(overlayWatchEndpoint?.optString("videoId")) }
+        if (directVideoId.isEmpty()) return null
+
+        val title = extractText(renderer.optJSONObject("title")).trim()
+        if (title.isBlank()) return null
+
+        var artistName = ""
+        var durationText = ""
+        var viewCountText = ""
+        var isLive = false
+
+        val subtitleObj = renderer.optJSONObject("subtitle")
+        val runs = subtitleObj?.optJSONArray("runs")
+        if (runs != null) {
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                val token = run.optString("text").trim()
+                if (token.isBlank() || token == "•" || token == "·" || token == "-") continue
+                when {
+                    token.equals("LIVE", ignoreCase = true) ||
+                        token.contains("watching", ignoreCase = true) -> {
+                        isLive = true
+                    }
+                    DURATION_TOKEN_REGEX.matches(token) -> {
+                        durationText = token
+                    }
+                    token.contains("play", ignoreCase = true) ||
+                        token.contains("view", ignoreCase = true) -> {
+                        if (viewCountText.isBlank()) viewCountText = token
+                    }
+                    token.lowercase(Locale.US) in GENERIC_MUSIC_TYPE_LABELS -> Unit
+                    else -> {
+                        if (artistName.isBlank()) {
+                            artistName = token
+                        }
+                    }
+                }
+            }
+        } else {
+            val plainSubtitle = extractText(subtitleObj).trim()
+            if (plainSubtitle.isNotBlank() && plainSubtitle.lowercase(Locale.US) !in GENERIC_MUSIC_TYPE_LABELS) {
+                artistName = plainSubtitle
+            }
+        }
+
+        if (hasLiveBadge(renderer.optJSONArray("subtitleBadges"))) {
+            isLive = true
+        }
+
+        return VideoItem(
+            videoId = directVideoId,
+            title = title,
+            channelName = artistName.ifBlank { "YouTube Music" },
+            channelAvatarUrl = "",
+            thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
+            durationText = durationText,
+            viewCountText = viewCountText,
+            publishedTimeText = "",
+            isLive = isLive
+        )
+    }
+
+    private fun extractWatchVideoIdFromFlexColumns(flexColumns: JSONArray?): String {
+        if (flexColumns == null) return ""
+        for (i in 0 until flexColumns.length()) {
+            val runs = flexColumns.optJSONObject(i)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text")
+                ?.optJSONArray("runs") ?: continue
+            for (r in 0 until runs.length()) {
+                val candidate = runs.optJSONObject(r)
+                    ?.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+                val valid = extractDirectStrictVideoId(candidate)
+                if (valid.isNotEmpty()) return valid
+            }
+        }
+        return ""
+    }
+
+    private fun extractFlexColumnText(flexColumns: JSONArray?, index: Int): String {
+        if (flexColumns == null || index >= flexColumns.length()) return ""
+        return extractText(
+            flexColumns.optJSONObject(index)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text")
+        )
+    }
+
+    private fun containsShortOrReelEndpoint(renderer: JSONObject): Boolean {
+        val nav = renderer.optJSONObject("navigationEndpoint")
+        if (nav?.optJSONObject("reelWatchEndpoint") != null) return true
+        val navUrl = nav?.optJSONObject("commandMetadata")
+            ?.optJSONObject("webCommandMetadata")
+            ?.optString("url")
+            .orEmpty()
+        if (navUrl.contains("/shorts", ignoreCase = true)) return true
+        return false
+    }
+
+    private fun hasLiveBadge(badges: JSONArray?): Boolean {
+        if (badges == null) return false
+        for (i in 0 until badges.length()) {
+            val entry = badges.optJSONObject(i) ?: continue
+            val iconType = entry.optJSONObject("musicInlineBadgeRenderer")
+                ?.optJSONObject("icon")
+                ?.optString("iconType")
+                .orEmpty()
+            val label = entry.optJSONObject("metadataBadgeRenderer")
+                ?.optString("label")
+                .orEmpty()
+            if (iconType.contains("LIVE", ignoreCase = true) || label.equals("LIVE", ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun normalizeFallbackMusicTrack(item: VideoItem): VideoItem {
+        val cleanId = item.videoId.trim()
+        return item.copy(
+            videoId = cleanId,
+            thumbnailUrl = "https://i.ytimg.com/vi/$cleanId/hqdefault.jpg"
+        )
+    }
+
+    internal fun parseDurationSeconds(raw: String): Int? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || !DURATION_TOKEN_REGEX.matches(trimmed)) return null
+        val parts = trimmed.split(':')
+        return when (parts.size) {
+            2 -> {
+                val mins = parts[0].toIntOrNull() ?: return null
+                val secs = parts[1].toIntOrNull() ?: return null
+                mins * 60 + secs
+            }
+            3 -> {
+                val hrs = parts[0].toIntOrNull() ?: return null
+                val mins = parts[1].toIntOrNull() ?: return null
+                val secs = parts[2].toIntOrNull() ?: return null
+                hrs * 3600 + mins * 60 + secs
+            }
+            else -> null
+        }
+    }
+
+    internal fun isStrictMusicSongItem(item: VideoItem): Boolean {
+        if (!STRICT_VIDEO_ID_REGEX.matches(item.videoId)) return false
+        if (item.isLive) return false
+        val title = item.title.trim()
+        if (title.isBlank()) return false
+        if (NON_MUSIC_TITLE_REGEX.containsMatchIn(title)) return false
+
+        val dur = item.durationText.trim()
+        if (dur.isNotEmpty()) {
+            val lowerDur = dur.lowercase(Locale.US)
+            if (lowerDur.contains("live") ||
+                lowerDur.contains("shorts") ||
+                lowerDur.contains("upcoming") ||
+                lowerDur.contains("premiere")
+            ) {
+                return false
+            }
+            val parsedSeconds = parseDurationSeconds(dur)
+            if (parsedSeconds != null &&
+                (parsedSeconds < MIN_SONG_DURATION_SECONDS || parsedSeconds > MAX_SONG_DURATION_SECONDS)
+            ) {
+                return false
+            }
+        }
+        return true
     }
 }

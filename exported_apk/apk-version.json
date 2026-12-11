@@ -1,8 +1,8 @@
 {
-  "versionCode": 98,
-  "versionName": "1.0.98",
-  "publishedAt": "2026-12-11T00:42:42Z",
+  "versionCode": 106,
+  "versionName": "1.0.106",
+  "publishedAt": "2026-12-11T01:14:23Z",
   "changelog": [
-    "Fixed embed-restricted videos falling back to the YouTube mobile webpage UI by enforcing clean full-viewport kiosk playback"
+    "Removed the centered play button overlay from video thumbnails so thumbnail artwork stays completely unobstructed"
   ]
 }
