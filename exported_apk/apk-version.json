@@ -1,7 +1,7 @@
 {
-  "versionCode": 106,
-  "versionName": "1.0.106",
-  "publishedAt": "2026-12-11T01:14:23Z",
+  "versionCode": 108,
+  "versionName": "1.0.108",
+  "publishedAt": "2026-12-11T01:24:41Z",
   "changelog": [
     "Removed the centered play button overlay from video thumbnails so thumbnail artwork stays completely unobstructed"
   ]
