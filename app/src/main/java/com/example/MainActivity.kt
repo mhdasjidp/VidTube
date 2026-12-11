@@ -189,9 +189,21 @@ class MainActivity : FragmentActivity() {
                 NativeYouTubePlayerEngine.togglePlayPause()
             }
         }
-        MediaPlaybackService.onStopMediaCallback = { tabId ->
+        MediaPlaybackService.onPlayCallback = { _ ->
+            val current = NativeYouTubePlayerEngine.state.value
+            if (current.stream != null && !current.isPlaying) {
+                NativeYouTubePlayerEngine.togglePlayPause()
+            }
+        }
+        MediaPlaybackService.onPauseCallback = { _ ->
+            val current = NativeYouTubePlayerEngine.state.value
+            if (current.stream != null && current.isPlaying) {
+                NativeYouTubePlayerEngine.togglePlayPause()
+            }
+        }
+        MediaPlaybackService.onStopMediaCallback = { _ ->
             if (NativeYouTubePlayerEngine.state.value.stream != null) {
-                NativeYouTubePlayerEngine.releaseOrHideForTab(tabId.ifBlank { null })
+                NativeYouTubePlayerEngine.pauseIfBackgroundPlaybackDisabled()
             }
         }
 

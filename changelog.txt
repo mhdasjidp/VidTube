@@ -1,1 +1,1 @@
-- Added left/right vertical swipe gestures for brightness and volume plus hold-anywhere for temporary 2x playback speed
+- Upgraded the background playback notification to native Android MediaStyle with Previous, Play/Pause, and Next controls

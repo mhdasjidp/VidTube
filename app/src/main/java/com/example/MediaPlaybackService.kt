@@ -10,15 +10,16 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadata
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.media.app.NotificationCompat as MediaNotificationCompat
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +50,7 @@ import okhttp3.Request
 open class MediaPlaybackService : Service() {
 
     private var isForegroundStarted: Boolean = false
-    private var mediaSession: MediaSession? = null
+    private var mediaSession: MediaSessionCompat? = null
     private var audioWakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var artworkFetchJob: Job? = null
@@ -67,11 +68,25 @@ open class MediaPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PREVIOUS -> {
+                val explicitUserTap = intent.getBooleanExtra(EXTRA_EXPLICIT_USER_ACTION, false)
+                if (explicitUserTap) {
+                    val tabId = intent.getStringExtra(EXTRA_TAB_ID).orEmpty()
+                    onSkipPreviousCallback?.invoke(tabId)
+                }
+            }
             ACTION_TOGGLE_PLAY_PAUSE -> {
                 val explicitUserTap = intent.getBooleanExtra(EXTRA_EXPLICIT_USER_ACTION, false)
                 if (explicitUserTap) {
                     val tabId = intent.getStringExtra(EXTRA_TAB_ID).orEmpty()
                     onTogglePlayPauseCallback?.invoke(tabId)
+                }
+            }
+            ACTION_NEXT -> {
+                val explicitUserTap = intent.getBooleanExtra(EXTRA_EXPLICIT_USER_ACTION, false)
+                if (explicitUserTap) {
+                    val tabId = intent.getStringExtra(EXTRA_TAB_ID).orEmpty()
+                    onSkipNextCallback?.invoke(tabId)
                 }
             }
             ACTION_STOP_SERVICE -> {
@@ -192,14 +207,32 @@ open class MediaPlaybackService : Service() {
     private fun ensureMediaSession() {
         if (mediaSession != null) return
         runCatching {
-            val session = MediaSession(this, "VidTubeMediaPlaybackSession")
-            session.setCallback(object : MediaSession.Callback() {
+            val session = MediaSessionCompat(this, "VidTubeMediaSession")
+            session.setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
-                    onTogglePlayPauseCallback?.invoke(lastTabId)
+                    val playCb = onPlayCallback
+                    if (playCb != null) {
+                        playCb.invoke(lastTabId)
+                    } else if (!lastPlayingState) {
+                        onTogglePlayPauseCallback?.invoke(lastTabId)
+                    }
                 }
 
                 override fun onPause() {
-                    onTogglePlayPauseCallback?.invoke(lastTabId)
+                    val pauseCb = onPauseCallback
+                    if (pauseCb != null) {
+                        pauseCb.invoke(lastTabId)
+                    } else if (lastPlayingState) {
+                        onTogglePlayPauseCallback?.invoke(lastTabId)
+                    }
+                }
+
+                override fun onSkipToPrevious() {
+                    onSkipPreviousCallback?.invoke(lastTabId)
+                }
+
+                override fun onSkipToNext() {
+                    onSkipNextCallback?.invoke(lastTabId)
                 }
 
                 override fun onStop() {
@@ -229,35 +262,37 @@ open class MediaPlaybackService : Service() {
             val brandLabel = if (BuildConfig.IS_STANDALONE_VIDEOS_APP) "VidTube" else "Bravo"
             val resolvedArtist = author.ifBlank { brandLabel }
 
-            val metadataBuilder = MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, resolvedArtist)
+            val metadataBuilder = MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, resolvedArtist)
                 .putString(
-                    MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
+                    MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE,
                     if (isLive) "$resolvedArtist • LIVE" else resolvedArtist
                 )
             if (isLive) {
-                metadataBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, -1L)
+                metadataBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, -1L)
             }
 
             val safeBitmap = artwork?.takeIf { !it.isRecycled }
             if (safeBitmap != null) {
-                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, safeBitmap)
-                metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, safeBitmap)
+                metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, safeBitmap)
+                metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, safeBitmap)
             }
             session.setMetadata(metadataBuilder.build())
 
-            val playbackState = PlaybackState.Builder()
-                .setActions(
-                    PlaybackState.ACTION_PLAY or
-                        PlaybackState.ACTION_PAUSE or
-                        PlaybackState.ACTION_PLAY_PAUSE or
-                        PlaybackState.ACTION_STOP
-                )
+            val supportedActions = PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_STOP
+
+            val playbackState = PlaybackStateCompat.Builder()
+                .setActions(supportedActions)
                 .setState(
-                    if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                    PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
                     if (isPlaying) 1.0f else 0.0f
                 )
                 .build()
@@ -389,6 +424,19 @@ open class MediaPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val previousIntent = Intent(this, MediaPlaybackService::class.java).apply {
+            setPackage(packageName)
+            action = ACTION_PREVIOUS
+            putExtra(EXTRA_TAB_ID, tabId)
+            putExtra(EXTRA_EXPLICIT_USER_ACTION, true)
+        }
+        val previousPendingIntent = PendingIntent.getService(
+            this,
+            3,
+            previousIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val toggleIntent = Intent(this, MediaPlaybackService::class.java).apply {
             setPackage(packageName)
             action = ACTION_TOGGLE_PLAY_PAUSE
@@ -399,6 +447,19 @@ open class MediaPlaybackService : Service() {
             this,
             1,
             toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val nextIntent = Intent(this, MediaPlaybackService::class.java).apply {
+            setPackage(packageName)
+            action = ACTION_NEXT
+            putExtra(EXTRA_TAB_ID, tabId)
+            putExtra(EXTRA_EXPLICIT_USER_ACTION, true)
+        }
+        val nextPendingIntent = PendingIntent.getService(
+            this,
+            4,
+            nextIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -425,8 +486,7 @@ open class MediaPlaybackService : Service() {
         val statusText = when {
             isLive && isPlaying -> if (author.isNotBlank()) "$author • LIVE" else "LIVE • Playing in background"
             isLive -> if (author.isNotBlank()) "$author • LIVE (Paused)" else "LIVE • Paused"
-            author.isNotBlank() && isPlaying -> "$author • Playing in background"
-            author.isNotBlank() -> "$author • Paused"
+            author.isNotBlank() -> author
             isPlaying -> "Playing in background • $brandLabel"
             else -> "Paused • $brandLabel"
         }
@@ -439,10 +499,22 @@ open class MediaPlaybackService : Service() {
             .setContentIntent(contentPendingIntent)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(android.R.drawable.ic_media_previous, "Previous", previousPendingIntent)
             .addAction(playPauseIcon, playPauseLabel, togglePendingIntent)
+            .addAction(android.R.drawable.ic_media_next, "Next", nextPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
+
+        ensureMediaSession()
+        mediaSession?.sessionToken?.let { token ->
+            builder.setStyle(
+                MediaNotificationCompat.MediaStyle()
+                    .setMediaSession(token)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+        }
 
         val safeArtwork = artwork?.takeIf { !it.isRecycled }
         if (safeArtwork != null) {
@@ -476,7 +548,9 @@ open class MediaPlaybackService : Service() {
         private const val NOTIFICATION_ID = 4201
 
         const val ACTION_START_OR_UPDATE = "com.example.browser.action.START_OR_UPDATE_MEDIA"
+        const val ACTION_PREVIOUS = "com.example.browser.action.SKIP_PREVIOUS"
         const val ACTION_TOGGLE_PLAY_PAUSE = "com.example.browser.action.TOGGLE_PLAY_PAUSE"
+        const val ACTION_NEXT = "com.example.browser.action.SKIP_NEXT"
         const val ACTION_STOP_SERVICE = "com.example.browser.action.STOP_MEDIA_SERVICE"
 
         private const val EXTRA_TAB_ID = "extra_tab_id"
@@ -497,6 +571,18 @@ open class MediaPlaybackService : Service() {
 
         @Volatile
         var onTogglePlayPauseCallback: ((tabId: String) -> Unit)? = null
+
+        @Volatile
+        var onPlayCallback: ((tabId: String) -> Unit)? = null
+
+        @Volatile
+        var onPauseCallback: ((tabId: String) -> Unit)? = null
+
+        @Volatile
+        var onSkipPreviousCallback: ((tabId: String) -> Unit)? = null
+
+        @Volatile
+        var onSkipNextCallback: ((tabId: String) -> Unit)? = null
 
         @Volatile
         var onStopMediaCallback: ((tabId: String) -> Unit)? = null

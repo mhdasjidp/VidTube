@@ -328,6 +328,7 @@ fun VideosHubScreen(
     var isShuffleEnabled by remember { mutableStateOf(false) }
     var playNextQueue by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var playedVideoIdsInSession by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sessionHistoryStack by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var relatedVideosJob by remember { mutableStateOf<Job?>(null) }
     var extractionJob by remember { mutableStateOf<Job?>(null) }
 
@@ -410,6 +411,7 @@ fun VideosHubScreen(
         isMusicSession = false
         playNextQueue = emptyList()
         playedVideoIdsInSession = emptySet()
+        sessionHistoryStack = emptyList()
         coroutineScope.launch {
             if (!isWatchSheetExpanded) {
                 miniDismissFraction.animateTo(
@@ -1136,8 +1138,18 @@ fun VideosHubScreen(
         item: VideoFeedItem,
         audioOnly: Boolean = false,
         preserveMusicSession: Boolean = false,
-        preserveMiniState: Boolean = false
+        preserveMiniState: Boolean = false,
+        recordPreviousInHistory: Boolean = true
     ) {
+        val outgoingWatchItem = activeWatchItem
+        if (recordPreviousInHistory &&
+            outgoingWatchItem != null &&
+            outgoingWatchItem.videoId.isNotBlank() &&
+            outgoingWatchItem.videoId != item.videoId
+        ) {
+            sessionHistoryStack = (sessionHistoryStack.filterNot { it.videoId == outgoingWatchItem.videoId } + outgoingWatchItem)
+                .takeLast(50)
+        }
         val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
         val desiredOverrideQuality = when {
             audioOnly -> YouTubeQualityOption.AUDIO_ONLY
@@ -1271,7 +1283,37 @@ fun VideosHubScreen(
     val currentIsShuffleEnabledForQueue by rememberUpdatedState(isShuffleEnabled)
     val currentPlayNextQueue by rememberUpdatedState(playNextQueue)
     val currentPlayedIdsForQueue by rememberUpdatedState(playedVideoIdsInSession)
+    val currentSessionHistoryForQueue by rememberUpdatedState(sessionHistoryStack)
     val currentIsPlayerAudioOnlyForQueue by rememberUpdatedState(isPlayerAudioOnly)
+
+    fun playPreviousOrRestart(): Boolean {
+        val playerSnapshot = NativeYouTubePlayerEngine.state.value
+        if (playerSnapshot.stream == null) return false
+        if (playerSnapshot.isLive) {
+            NativeYouTubePlayerEngine.seekToMs(0L)
+            return true
+        }
+        val currentPosMs = NativeYouTubePlayerEngine.progressState.value.positionMs
+        if (currentPosMs > 3_000L) {
+            NativeYouTubePlayerEngine.seekToMs(0L)
+            return true
+        }
+        val history = currentSessionHistoryForQueue
+        val previousItem = history.lastOrNull()
+        if (previousItem != null) {
+            sessionHistoryStack = history.dropLast(1)
+            startNativeVideoPlayback(
+                item = previousItem,
+                audioOnly = currentIsPlayerAudioOnlyForQueue,
+                preserveMusicSession = true,
+                preserveMiniState = true,
+                recordPreviousInHistory = false
+            )
+            return true
+        }
+        NativeYouTubePlayerEngine.seekToMs(0L)
+        return true
+    }
 
     fun advancePlaybackQueue(isManualNext: Boolean): Boolean {
         val playerSnapshot = NativeYouTubePlayerEngine.state.value
@@ -1362,9 +1404,17 @@ fun VideosHubScreen(
         MainActivity.onPipNextVideoRequested = {
             advancePlaybackQueue(isManualNext = true)
         }
+        com.example.MediaPlaybackService.onSkipNextCallback = { _ ->
+            advancePlaybackQueue(isManualNext = true)
+        }
+        com.example.MediaPlaybackService.onSkipPreviousCallback = { _ ->
+            playPreviousOrRestart()
+        }
         onDispose {
             NativeYouTubePlayerEngine.onVideoEndedListener = null
             MainActivity.onPipNextVideoRequested = null
+            com.example.MediaPlaybackService.onSkipNextCallback = null
+            com.example.MediaPlaybackService.onSkipPreviousCallback = null
             MainActivity.updatePipPlaybackContext(
                 isMinimizedToMiniPlayer = false,
                 isAudioOnlyMusicSession = false
