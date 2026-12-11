@@ -1,9 +1,8 @@
 {
-  "versionCode": 96,
-  "versionName": "1.0.96",
-  "publishedAt": "2026-12-11T00:38:47Z",
+  "versionCode": 98,
+  "versionName": "1.0.98",
+  "publishedAt": "2026-12-11T00:42:42Z",
   "changelog": [
-    "Fixed scrolling flicker, jumping, and stutters across phones and tablets by clipping WebView bounds and isolating playback state",
-    "Stabilized infinite-scroll pagination, gesture handling, and downsampled thumbnail caching for smooth multi-column scrolling"
+    "Fixed embed-restricted videos falling back to the YouTube mobile webpage UI by enforcing clean full-viewport kiosk playback"
   ]
 }

@@ -1,2 +1,1 @@
-- Fixed scrolling flicker, jumping, and stutters across phones and tablets by clipping WebView bounds and isolating playback state
-- Stabilized infinite-scroll pagination, gesture handling, and downsampled thumbnail caching for smooth multi-column scrolling
+- Fixed embed-restricted videos falling back to the YouTube mobile webpage UI by enforcing clean full-viewport kiosk playback

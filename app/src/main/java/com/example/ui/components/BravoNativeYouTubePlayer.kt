@@ -528,30 +528,8 @@ object NativeYouTubePlayerEngine {
                 try { document.documentElement.classList.add('vidtube-cc-off'); } catch (_) {}
             }
 
-            if (!window.__bravoDirectWatchIsolated) {
-                window.__bravoDirectWatchIsolated = true;
-                var style = document.createElement('style');
-                style.id = 'bravo-direct-watch-isolation';
-                style.textContent =
-                    'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #0B0E14 !important; } ' +
-                    'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { display: none !important; visibility: hidden !important; opacity: 0 !important; } ' +
-                    'ytm-mobile-topbar-renderer, ytm-pivot-bar-renderer, ytm-slim-video-metadata-section-renderer, ' +
-                    'ytm-item-section-renderer, ytm-comment-section-renderer, ytm-single-column-watch-next-results-renderer > *:not(.player-container):not(#player-container-id), ' +
-                    'ytm-reel-shelf-renderer, ytm-reel-player-overlay-renderer, ytm-shorts-player-controls, .reel-player-overlay-main-content, .shorts-player-overlay, ' +
-                    '.related-chips-slot-wrapper, #header-bar, .watch-below-the-player, ytm-companion-ad-renderer, ytm-promoted-sparkles-web-renderer, ' +
-                    '.player-controls-content, #player-control-overlay, .ytp-chrome-top, .ytp-chrome-bottom, .ytp-pause-overlay, .ytp-Watermark, .ytp-error, ytm-player-error-message-renderer { ' +
-                    'display: none !important; visibility: hidden !important; height: 0 !important; pointer-events: none !important; } ' +
-                    '.ytp-unmute, .ytp-unmute-icon, .ytp-unmute-inner, .ytm-unmute-button, button[class*="unmute"], button[aria-label*="Unmute" i] { ' +
-                    'display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; } ' +
-                    '#player, #player-container-id, .player-container, #movie_player, .html5-video-player, .html5-video-container, iframe { ' +
-                    'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                    'margin: 0 !important; padding: 0 !important; transform: none !important; background: transparent !important; opacity: 1 !important; visibility: visible !important; } ' +
-                    'video, video.html5-main-video { ' +
-                    'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
-                    'margin: auto !important; transform: none !important; object-fit: contain !important; background: transparent !important; display: block !important; visibility: visible !important; opacity: 1 !important; }';
-                (document.head || document.documentElement).appendChild(style);
+            if (typeof window.__vidtubeApplyKioskCss === 'function') {
+                window.__vidtubeApplyKioskCss();
             }
 
             function detectAndReportDirectLiveStatus(v) {
@@ -1112,6 +1090,128 @@ object NativeYouTubePlayerEngine {
         })();
     """
 
+    /**
+     * Persistent, idempotent full-viewport Kiosk CSS/JS injector for `m.youtube.com/watch` fallback.
+     * - Strictly scoped to `m.youtube.com/watch` (never touches `youtube-nocookie.com/embed`).
+     * - Maintains a single `<style id="vidtube-kiosk-css">` hiding YouTube's mobile header, banners,
+     *   below-player white title/metadata/comments/related lists, and built-in mobile player HUD overlays
+     *   (unless the user explicitly activated Web Player controls).
+     * - Pins `#player-container-id` to `100vw x 100vh` (`z-index: 9999`) and sizes `#movie_player`,
+     *   `.html5-video-player`, and `video.html5-main-video` to `100%` with `object-fit: contain`
+     *   without ever setting `display: none`, `visibility: hidden`, or opaque `background: #000`
+     *   on inner `<video>` wrappers that could mask Chromium's hardware video plane.
+     * - Re-asserts `<style id="vidtube-kiosk-css">` once on `yt-navigate-finish` for SPA navigations.
+     */
+    private const val MOBILE_WATCH_KIOSK_CSS_SCRIPT = """
+        (function() {
+            function isMobileWatchUrl() {
+                try {
+                    return /(^|\.)m\.youtube\.com$/i.test(location.hostname) && /^\/watch/i.test(location.pathname);
+                } catch (_) {
+                    return false;
+                }
+            }
+
+            function buildKioskCss() {
+                var hideBuiltInControls = window.__vidtubeWebPlayerMode !== true;
+                var css =
+                    'html, body, ytm-app { ' +
+                    'overflow: hidden !important; margin: 0 !important; padding: 0 !important; ' +
+                    'width: 100vw !important; height: 100vh !important; background: #000 !important; } ' +
+                    'html.vidtube-cc-off .ytp-caption-window-container, html.vidtube-cc-off .caption-window { ' +
+                    'display: none !important; visibility: hidden !important; opacity: 0 !important; } ' +
+                    'ytm-mobile-topbar-renderer, .mobile-topbar-header, .mobile-topbar-header-background, ' +
+                    'header, ytm-pivot-bar-renderer, ytm-promoted-sparkles-web-renderer, ' +
+                    'ytm-app-banner-renderer, .ytm-autonav-bar { ' +
+                    'display: none !important; } ' +
+                    'ytm-watch-metadata, ytm-slim-video-metadata-section-renderer, ytm-item-section-renderer, ' +
+                    'ytm-single-column-watch-next-results-renderer, ytm-watch-next-secondary-results-renderer, ' +
+                    'ytm-engagement-panel-section-list-renderer, #below, ytm-mealbar-promo-renderer, ' +
+                    'tp-yt-paper-dialog, ytm-comment-section-renderer, ytm-companion-ad-renderer, ' +
+                    '.related-chips-slot-wrapper, #header-bar, .watch-below-the-player { ' +
+                    'display: none !important; } ' +
+                    '.ytp-unmute, .ytp-unmute-icon, .ytp-unmute-inner, .ytm-unmute-button, ' +
+                    'button[class*="unmute"], button[aria-label*="Unmute" i], .ytp-error, ytm-player-error-message-renderer { ' +
+                    'display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; } ' +
+                    '#player-container-id { ' +
+                    'position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                    'width: 100vw !important; height: 100vh !important; max-height: 100vh !important; ' +
+                    'margin: 0 !important; padding: 0 !important; z-index: 9999 !important; } ' +
+                    '#movie_player, .html5-video-player, video.html5-main-video { ' +
+                    'width: 100% !important; height: 100% !important; object-fit: contain !important; background: transparent !important; } ' +
+                    '.html5-video-container { width: 100% !important; height: 100% !important; background: transparent !important; } ';
+                if (hideBuiltInControls) {
+                    css +=
+                        '.player-controls-overlay, .player-controls-content, #player-control-overlay, ' +
+                        '.ytp-chrome-top, .ytp-chrome-bottom, .ytp-watermark, .ytp-Watermark, ' +
+                        '.ytp-youtube-button, .ytp-pause-overlay { ' +
+                        'display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; } ';
+                }
+                return css;
+            }
+
+            function ensureVidTubeKioskCss() {
+                try {
+                    if (!isMobileWatchUrl()) return;
+                    var host = document.head || document.documentElement;
+                    if (!host) return;
+                    var existing = document.getElementById('vidtube-kiosk-css');
+                    var cssText = buildKioskCss();
+                    if (existing) {
+                        if (existing.textContent !== cssText) {
+                            existing.textContent = cssText;
+                        }
+                        if (!existing.parentNode) {
+                            host.appendChild(existing);
+                        }
+                        return;
+                    }
+                    var style = document.createElement('style');
+                    style.id = 'vidtube-kiosk-css';
+                    style.type = 'text/css';
+                    style.textContent = cssText;
+                    host.appendChild(style);
+                } catch (_) {}
+            }
+
+            window.__vidtubeApplyKioskCss = ensureVidTubeKioskCss;
+            ensureVidTubeKioskCss();
+
+            if (!window.__vidtubeKioskNavBound) {
+                window.__vidtubeKioskNavBound = true;
+                try {
+                    window.addEventListener('yt-navigate-finish', function() {
+                        ensureVidTubeKioskCss();
+                    }, false);
+                } catch (_) {}
+                try {
+                    document.addEventListener('yt-navigate-finish', function() {
+                        ensureVidTubeKioskCss();
+                    }, false);
+                } catch (_) {}
+                try {
+                    if (document.readyState === 'loading') {
+                        document.addEventListener('DOMContentLoaded', function() {
+                            ensureVidTubeKioskCss();
+                        }, { once: true });
+                    }
+                } catch (_) {}
+            }
+        })();
+    """
+
+    private fun isMobileWatchFallbackUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("m.youtube.com/watch") ||
+            (isDirectWatchFallbackActive && lower.contains("youtube.com/watch"))
+    }
+
+    private fun injectMobileWatchKioskCss(view: WebView?, url: String?) {
+        val currentUrl = url.orEmpty()
+        if (!isMobileWatchFallbackUrl(currentUrl)) return
+        view?.evaluateJavascript(MOBILE_WATCH_KIOSK_CSS_SCRIPT, null)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun getOrCreatePlayerWebView(context: Context): BackgroundAwareWebView {
         ensurePrefsLoaded(context)
@@ -1171,6 +1271,13 @@ object NativeYouTubePlayerEngine {
                         this,
                         YouTubeAdShield.DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT,
                         setOf("*")
+                    )
+                }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        MOBILE_WATCH_KIOSK_CSS_SCRIPT,
+                        setOf("https://m.youtube.com")
                     )
                 }
             }
@@ -1257,6 +1364,9 @@ object NativeYouTubePlayerEngine {
                             null
                         )
                     }
+                    if (isMobileWatchFallbackUrl(currentUrl)) {
+                        injectMobileWatchKioskCss(view, currentUrl)
+                    }
                     if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
@@ -1268,6 +1378,14 @@ object NativeYouTubePlayerEngine {
                     }
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    val currentUrl = url.orEmpty()
+                    if (isMobileWatchFallbackUrl(currentUrl)) {
+                        injectMobileWatchKioskCss(view, currentUrl)
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     val currentUrl = url.orEmpty()
@@ -1275,6 +1393,9 @@ object NativeYouTubePlayerEngine {
                     val maxAudioFlag = s.maxAudioQualityEnabled
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
+                    if (isMobileWatchFallbackUrl(currentUrl)) {
+                        injectMobileWatchKioskCss(view, currentUrl)
+                    }
                     if (isDirectWatchFallbackActive && currentUrl.contains("youtube.com/watch")) {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
