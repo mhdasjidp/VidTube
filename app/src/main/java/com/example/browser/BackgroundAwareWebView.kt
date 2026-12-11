@@ -125,7 +125,7 @@ class BackgroundAwareWebView(
         val wakeRunnable = Runnable {
             runCatching {
                 pinImportantRendererPriority()
-                if (!isSpoofedVisibleAndFocused || actualWindowVisibility != View.VISIBLE || forceLayoutRefresh) {
+                if (!isSpoofedVisibleAndFocused || forceLayoutRefresh) {
                     isSpoofedVisibleAndFocused = true
                     super.onWindowVisibilityChanged(View.VISIBLE)
                     super.onVisibilityAggregated(true)
@@ -221,10 +221,12 @@ class BackgroundAwareWebView(
             if ((isPlayerSessionActive && !userExplicitlyPaused) ||
                 (isMediaPlaying && backgroundPlaybackEnabled)
             ) {
-                isSpoofedVisibleAndFocused = true
-                super.onWindowVisibilityChanged(View.VISIBLE)
-                super.onVisibilityAggregated(true)
-                super.onWindowFocusChanged(true)
+                if (!isSpoofedVisibleAndFocused) {
+                    isSpoofedVisibleAndFocused = true
+                    super.onWindowVisibilityChanged(View.VISIBLE)
+                    super.onVisibilityAggregated(true)
+                    super.onWindowFocusChanged(true)
+                }
             }
         } else {
             if (isPlayerSessionActive || actualWindowVisibility == View.VISIBLE) {
@@ -241,8 +243,11 @@ class BackgroundAwareWebView(
         val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
             (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
         if (keepVisible) {
+            val wasSpoofedVisible = isSpoofedVisibleAndFocused
             isSpoofedVisibleAndFocused = true
-            super.onVisibilityAggregated(true)
+            if (!wasSpoofedVisible || isVisible) {
+                super.onVisibilityAggregated(true)
+            }
         } else {
             isSpoofedVisibleAndFocused = isVisible
             super.onVisibilityAggregated(isVisible)
@@ -250,12 +255,16 @@ class BackgroundAwareWebView(
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
+        val previousActual = actualWindowVisibility
         actualWindowVisibility = visibility
         val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
             (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
         if (keepVisible) {
+            val wasSpoofedVisible = isSpoofedVisibleAndFocused
             isSpoofedVisibleAndFocused = true
-            super.onWindowVisibilityChanged(View.VISIBLE)
+            if (!wasSpoofedVisible || (visibility == View.VISIBLE && previousActual != View.VISIBLE)) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            }
         } else {
             isSpoofedVisibleAndFocused = (visibility == View.VISIBLE)
             super.onWindowVisibilityChanged(visibility)
@@ -266,8 +275,11 @@ class BackgroundAwareWebView(
         val keepFocused = (isPlayerSessionActive && !userExplicitlyPaused) ||
             (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
         if (keepFocused) {
+            val wasSpoofedFocused = isSpoofedVisibleAndFocused
             isSpoofedVisibleAndFocused = true
-            super.onWindowFocusChanged(true)
+            if (!wasSpoofedFocused) {
+                super.onWindowFocusChanged(true)
+            }
         } else {
             super.onWindowFocusChanged(hasWindowFocus)
         }

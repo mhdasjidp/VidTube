@@ -136,8 +136,7 @@ class MainActivity : FragmentActivity() {
     private val screenUnlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
-                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume()
+                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume(forceResize = true)
             }
         }
     }
@@ -601,7 +600,9 @@ class MainActivity : FragmentActivity() {
         }
         syncPipParams()
         NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
-        NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
+            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        }
     }
 
     override fun onStop() {
@@ -643,7 +644,9 @@ class MainActivity : FragmentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+            if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
+                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+            }
             if (NativeYouTubePlayerEngine.state.value.isFullscreen) {
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 val controller = WindowCompat.getInsetsController(window, window.decorView)

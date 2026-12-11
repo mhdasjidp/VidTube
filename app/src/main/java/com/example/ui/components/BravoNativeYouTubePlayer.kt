@@ -271,6 +271,8 @@ object NativeYouTubePlayerEngine {
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
     private const val BUFFERING_DEBOUNCE_MS = 300L
+    private const val FOREGROUND_QUALITY_RESTORE_DELAY_MS = 600L
+    private const val RESUME_SURFACE_RESIZE_DELAY_MS = 350L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var playerWebView: BackgroundAwareWebView? = null
@@ -288,6 +290,8 @@ object NativeYouTubePlayerEngine {
     private var savedForegroundMode: String? = null
     private var savedForegroundQuality: String? = null
     private var savedForegroundOption: YouTubeQualityOption? = null
+    private var pendingForegroundQualityRestoreRunnable: Runnable? = null
+    private var pendingResumeSurfaceResizeRunnable: Runnable? = null
     private var isTempSpeedBoostActive: Boolean = false
     private var savedRateBeforeTempBoost: Float? = null
     private var wasPlayingBeforePendingSwitch: Boolean = false
@@ -2122,6 +2126,27 @@ object NativeYouTubePlayerEngine {
                 }
             } catch (_) {}
 
+            if (!window.__vidtubeSilentQualityMsgBound) {
+                window.__vidtubeSilentQualityMsgBound = true;
+                window.addEventListener('message', function(ev) {
+                    try {
+                        var raw = ev && ev.data;
+                        var payload = (typeof raw === 'string') ? JSON.parse(raw) : raw;
+                        if (!payload || typeof payload !== 'object') return;
+                        if (payload.__vidtubeApplyQualityLock === true) {
+                            if (payload.allowSeekFlush === false || (typeof payload.silentRestoreMs === 'number' && payload.silentRestoreMs > 0)) {
+                                var windowMs = (typeof payload.silentRestoreMs === 'number' && payload.silentRestoreMs > 0)
+                                    ? payload.silentRestoreMs
+                                    : 4000;
+                                window.__vidtubeSilentQualityRestoreUntilMs = Date.now() + windowMs;
+                            } else if (payload.allowSeekFlush === true) {
+                                window.__vidtubeSilentQualityRestoreUntilMs = 0;
+                            }
+                        }
+                    } catch (_) {}
+                }, true);
+            }
+
             var origApplyInner = window.__vidtubeApplyInnerMoviePlayerQuality;
             window.__vidtubeApplyInnerMoviePlayerQuality = function(level, allowSeekFlush) {
                 var pref = String(level || window.__vidtubePreferredQuality || 'medium').trim();
@@ -2135,11 +2160,14 @@ object NativeYouTubePlayerEngine {
                         if (vd && vd.isLive === true) isLiveNow = true;
                     }
                 } catch (_) {}
+                var inSilentRestore = (typeof window.__vidtubeSilentQualityRestoreUntilMs === 'number' &&
+                    Date.now() < window.__vidtubeSilentQualityRestoreUntilMs);
+                var effectiveFlush = !!(allowSeekFlush && !isLiveNow && !inSilentRestore);
 
                 if (!isAuto) {
                     window.__bravoQualityMode = 'manual';
                     if (typeof origApplyInner === 'function') {
-                        return origApplyInner(pref, !!(allowSeekFlush && !isLiveNow));
+                        return origApplyInner(pref, effectiveFlush);
                     }
                     return;
                 }
@@ -2183,7 +2211,7 @@ object NativeYouTubePlayerEngine {
                     }
                 } catch (_) {}
 
-                if (allowSeekFlush && !isLiveNow) {
+                if (effectiveFlush) {
                     var v = document.querySelector('video');
                     var st = (typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
                     var isCurrentlyPlaying = (st === 1) || (v ? (!v.paused && !v.ended) : false);
@@ -3613,6 +3641,7 @@ object NativeYouTubePlayerEngine {
 
         currentLoadedVideoId = stream.videoId
         val safeVidJs = JSONObject.quote(stream.videoId)
+        cancelPendingForegroundQualityRestore()
         val activateDataSaverForLoad = shouldActivateBackgroundDataSaver(current)
         val targetYtLevel = if (activateDataSaverForLoad) {
             if (!isDataSaverStepDownActive) {
@@ -5339,9 +5368,11 @@ object NativeYouTubePlayerEngine {
                                             window.__vidtubeQualityEnforceCount = 0;
                                         }
                                         var resolvedTarget = resolveEffectiveYtQualityLevel(targetP, window.__vidtubePreferredQuality);
+                                        var inSilentRestore = (typeof window.__vidtubeSilentQualityRestoreUntilMs === 'number' &&
+                                            Date.now() < window.__vidtubeSilentQualityRestoreUntilMs);
                                         if (resolvedTarget !== 'default' && reportedLevel !== resolvedTarget && window.__vidtubeQualityEnforceCount < 2) {
                                             window.__vidtubeQualityEnforceCount += 1;
-                                            applyPreferredQualityToPlayer(targetP, window.__vidtubePreferredQuality, !window.__vidtubeIsLive, false);
+                                            applyPreferredQualityToPlayer(targetP, window.__vidtubePreferredQuality, !window.__vidtubeIsLive && !inSilentRestore, false);
                                         }
                                     }
                                     if (window.BravoPlayerBridge && reportedLevel) {
@@ -5467,6 +5498,7 @@ object NativeYouTubePlayerEngine {
         }
 
         // Respect explicit user quality selection without letting a prior data-saver snapshot overwrite it
+        cancelPendingForegroundQualityRestore()
         isDataSaverStepDownActive = false
         savedForegroundMode = null
         savedForegroundQuality = null
@@ -5498,6 +5530,7 @@ object NativeYouTubePlayerEngine {
             webView?.evaluateJavascript(
                 """
                 (function() {
+                    window.__vidtubeSilentQualityRestoreUntilMs = 0;
                     if (!window.__vidtubeUserPaused && !window.__bravoUserPaused) {
                         window.__bravoInternalAllowPause = false;
                         window.__vidtubeInternalSwitch = false;
@@ -5676,15 +5709,27 @@ object NativeYouTubePlayerEngine {
         reconcileBackgroundDataSaver()
     }
 
+    private fun cancelPendingForegroundQualityRestore() {
+        pendingForegroundQualityRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingForegroundQualityRestoreRunnable = null
+    }
+
+    private fun cancelPendingResumeSurfaceResize() {
+        pendingResumeSurfaceResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingResumeSurfaceResizeRunnable = null
+    }
+
     /**
      * Called by [com.example.MainActivity] on true background (`onStop()` when not in PiP and
      * not changing configurations) and foreground return (`onStart()` / `onResume()` / PiP).
-     * Never triggers 144p step-down while watching in Picture-in-Picture mode.
+     * Never triggers 144p step-down while watching in Picture-in-Picture mode, and defers
+     * foreground quality restore by 600ms so it never competes with Chromium re-attaching
+     * the hardware video surface during the app-open animation.
      */
     fun notifyTrueBackgroundStateChanged(inTrueBackground: Boolean) {
         if (isTrueBackgroundForDataSaver == inTrueBackground) return
         isTrueBackgroundForDataSaver = inTrueBackground
-        reconcileBackgroundDataSaver()
+        reconcileBackgroundDataSaver(deferForegroundRestore = !inTrueBackground)
     }
 
     private fun shouldActivateBackgroundDataSaver(
@@ -5717,9 +5762,36 @@ object NativeYouTubePlayerEngine {
         }
     }
 
-    private fun reconcileBackgroundDataSaver() {
+    private fun executeDeferredForegroundQualityRestore() {
+        pendingForegroundQualityRestoreRunnable = null
+        val current = _state.value
+        if (current.stream == null) return
+        if (shouldActivateBackgroundDataSaver(current)) return
+        if (!isDataSaverStepDownActive && !current.isBackgroundDataSaverActive) return
+
+        val restoreMode = savedForegroundMode
+            ?: if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
+        val restoreQuality = savedForegroundQuality
+            ?: mapOptionToYtQuality(savedForegroundOption ?: current.selectedQuality)
+        isDataSaverStepDownActive = false
+        savedForegroundMode = null
+        savedForegroundQuality = null
+        savedForegroundOption = null
+        _state.value = current.copy(
+            isBackgroundDataSaverActive = false,
+            resolvedQualityBadge = computeForegroundQualityBadge(current)
+        )
+        restoreForegroundQualityInWebView(
+            restoreMode = restoreMode,
+            restoreQuality = restoreQuality,
+            flushBuffer = false
+        )
+    }
+
+    private fun reconcileBackgroundDataSaver(deferForegroundRestore: Boolean = false) {
         val current = _state.value
         if (current.stream == null) {
+            cancelPendingForegroundQualityRestore()
             if (isDataSaverStepDownActive || current.isBackgroundDataSaverActive) {
                 isDataSaverStepDownActive = false
                 savedForegroundMode = null
@@ -5734,6 +5806,7 @@ object NativeYouTubePlayerEngine {
 
         val shouldStepDown = shouldActivateBackgroundDataSaver(current)
         if (shouldStepDown) {
+            cancelPendingForegroundQualityRestore()
             if (!isDataSaverStepDownActive) {
                 savedForegroundOption = current.selectedQuality
                 savedForegroundMode = if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
@@ -5747,19 +5820,16 @@ object NativeYouTubePlayerEngine {
                 _state.value = current.copy(isBackgroundDataSaverActive = true)
             }
         } else if (isDataSaverStepDownActive || current.isBackgroundDataSaverActive) {
-            val restoreMode = savedForegroundMode
-                ?: if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
-            val restoreQuality = savedForegroundQuality
-                ?: mapOptionToYtQuality(savedForegroundOption ?: current.selectedQuality)
-            isDataSaverStepDownActive = false
-            savedForegroundMode = null
-            savedForegroundQuality = null
-            savedForegroundOption = null
-            _state.value = current.copy(
-                isBackgroundDataSaverActive = false,
-                resolvedQualityBadge = computeForegroundQualityBadge(current)
-            )
-            restoreForegroundQualityInWebView(restoreMode, restoreQuality)
+            cancelPendingForegroundQualityRestore()
+            if (deferForegroundRestore) {
+                val restoreRunnable = Runnable {
+                    executeDeferredForegroundQualityRestore()
+                }
+                pendingForegroundQualityRestoreRunnable = restoreRunnable
+                mainHandler.postDelayed(restoreRunnable, FOREGROUND_QUALITY_RESTORE_DELAY_MS)
+            } else {
+                executeDeferredForegroundQualityRestore()
+            }
         }
     }
 
@@ -5776,6 +5846,7 @@ object NativeYouTubePlayerEngine {
             """
             (function() {
                 try {
+                    window.__vidtubeSilentQualityRestoreUntilMs = Date.now() + 4000;
                     window.__bravoQualityMode = 'manual';
                     window.__vidtubePreferredQuality = 'tiny';
                     window.__bravoPreferredQuality = 'tiny';
@@ -5787,7 +5858,8 @@ object NativeYouTubePlayerEngine {
                             __vidtubeApplyQualityLock: true,
                             level: 'tiny',
                             allowSeekFlush: false,
-                            resetEnforceCount: false
+                            resetEnforceCount: false,
+                            silentRestoreMs: 4000
                         });
                         for (var i = 0; i < frames.length; i++) {
                             if (frames[i] && frames[i].contentWindow) {
@@ -5813,9 +5885,14 @@ object NativeYouTubePlayerEngine {
 
     /**
      * Restores the snapshotted foreground quality (`auto` full range unlock or `manual` target)
-     * in both embed IFrame and `#movie_player` kiosk modes without clobbering user pause state.
+     * in both embed IFrame and `#movie_player` kiosk modes WITHOUT calling `seekTo(...)` when
+     * `flushBuffer == false` and without clobbering user pause state.
      */
-    private fun restoreForegroundQualityInWebView(restoreMode: String?, restoreQuality: String) {
+    private fun restoreForegroundQualityInWebView(
+        restoreMode: String?,
+        restoreQuality: String,
+        flushBuffer: Boolean = false
+    ) {
         val webView = playerWebView ?: return
         if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
         if (currentLoadedVideoId.isBlank()) return
@@ -5824,12 +5901,15 @@ object NativeYouTubePlayerEngine {
             restoreQuality.equals("auto", ignoreCase = true)
         val targetLevel = if (isAuto) "default" else restoreQuality
         val quotedTarget = JSONObject.quote(targetLevel)
+        val silentWindowMs = if (flushBuffer) 0 else 4000
         webView.evaluateJavascript(
             """
             (function() {
                 try {
                     var isAuto = $isAuto;
                     var targetQ = $quotedTarget;
+                    var flushBuf = $flushBuffer;
+                    window.__vidtubeSilentQualityRestoreUntilMs = flushBuf ? 0 : (Date.now() + $silentWindowMs);
                     window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
                     window.__vidtubePreferredQuality = targetQ;
                     window.__bravoPreferredQuality = targetQ;
@@ -5842,8 +5922,9 @@ object NativeYouTubePlayerEngine {
                         var msg = JSON.stringify({
                             __vidtubeApplyQualityLock: true,
                             level: targetQ,
-                            allowSeekFlush: false,
-                            resetEnforceCount: true
+                            allowSeekFlush: flushBuf,
+                            resetEnforceCount: false,
+                            silentRestoreMs: $silentWindowMs
                         });
                         for (var i = 0; i < frames.length; i++) {
                             if (frames[i] && frames[i].contentWindow) {
@@ -6179,6 +6260,7 @@ object NativeYouTubePlayerEngine {
         webView.backgroundPlaybackEnabled = allowBackgroundPlayback
         webView.notifyAppBackgrounded(inBackground)
         if (inBackground && allowBackgroundPlayback && (webView.isPlayerSessionActive || isActivelyPlaying())) {
+            cancelPendingResumeSurfaceResize()
             if (!webView.userExplicitlyPaused) {
                 webView.ensureAwakeAndVisible(forceLayoutRefresh = false)
                 if (_state.value.isPlaying) {
@@ -6186,26 +6268,36 @@ object NativeYouTubePlayerEngine {
                 }
             }
         } else if (!inBackground) {
-            recoverVideoSurfaceOnResume()
+            recoverVideoSurfaceOnResume(forceResize = false)
         }
     }
 
     /**
-     * Idempotently ensures [playerWebView] is awake and refreshes video surface layout on `ON_RESUME`
-     * without jolting an already-playing audio buffer or force-stealing AudioFocus.
+     * Idempotently ensures [playerWebView] stays awake on `ON_RESUME` without jolting an
+     * already-playing audio buffer, without calling `onResume()`/`loadUrl()`/`reload()`, and
+     * without firing synchronous JS `resize` events during app-open transitions.
      */
-    fun recoverVideoSurfaceOnResume() {
+    fun recoverVideoSurfaceOnResume(forceResize: Boolean = false) {
         isHostInBackground = false
         val webView = playerWebView ?: return
-        if (_state.value.stream == null && !_state.value.isExtracting && !webView.isPlayerSessionActive) return
+        val current = _state.value
+        if (current.stream == null && !current.isExtracting && !webView.isPlayerSessionActive) return
 
         webView.ensureAwakeAndVisible(forceLayoutRefresh = false)
-        if (isTransitioningFullscreen) return
+        if (isTransitioningFullscreen || !forceResize || current.isAudioOnlyMode) return
 
-        webView.evaluateJavascript(
-            "if (window.bravoRecoverVideoSurface) window.bravoRecoverVideoSurface();",
-            null
-        )
+        cancelPendingResumeSurfaceResize()
+        val resizeRunnable = Runnable {
+            pendingResumeSurfaceResizeRunnable = null
+            val activeWebView = playerWebView ?: return@Runnable
+            if (isHostInBackground || isTransitioningFullscreen || _state.value.isAudioOnlyMode) return@Runnable
+            activeWebView.evaluateJavascript(
+                "if (window.bravoRecoverVideoSurface) window.bravoRecoverVideoSurface();",
+                null
+            )
+        }
+        pendingResumeSurfaceResizeRunnable = resizeRunnable
+        mainHandler.postDelayed(resizeRunnable, RESUME_SURFACE_RESIZE_DELAY_MS)
     }
 
     /**
@@ -6218,6 +6310,8 @@ object NativeYouTubePlayerEngine {
         if (tabId != null && current.activeTabId != null && current.activeTabId != tabId) {
             return
         }
+        cancelPendingForegroundQualityRestore()
+        cancelPendingResumeSurfaceResize()
         flushWatchProgress(force = true)
         pendingStartSecondsForRequest = 0
         pendingKioskSeekSeconds = 0

@@ -331,6 +331,8 @@ fun VideosHubScreen(
     var sessionHistoryStack by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var relatedVideosJob by remember { mutableStateOf<Job?>(null) }
     var extractionJob by remember { mutableStateOf<Job?>(null) }
+    var musicAvatarResolutionJob by remember { mutableStateOf<Job?>(null) }
+    var musicUpNextAvatarResolutionJob by remember { mutableStateOf<Job?>(null) }
 
     fun enqueuePlayNext(item: VideoFeedItem) {
         if (item.videoId.isBlank()) return
@@ -405,6 +407,7 @@ fun VideosHubScreen(
     fun dismissActivePlayerAnimated(afterClose: (() -> Unit)? = null) {
         extractionJob?.cancel()
         relatedVideosJob?.cancel()
+        musicUpNextAvatarResolutionJob?.cancel()
         commentsJob?.cancel()
         commentsPaginationJob?.cancel()
         isCommentsPanelOpen = false
@@ -528,11 +531,95 @@ fun VideosHubScreen(
         }
     }
 
+    fun patchItemsWithResolvedMusicAvatars(
+        source: List<VideoFeedItem>,
+        wave: List<YouTubeFeedRepository.ResolvedChannelAvatar>
+    ): List<VideoFeedItem> {
+        if (source.isEmpty() || wave.isEmpty()) return source
+        val byVideoId = HashMap<String, String>(wave.size)
+        wave.forEach { entry ->
+            if (entry.videoId.isNotBlank() && entry.avatarUrl.isNotBlank()) {
+                byVideoId[entry.videoId] = entry.avatarUrl
+            }
+        }
+        var changed = false
+        val updated = source.map { item ->
+            if (item.channelAvatarUrl.isNotBlank()) {
+                item
+            } else {
+                val resolved = YouTubeFeedRepository.getCachedChannelAvatarUrl(
+                    channelId = item.channelId,
+                    channelName = item.channelName
+                ).ifBlank { byVideoId[item.videoId].orEmpty() }
+                if (resolved.isNotBlank()) {
+                    changed = true
+                    item.copy(channelAvatarUrl = resolved)
+                } else {
+                    item
+                }
+            }
+        }
+        return if (changed) updated else source
+    }
+
+    fun applyResolvedMusicAvatarsWave(
+        wave: List<YouTubeFeedRepository.ResolvedChannelAvatar>,
+        expectedFeedKey: String? = null
+    ) {
+        if (wave.isEmpty()) return
+        if (expectedFeedKey == null || loadedFeedKey == expectedFeedKey) {
+            val patchedFeed = patchItemsWithResolvedMusicAvatars(feedItems, wave)
+            if (patchedFeed !== feedItems) {
+                feedItems = patchedFeed
+            }
+        }
+        val patchedRelated = patchItemsWithResolvedMusicAvatars(relatedVideos, wave)
+        if (patchedRelated !== relatedVideos) {
+            relatedVideos = patchedRelated
+        }
+        val patchedQueue = patchItemsWithResolvedMusicAvatars(playNextQueue, wave)
+        if (patchedQueue !== playNextQueue) {
+            playNextQueue = patchedQueue
+        }
+        activeWatchItem?.let { current ->
+            if (current.channelAvatarUrl.isBlank()) {
+                val resolved = YouTubeFeedRepository.getCachedChannelAvatarUrl(
+                    channelId = current.channelId,
+                    channelName = current.channelName
+                ).ifBlank {
+                    wave.firstOrNull { it.videoId == current.videoId }?.avatarUrl.orEmpty()
+                }
+                if (resolved.isNotBlank()) {
+                    activeWatchItem = current.copy(channelAvatarUrl = resolved)
+                }
+            }
+        }
+    }
+
+    fun launchMusicFeedAvatarResolution(
+        expectedFeedKey: String,
+        itemsToResolve: List<VideoFeedItem>,
+        cancelPrevious: Boolean
+    ) {
+        if (itemsToResolve.none { it.channelAvatarUrl.isBlank() }) return
+        if (cancelPrevious) {
+            musicAvatarResolutionJob?.cancel()
+        }
+        musicAvatarResolutionJob = coroutineScope.launch {
+            YouTubeFeedRepository.resolveMissingMusicAvatars(itemsToResolve) { wave ->
+                coroutineScope.launch(Dispatchers.Main.immediate) {
+                    applyResolvedMusicAvatarsWave(wave = wave, expectedFeedKey = expectedFeedKey)
+                }
+            }
+        }
+    }
+
     fun loadUpNextForActiveVideo(
         item: VideoFeedItem,
         musicSession: Boolean
     ) {
         relatedVideosJob?.cancel()
+        musicUpNextAvatarResolutionJob?.cancel()
         relatedVideosJob = coroutineScope.launch {
             isLoadingRelated = true
             val resolvedRelated = if (musicSession) {
@@ -566,6 +653,23 @@ fun VideosHubScreen(
                 if (musicSession) resolvedRelated else resolvedRelated.ifEmpty { feedItems }
             )
             isLoadingRelated = false
+            if (musicSession) {
+                val toResolve = buildList {
+                    if (item.channelAvatarUrl.isBlank()) add(item)
+                    addAll(resolvedRelated.filter { it.channelAvatarUrl.isBlank() })
+                }
+                if (toResolve.isNotEmpty()) {
+                    musicUpNextAvatarResolutionJob = coroutineScope.launch {
+                        YouTubeFeedRepository.resolveMissingMusicAvatars(toResolve) { wave ->
+                            coroutineScope.launch(Dispatchers.Main.immediate) {
+                                if (activeWatchItem?.videoId == item.videoId && isMusicSession) {
+                                    applyResolvedMusicAvatarsWave(wave = wave)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -731,6 +835,12 @@ fun VideosHubScreen(
                     }
                     if (dedupedItems.isEmpty()) {
                         feedError = "No songs found for this mood right now."
+                    } else {
+                        launchMusicFeedAvatarResolution(
+                            expectedFeedKey = targetFeedKey,
+                            itemsToResolve = dedupedItems,
+                            cancelPrevious = true
+                        )
                     }
                 }.onFailure {
                     if (feedItems.isEmpty()) {
@@ -864,6 +974,13 @@ fun VideosHubScreen(
                     feedItems = mergedItems
                     if (relatedVideos.isEmpty() && !isMusicSession) {
                         NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
+                    }
+                    if (selectedCategory == VideoFeedCategory.MUSIC) {
+                        launchMusicFeedAvatarResolution(
+                            expectedFeedKey = expectedFeedKey,
+                            itemsToResolve = page.items,
+                            cancelPrevious = false
+                        )
                     }
                 }
                 continuationToken = page.continuationToken
@@ -1789,6 +1906,7 @@ fun VideosHubScreen(
                                                 shareYouTubeVideo(context, item)
                                             },
                                             isGridCard = true,
+                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f
                                         )
                                     }
@@ -1888,6 +2006,7 @@ fun VideosHubScreen(
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
                                             },
+                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f
                                         )
                                     }
@@ -2731,6 +2850,7 @@ fun VidMateVideoCard(
     modifier: Modifier = Modifier,
     thumbnailCornerRadius: Dp = 16.dp,
     isGridCard: Boolean = false,
+    avatarSizeDp: Int = 38,
     onPlayNext: (() -> Unit)? = null,
     watchedProgress: Float = 0f
 ) {
@@ -2904,7 +3024,7 @@ fun VidMateVideoCard(
             ChannelAvatarBadge(
                 avatarUrl = item.channelAvatarUrl,
                 channelName = item.channelName,
-                sizeDp = 38
+                sizeDp = avatarSizeDp
             )
 
             Spacer(modifier = Modifier.width(11.dp))
@@ -3069,6 +3189,7 @@ private fun ChannelAvatarBadge(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val initial = channelName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
+    var isAvatarLoaded by remember(avatarUrl) { mutableStateOf(false) }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -3078,19 +3199,21 @@ private fun ChannelAvatarBadge(
             .background(colorScheme.surfaceVariant)
             .border(1.dp, colorScheme.outlineVariant, CircleShape)
     ) {
-        Text(
-            text = initial,
-            style = MaterialTheme.typography.labelLarge.copy(
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp
-            ),
-            color = colorScheme.primary
-        )
+        if (avatarUrl.isBlank() || !isAvatarLoaded) {
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp
+                ),
+                color = colorScheme.primary
+            )
+        }
         if (avatarUrl.isNotBlank()) {
             val avatarRequest = remember(avatarUrl) {
                 ImageRequest.Builder(context)
                     .data(avatarUrl)
-                    .size(128, 128)
+                    .size(96, 96)
                     .precision(Precision.INEXACT)
                     .crossfade(false)
                     .build()
@@ -3099,6 +3222,8 @@ private fun ChannelAvatarBadge(
                 model = avatarRequest,
                 contentDescription = channelName,
                 contentScale = ContentScale.Crop,
+                onSuccess = { isAvatarLoaded = true },
+                onError = { isAvatarLoaded = false },
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(CircleShape)

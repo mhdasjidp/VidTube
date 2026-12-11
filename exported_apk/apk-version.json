@@ -1,8 +1,8 @@
 {
-  "versionCode": 157,
-  "versionName": "1.0.157",
-  "publishedAt": "2026-12-11T12:06:34Z",
+  "versionCode": 163,
+  "versionName": "1.0.163",
+  "publishedAt": "2026-12-11T13:40:03Z",
   "changelog": [
-    "Fixed Play/Pause and 10s skip buttons staying stuck over the \"Background Audio Active\" status in Audio-Only mode"
+    "Fixed a ~0.5s audio stutter when reopening VidTube while background playback is active"
   ]
 }

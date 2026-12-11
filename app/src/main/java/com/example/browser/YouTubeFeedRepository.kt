@@ -3,7 +3,13 @@ package com.example.browser
 import android.webkit.CookieManager
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -132,7 +138,8 @@ data class VideoFeedItem(
     val durationText: String,
     val viewCountText: String,
     val publishedTimeText: String,
-    val isLive: Boolean = false
+    val isLive: Boolean = false,
+    val channelId: String = ""
 ) {
     val duration: String
         get() = durationText
@@ -292,11 +299,16 @@ object YouTubeFeedRepository {
     private val relatedCache = ConcurrentHashMap<String, List<VideoFeedItem>>()
     private val musicUpNextCache = ConcurrentHashMap<String, List<VideoItem>>()
     private val channelVideosCache = ConcurrentHashMap<String, CachedPage>()
+    private val channelAvatarCache = ConcurrentHashMap<String, String>()
+    private val channelAvatarNegativeCache = ConcurrentHashMap<String, Long>()
+    private val inFlightChannelAvatarRequests = ConcurrentHashMap<String, CompletableDeferred<String>>()
+    private val channelAvatarLookupSemaphore = Semaphore(4)
     @Volatile
     private var cachedSubscribedChannels: List<SubscribedChannel> = emptyList()
     @Volatile
     private var cachedSubscribedChannelsTimestampMs: Long = 0L
     private const val CACHE_TTL_MS = 8 * 60 * 1000L
+    private const val AVATAR_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000L
 
     private inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
         try {
@@ -312,6 +324,8 @@ object YouTubeFeedRepository {
         relatedCache.clear()
         musicUpNextCache.clear()
         channelVideosCache.clear()
+        channelAvatarCache.clear()
+        channelAvatarNegativeCache.clear()
         cachedSubscribedChannels = emptyList()
         cachedSubscribedChannelsTimestampMs = 0L
     }
@@ -3279,6 +3293,14 @@ object YouTubeFeedRepository {
                 ?: renderer.optJSONObject("longBylineText"),
             onLiveDetected = { isLive = true }
         )
+        val channelId = extractMusicChannelId(renderer)
+        val directAvatarUrl = extractMusicChannelAvatarUrl(renderer)
+        if (directAvatarUrl.isNotBlank()) {
+            cacheChannelAvatar(channelId, artistName, directAvatarUrl)
+        }
+        val resolvedAvatarUrl = directAvatarUrl.ifBlank {
+            getCachedChannelAvatarUrl(channelId, artistName)
+        }
 
         if (isLive) {
             durationText = ""
@@ -3288,12 +3310,13 @@ object YouTubeFeedRepository {
             videoId = directVideoId,
             title = title,
             channelName = artistName.ifBlank { "YouTube Music" },
-            channelAvatarUrl = "",
+            channelAvatarUrl = resolvedAvatarUrl,
             thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
             durationText = durationText,
             viewCountText = "",
             publishedTimeText = "",
-            isLive = isLive
+            isLive = isLive,
+            channelId = channelId
         )
     }
 
@@ -3382,8 +3405,9 @@ object YouTubeFeedRepository {
                         }
                     }
 
-                    // 2. Playable list songs (musicResponsiveListItemRenderer)
+                    // 2. Playable list songs (musicResponsiveListItemRenderer) or artist/channel rows
                     node.optJSONObject("musicResponsiveListItemRenderer")?.let { itemJson ->
+                        harvestMusicArtistOrChannelAvatar(itemJson)
                         if (collected.size < 90) {
                             parseMusicResponsiveListItem(itemJson)?.let { song ->
                                 collected.putIfAbsent(song.videoId, song)
@@ -3391,8 +3415,9 @@ object YouTubeFeedRepository {
                         }
                     }
 
-                    // 3. Playable two-row song cards (musicTwoRowItemRenderer)
+                    // 3. Playable two-row song cards (musicTwoRowItemRenderer) or artist/channel rows
                     node.optJSONObject("musicTwoRowItemRenderer")?.let { cardJson ->
+                        harvestMusicArtistOrChannelAvatar(cardJson)
                         if (collected.size < 90) {
                             parseMusicTwoRowItem(cardJson)?.let { song ->
                                 collected.putIfAbsent(song.videoId, song)
@@ -3440,8 +3465,16 @@ object YouTubeFeedRepository {
         }
 
         walk(root, 0)
+        val enrichedItems = collected.values.map { song ->
+            if (song.channelAvatarUrl.isNotBlank()) {
+                song
+            } else {
+                val cached = getCachedChannelAvatarUrl(song.channelId, song.channelName)
+                if (cached.isNotBlank()) song.copy(channelAvatarUrl = cached) else song
+            }
+        }
         return MusicSongsPage(
-            items = collected.values.toList(),
+            items = enrichedItems,
             moodChips = moodChips,
             continuationToken = continuationToken
         )
@@ -3591,16 +3624,26 @@ object YouTubeFeedRepository {
             durationText = ""
         }
 
+        val channelId = extractMusicChannelId(renderer)
+        val directAvatarUrl = extractMusicChannelAvatarUrl(renderer)
+        if (directAvatarUrl.isNotBlank()) {
+            cacheChannelAvatar(channelId, artistName, directAvatarUrl)
+        }
+        val resolvedAvatarUrl = directAvatarUrl.ifBlank {
+            getCachedChannelAvatarUrl(channelId, artistName)
+        }
+
         return VideoItem(
             videoId = directVideoId,
             title = title,
             channelName = artistName.ifBlank { "YouTube Music" },
-            channelAvatarUrl = "",
+            channelAvatarUrl = resolvedAvatarUrl,
             thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
             durationText = durationText,
             viewCountText = viewCountText,
             publishedTimeText = "",
-            isLive = isLive
+            isLive = isLive,
+            channelId = channelId
         )
     }
 
@@ -3734,16 +3777,26 @@ object YouTubeFeedRepository {
             durationText = ""
         }
 
+        val channelId = extractMusicChannelId(renderer)
+        val directAvatarUrl = extractMusicChannelAvatarUrl(renderer)
+        if (directAvatarUrl.isNotBlank()) {
+            cacheChannelAvatar(channelId, artistName, directAvatarUrl)
+        }
+        val resolvedAvatarUrl = directAvatarUrl.ifBlank {
+            getCachedChannelAvatarUrl(channelId, artistName)
+        }
+
         return VideoItem(
             videoId = directVideoId,
             title = title,
             channelName = artistName.ifBlank { "YouTube Music" },
-            channelAvatarUrl = "",
+            channelAvatarUrl = resolvedAvatarUrl,
             thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
             durationText = durationText,
             viewCountText = viewCountText,
             publishedTimeText = "",
-            isLive = isLive
+            isLive = isLive,
+            channelId = channelId
         )
     }
 
@@ -3806,10 +3859,652 @@ object YouTubeFeedRepository {
 
     private fun normalizeFallbackMusicTrack(item: VideoItem): VideoItem {
         val cleanId = item.videoId.trim()
+        val normalizedAvatar = normalizeMusicAvatarUrl(item.channelAvatarUrl)
+        if (normalizedAvatar.isNotBlank()) {
+            cacheChannelAvatar(item.channelId, item.channelName, normalizedAvatar)
+        }
+        val resolvedAvatar = normalizedAvatar.ifBlank {
+            getCachedChannelAvatarUrl(item.channelId, item.channelName)
+        }
         return item.copy(
             videoId = cleanId,
+            channelAvatarUrl = resolvedAvatar,
             thumbnailUrl = "https://i.ytimg.com/vi/$cleanId/hqdefault.jpg"
         )
+    }
+
+    private fun normalizeChannelAvatarNameKey(channelName: String): String {
+        val clean = channelName.trim().lowercase(Locale.US)
+        if (clean.isBlank() ||
+            clean == "youtube" ||
+            clean == "youtube music" ||
+            clean == "youtube channel" ||
+            clean == "unknown" ||
+            clean == "various artists"
+        ) {
+            return ""
+        }
+        return "name:$clean"
+    }
+
+    private fun normalizeMusicAvatarUrl(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            else -> trimmed
+        }
+    }
+
+    private fun extractCompactAvatarUrlFromArray(array: JSONArray?): String {
+        if (array == null || array.length() == 0) return ""
+        var bestAtLeast68Url = ""
+        var bestAtLeast68Width = Int.MAX_VALUE
+        var largestBelow68Url = ""
+        var largestBelow68Width = -1
+        var firstValidUrl = ""
+
+        for (i in 0 until array.length()) {
+            val entry = array.optJSONObject(i) ?: continue
+            val url = normalizeMusicAvatarUrl(entry.optString("url"))
+            if (url.isBlank()) continue
+            if (firstValidUrl.isEmpty()) firstValidUrl = url
+            val width = entry.optInt("width", 0).takeIf { it > 0 }
+                ?: entry.optInt("height", 0).takeIf { it > 0 }
+                ?: 0
+            if (width >= 68) {
+                if (width < bestAtLeast68Width) {
+                    bestAtLeast68Width = width
+                    bestAtLeast68Url = url
+                }
+            } else if (width > largestBelow68Width) {
+                largestBelow68Width = width
+                largestBelow68Url = url
+            }
+        }
+
+        return when {
+            bestAtLeast68Url.isNotEmpty() -> bestAtLeast68Url
+            largestBelow68Url.isNotEmpty() -> largestBelow68Url
+            else -> firstValidUrl
+        }
+    }
+
+    private fun extractAvatarFromViewModelContainer(container: JSONObject?): String {
+        if (container == null) return ""
+        extractCompactAvatarUrlFromArray(
+            container.optJSONObject("decoratedAvatarViewModel")
+                ?.optJSONObject("avatar")
+                ?.optJSONObject("avatarViewModel")
+                ?.optJSONObject("image")
+                ?.optJSONArray("sources")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        extractCompactAvatarUrlFromArray(
+            container.optJSONObject("avatarViewModel")
+                ?.optJSONObject("image")
+                ?.optJSONArray("sources")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        extractCompactAvatarUrlFromArray(
+            container.optJSONObject("image")
+                ?.optJSONArray("sources")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        extractCompactAvatarUrlFromArray(container.optJSONArray("sources"))
+            .takeIf { it.isNotBlank() }?.let { return it }
+
+        extractCompactAvatarUrlFromArray(container.optJSONArray("thumbnails"))
+            .takeIf { it.isNotBlank() }?.let { return it }
+
+        return ""
+    }
+
+    private fun isArtistOrChannelPageType(pageType: String?): Boolean {
+        val normalized = pageType?.trim().orEmpty()
+        return normalized.equals("MUSIC_PAGE_TYPE_ARTIST", ignoreCase = true) ||
+            normalized.equals("MUSIC_PAGE_TYPE_USER_CHANNEL", ignoreCase = true) ||
+            normalized.equals("MUSIC_PAGE_TYPE_CHANNEL", ignoreCase = true)
+    }
+
+    private fun extractArtistBrowseIdFromEndpoint(endpoint: JSONObject?): String {
+        val browseEndpoint = endpoint?.optJSONObject("browseEndpoint") ?: return ""
+        val browseId = browseEndpoint.optString("browseId").trim()
+        if (browseId.isBlank()) return ""
+        val pageType = browseEndpoint
+            .optJSONObject("browseEndpointContextSupportedConfigs")
+            ?.optJSONObject("browseEndpointContextMusicConfig")
+            ?.optString("pageType")
+            .orEmpty()
+        if (isArtistOrChannelPageType(pageType)) {
+            return browseId
+        }
+        if (browseId.startsWith("UC") && browseId.length >= 16) {
+            return browseId
+        }
+        return ""
+    }
+
+    private fun isMusicArtistOrChannelRenderer(renderer: JSONObject): Boolean {
+        // Never treat playable song/video rows as artist/channel rows
+        if (extractDirectStrictVideoId(renderer.optJSONObject("playlistItemData")?.optString("videoId")).isNotEmpty()) {
+            return false
+        }
+        if (extractDirectStrictVideoId(
+                renderer.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")?.optString("videoId")
+            ).isNotEmpty()
+        ) {
+            return false
+        }
+        val crop = renderer.optString("thumbnailCrop").trim()
+        if (crop.equals("MUSIC_THUMBNAIL_CROP_CIRCLE", ignoreCase = true)) {
+            return true
+        }
+        val browseId = extractArtistBrowseIdFromEndpoint(renderer.optJSONObject("navigationEndpoint"))
+        return browseId.isNotEmpty()
+    }
+
+    private fun extractMusicChannelAvatarUrl(
+        renderer: JSONObject,
+        isArtistOrChannelRow: Boolean = false
+    ): String {
+        // 1. channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer.thumbnail.thumbnails
+        extractCompactAvatarUrlFromArray(
+            renderer.optJSONObject("channelThumbnailSupportedRenderers")
+                ?.optJSONObject("channelThumbnailWithLinkRenderer")
+                ?.optJSONObject("thumbnail")
+                ?.optJSONArray("thumbnails")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        // 2. channelThumbnail.thumbnails
+        extractCompactAvatarUrlFromArray(
+            renderer.optJSONObject("channelThumbnail")
+                ?.optJSONArray("thumbnails")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        // 3. avatar.decoratedAvatarViewModel.avatar.avatarViewModel.image.sources (and variants)
+        extractAvatarFromViewModelContainer(renderer.optJSONObject("avatar"))
+            .takeIf { it.isNotBlank() }?.let { return it }
+
+        // 4. metadata.lockupMetadataViewModel.image...
+        extractAvatarFromViewModelContainer(
+            renderer.optJSONObject("metadata")
+                ?.optJSONObject("lockupMetadataViewModel")
+                ?.optJSONObject("image")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        // 5. owner.thumbnail.thumbnails / owner.videoOwnerRenderer.thumbnail.thumbnails
+        val ownerObj = renderer.optJSONObject("owner")
+        if (ownerObj != null) {
+            extractCompactAvatarUrlFromArray(
+                ownerObj.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+            extractCompactAvatarUrlFromArray(
+                ownerObj.optJSONObject("videoOwnerRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+        }
+
+        // 6. thumbnailRenderer.musicThumbnailRenderer.thumbnail.thumbnails on artist/channel rows
+        if (isArtistOrChannelRow || isMusicArtistOrChannelRenderer(renderer)) {
+            extractCompactAvatarUrlFromArray(
+                renderer.optJSONObject("thumbnailRenderer")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+            extractCompactAvatarUrlFromArray(
+                renderer.optJSONObject("thumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+        }
+
+        return ""
+    }
+
+    private fun harvestMusicArtistOrChannelAvatar(renderer: JSONObject) {
+        if (!isMusicArtistOrChannelRenderer(renderer)) return
+        val browseId = extractArtistBrowseIdFromEndpoint(renderer.optJSONObject("navigationEndpoint"))
+        val artistName = extractText(renderer.optJSONObject("title"))
+            .ifBlank { extractFlexColumnText(renderer.optJSONArray("flexColumns"), 0) }
+            .trim()
+        val avatarUrl = extractMusicChannelAvatarUrl(renderer, isArtistOrChannelRow = true)
+        if (avatarUrl.isNotBlank()) {
+            cacheChannelAvatar(browseId, artistName, avatarUrl)
+        }
+    }
+
+    private fun extractArtistBrowseIdFromRuns(textObj: JSONObject?): String {
+        val runs = textObj?.optJSONArray("runs") ?: return ""
+        for (i in 0 until runs.length()) {
+            val run = runs.optJSONObject(i) ?: continue
+            val browseId = extractArtistBrowseIdFromEndpoint(run.optJSONObject("navigationEndpoint"))
+            if (browseId.isNotEmpty()) return browseId
+        }
+        return ""
+    }
+
+    private fun extractMusicChannelId(renderer: JSONObject): String {
+        // 1. Secondary flexColumns runs (musicResponsiveListItemRenderer)
+        val flexColumns = renderer.optJSONArray("flexColumns")
+        if (flexColumns != null) {
+            for (i in 1 until flexColumns.length()) {
+                val textObj = flexColumns.optJSONObject(i)
+                    ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                    ?.optJSONObject("text")
+                val id = extractArtistBrowseIdFromRuns(textObj)
+                if (id.isNotEmpty()) return id
+            }
+        }
+
+        // 2. subtitle runs (musicTwoRowItemRenderer)
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("subtitle"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+
+        // 3. ownerText / longBylineText / shortBylineText runs
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("ownerText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("longBylineText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("shortBylineText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+
+        // 4. channelThumbnailWithLinkRenderer navigationEndpoint
+        extractArtistBrowseIdFromEndpoint(
+            renderer.optJSONObject("channelThumbnailSupportedRenderers")
+                ?.optJSONObject("channelThumbnailWithLinkRenderer")
+                ?.optJSONObject("navigationEndpoint")
+        ).takeIf { it.isNotEmpty() }?.let { return it }
+
+        // 5. Overflow menu "Go to artist" navigationEndpoint (present on most YTMusic song items)
+        val menuItems = renderer.optJSONObject("menu")
+            ?.optJSONObject("menuRenderer")
+            ?.optJSONArray("items")
+        if (menuItems != null) {
+            for (i in 0 until menuItems.length()) {
+                val navItem = menuItems.optJSONObject(i)?.optJSONObject("menuNavigationItemRenderer")
+                    ?: continue
+                val id = extractArtistBrowseIdFromEndpoint(navItem.optJSONObject("navigationEndpoint"))
+                if (id.isNotEmpty()) return id
+            }
+        }
+
+        // 6. Direct navigationEndpoint if it points to a channel/artist
+        return extractArtistBrowseIdFromEndpoint(renderer.optJSONObject("navigationEndpoint"))
+    }
+
+    fun getCachedChannelAvatarUrl(channelId: String, channelName: String = ""): String {
+        val cleanId = channelId.trim()
+        if (cleanId.isNotEmpty()) {
+            channelAvatarCache[cleanId]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val nameKey = normalizeChannelAvatarNameKey(channelName)
+        if (nameKey.isNotEmpty()) {
+            channelAvatarCache[nameKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return ""
+    }
+
+    private fun cacheChannelAvatar(channelId: String, channelName: String, avatarUrl: String) {
+        val normalized = normalizeMusicAvatarUrl(avatarUrl)
+        if (normalized.isBlank()) return
+        val cleanId = channelId.trim()
+        if (cleanId.isNotEmpty()) {
+            channelAvatarCache[cleanId] = normalized
+            channelAvatarNegativeCache.remove(cleanId)
+        }
+        val nameKey = normalizeChannelAvatarNameKey(channelName)
+        if (nameKey.isNotEmpty()) {
+            channelAvatarCache[nameKey] = normalized
+            channelAvatarNegativeCache.remove(nameKey)
+        }
+    }
+
+    @Immutable
+    data class ResolvedChannelAvatar(
+        val channelId: String,
+        val channelName: String,
+        val videoId: String,
+        val avatarUrl: String
+    )
+
+    /**
+     * Resolves missing channel/artist avatars lazily on [Dispatchers.IO], deduplicated per `channelId`
+     * (or normalized channel name) and backed by the in-memory [channelAvatarCache].
+     * Emits resolved waves via [onWaveResolved] so the UI can update matching Music cards smoothly.
+     */
+    suspend fun resolveMissingMusicAvatars(
+        items: List<VideoItem>,
+        onWaveResolved: (List<ResolvedChannelAvatar>) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val missingUnique = LinkedHashMap<String, VideoItem>()
+        for (item in items) {
+            if (item.channelAvatarUrl.isNotBlank()) {
+                cacheChannelAvatar(item.channelId, item.channelName, item.channelAvatarUrl)
+                continue
+            }
+            val dedupeKey = item.channelId.trim().ifBlank {
+                normalizeChannelAvatarNameKey(item.channelName).ifBlank {
+                    extractDirectStrictVideoId(item.videoId).takeIf { it.isNotEmpty() }?.let { "vid:$it" }.orEmpty()
+                }
+            }
+            if (dedupeKey.isNotEmpty() && !missingUnique.containsKey(dedupeKey)) {
+                missingUnique[dedupeKey] = item
+                if (missingUnique.size >= 24) break
+            }
+        }
+        if (missingUnique.isEmpty()) return@withContext
+
+        val waveList = missingUnique.values.toList().chunked(4)
+        for (wave in waveList) {
+            val resolvedWave = coroutineScope {
+                wave.map { item ->
+                    async(Dispatchers.IO) {
+                        val url = resolveMusicChannelAvatar(
+                            channelId = item.channelId,
+                            channelName = item.channelName,
+                            videoId = item.videoId
+                        )
+                        if (url.isNotBlank()) {
+                            ResolvedChannelAvatar(
+                                channelId = item.channelId,
+                                channelName = item.channelName,
+                                videoId = item.videoId,
+                                avatarUrl = url
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            if (resolvedWave.isNotEmpty()) {
+                onWaveResolved(resolvedWave)
+            }
+        }
+    }
+
+    suspend fun resolveMusicChannelAvatar(
+        channelId: String,
+        channelName: String,
+        videoId: String = ""
+    ): String = withContext(Dispatchers.IO) {
+        val cleanChannelId = channelId.trim()
+        val cleanChannelName = channelName.trim()
+        val cleanVideoId = extractDirectStrictVideoId(videoId)
+
+        getCachedChannelAvatarUrl(cleanChannelId, cleanChannelName)
+            .takeIf { it.isNotBlank() }?.let { return@withContext it }
+
+        val dedupeKey = cleanChannelId.ifBlank {
+            normalizeChannelAvatarNameKey(cleanChannelName).ifBlank {
+                if (cleanVideoId.isNotEmpty()) "vid:$cleanVideoId" else ""
+            }
+        }
+        if (dedupeKey.isEmpty()) return@withContext ""
+
+        val failedAt = channelAvatarNegativeCache[dedupeKey]
+        if (failedAt != null && System.currentTimeMillis() - failedAt < AVATAR_NEGATIVE_CACHE_TTL_MS) {
+            return@withContext ""
+        }
+
+        val newDeferred = CompletableDeferred<String>()
+        val existingDeferred = inFlightChannelAvatarRequests.putIfAbsent(dedupeKey, newDeferred)
+        if (existingDeferred != null) {
+            return@withContext existingDeferred.await()
+        }
+
+        try {
+            val resolvedUrl = channelAvatarLookupSemaphore.withPermit {
+                getCachedChannelAvatarUrl(cleanChannelId, cleanChannelName).ifBlank {
+                    fetchChannelAvatarFromInnerTube(
+                        channelId = cleanChannelId,
+                        channelName = cleanChannelName,
+                        videoId = cleanVideoId
+                    )
+                }
+            }
+            if (resolvedUrl.isNotBlank()) {
+                cacheChannelAvatar(cleanChannelId, cleanChannelName, resolvedUrl)
+                channelAvatarNegativeCache.remove(dedupeKey)
+            } else {
+                channelAvatarNegativeCache[dedupeKey] = System.currentTimeMillis()
+            }
+            newDeferred.complete(resolvedUrl)
+            resolvedUrl
+        } catch (ce: CancellationException) {
+            newDeferred.complete("")
+            throw ce
+        } catch (_: Throwable) {
+            channelAvatarNegativeCache[dedupeKey] = System.currentTimeMillis()
+            newDeferred.complete("")
+            ""
+        } finally {
+            inFlightChannelAvatarRequests.remove(dedupeKey, newDeferred)
+        }
+    }
+
+    private fun fetchChannelAvatarFromInnerTube(
+        channelId: String,
+        channelName: String,
+        videoId: String
+    ): String {
+        // 1. Primary: lightweight InnerTube browse(browseId = channelId) on www.youtube.com
+        if (channelId.isNotBlank()) {
+            val webBrowsePayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", channelId)
+            }
+            val webBrowseRoot = runSuspendCatching {
+                postInnerTubeJson(BROWSE_ENDPOINT, webBrowsePayload, allowAuth = false)
+            }.getOrNull()
+            if (webBrowseRoot != null) {
+                val url = extractChannelAvatarFromBrowseResponse(webBrowseRoot)
+                if (url.isNotBlank()) return url
+            }
+
+            // 1b. Secondary for YTMusic-specific artist pages: WEB_REMIX browse(browseId = channelId)
+            val musicBrowsePayload = JSONObject().apply {
+                put("context", buildWebRemixContextJson())
+                put("browseId", channelId)
+            }
+            val musicBrowseRoot = postMusicInnerTubeJson(
+                payload = musicBrowsePayload,
+                allowAuth = false,
+                endpoint = MUSIC_BROWSE_ENDPOINT
+            )
+            if (musicBrowseRoot != null) {
+                val url = extractChannelAvatarFromBrowseResponse(musicBrowseRoot)
+                if (url.isNotBlank()) return url
+            }
+        }
+
+        // 2. Fallback: lightweight InnerTube next(videoId) -> videoOwnerRenderer.thumbnail (exact uploader avatar)
+        if (videoId.isNotBlank()) {
+            val nextPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("videoId", videoId)
+            }
+            val nextRoot = runSuspendCatching {
+                postInnerTubeJson(NEXT_ENDPOINT, nextPayload, allowAuth = false)
+            }.getOrNull()
+            if (nextRoot != null) {
+                val (ownerBrowseId, ownerAvatar) = extractChannelAvatarFromNextResponse(nextRoot)
+                if (ownerAvatar.isNotBlank()) {
+                    if (ownerBrowseId.isNotBlank()) {
+                        cacheChannelAvatar(ownerBrowseId, channelName, ownerAvatar)
+                    }
+                    return ownerAvatar
+                }
+            }
+        }
+
+        // 3. Fallback: lightweight InnerTube channel search by artist/channel name
+        val nameKey = normalizeChannelAvatarNameKey(channelName)
+        if (nameKey.isNotEmpty()) {
+            val searchPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("query", channelName)
+                put("params", "EgIQAg==")
+            }
+            val searchRoot = runSuspendCatching {
+                postInnerTubeJson(SEARCH_ENDPOINT, searchPayload, allowAuth = false)
+            }.getOrNull()
+            if (searchRoot != null) {
+                val (foundChannelId, foundAvatar) = extractChannelAvatarFromSearchResponse(searchRoot)
+                if (foundAvatar.isNotBlank()) {
+                    if (foundChannelId.isNotBlank()) {
+                        cacheChannelAvatar(foundChannelId, channelName, foundAvatar)
+                    }
+                    return foundAvatar
+                }
+            }
+        }
+
+        return ""
+    }
+
+    private fun extractChannelAvatarFromBrowseResponse(root: JSONObject): String {
+        // 1. metadata.channelMetadataRenderer.avatar.thumbnails (fast & universal on WEB channel/Topic pages)
+        extractCompactAvatarUrlFromArray(
+            root.optJSONObject("metadata")
+                ?.optJSONObject("channelMetadataRenderer")
+                ?.optJSONObject("avatar")
+                ?.optJSONArray("thumbnails")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        // 2. header variants (pageHeaderRenderer, c4TabbedHeaderRenderer, musicImmersiveHeaderRenderer, musicVisualHeaderRenderer)
+        val header = root.optJSONObject("header")
+        if (header != null) {
+            extractAvatarFromViewModelContainer(
+                header.optJSONObject("pageHeaderRenderer")
+                    ?.optJSONObject("content")
+                    ?.optJSONObject("pageHeaderViewModel")
+                    ?.optJSONObject("image")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+
+            extractCompactAvatarUrlFromArray(
+                header.optJSONObject("c4TabbedHeaderRenderer")
+                    ?.optJSONObject("avatar")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+
+            extractCompactAvatarUrlFromArray(
+                header.optJSONObject("musicVisualHeaderRenderer")
+                    ?.optJSONObject("foregroundThumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+
+            extractCompactAvatarUrlFromArray(
+                header.optJSONObject("musicImmersiveHeaderRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+
+            extractCompactAvatarUrlFromArray(
+                header.optJSONObject("musicVisualHeaderRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+            ).takeIf { it.isNotBlank() }?.let { return it }
+        }
+
+        // 3. microformat.microformatDataRenderer.thumbnail.thumbnails
+        extractCompactAvatarUrlFromArray(
+            root.optJSONObject("microformat")
+                ?.optJSONObject("microformatDataRenderer")
+                ?.optJSONObject("thumbnail")
+                ?.optJSONArray("thumbnails")
+        ).takeIf { it.isNotBlank() }?.let { return it }
+
+        return ""
+    }
+
+    private fun extractChannelAvatarFromNextResponse(root: JSONObject): Pair<String, String> {
+        var foundBrowseId = ""
+        var foundAvatar = ""
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 24 || foundAvatar.isNotEmpty()) return
+            when (node) {
+                is JSONObject -> {
+                    val ownerRenderer = node.optJSONObject("videoOwnerRenderer")
+                    if (ownerRenderer != null) {
+                        val avatar = extractCompactAvatarUrlFromArray(
+                            ownerRenderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        )
+                        if (avatar.isNotBlank()) {
+                            foundAvatar = avatar
+                            foundBrowseId = extractArtistBrowseIdFromEndpoint(
+                                ownerRenderer.optJSONObject("navigationEndpoint")
+                            )
+                            return
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext() && foundAvatar.isEmpty()) {
+                        val key = keys.next()
+                        if (key == "secondaryResults" || key == "engagementPanels") continue
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (foundAvatar.isNotEmpty()) break
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root.optJSONObject("contents") ?: root, 0)
+        return foundBrowseId to foundAvatar
+    }
+
+    private fun extractChannelAvatarFromSearchResponse(root: JSONObject): Pair<String, String> {
+        var foundChannelId = ""
+        var foundAvatar = ""
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 24 || foundAvatar.isNotEmpty()) return
+            when (node) {
+                is JSONObject -> {
+                    val channelRenderer = node.optJSONObject("channelRenderer")
+                    if (channelRenderer != null) {
+                        val avatar = extractCompactAvatarUrlFromArray(
+                            channelRenderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        )
+                        if (avatar.isNotBlank()) {
+                            foundAvatar = avatar
+                            foundChannelId = channelRenderer.optString("channelId").trim()
+                            return
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext() && foundAvatar.isEmpty()) {
+                        walk(node.opt(keys.next()), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (foundAvatar.isNotEmpty()) break
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root.optJSONObject("contents") ?: root, 0)
+        return foundChannelId to foundAvatar
     }
 
     internal fun parseDurationSeconds(raw: String): Int? {

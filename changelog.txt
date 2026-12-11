@@ -1,1 +1,1 @@
-- Fixed Play/Pause and 10s skip buttons staying stuck over the "Background Audio Active" status in Audio-Only mode
+- Fixed a ~0.5s audio stutter when reopening VidTube while background playback is active
