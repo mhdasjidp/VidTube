@@ -133,7 +133,10 @@ data class VideoFeedItem(
     val viewCountText: String,
     val publishedTimeText: String,
     val isLive: Boolean = false
-)
+) {
+    val duration: String
+        get() = durationText
+}
 
 typealias VideoItem = VideoFeedItem
 
@@ -2266,6 +2269,11 @@ object YouTubeFeedRepository {
                             collected.putIfAbsent(item.videoId, item)
                         }
                     }
+                    node.optJSONObject("playlistPanelVideoRenderer")?.let { ppvr ->
+                        parseStandardVideoRenderer(ppvr)?.let { item ->
+                            collected.putIfAbsent(item.videoId, item)
+                        }
+                    }
                     // 2. Modern YouTube lockupViewModel (Shorts dropped inside parser)
                     node.optJSONObject("lockupViewModel")?.let { lvm ->
                         parseLockupViewModel(lvm)?.let { item ->
@@ -2295,6 +2303,7 @@ object YouTubeFeedRepository {
                             key == "compactVideoRenderer" ||
                             key == "gridVideoRenderer" ||
                             key == "playlistVideoRenderer" ||
+                            key == "playlistPanelVideoRenderer" ||
                             key == "reelShelfRenderer" ||
                             key == "reelItemRenderer" ||
                             key == "shortsLockupViewModel" ||
@@ -2372,57 +2381,55 @@ object YouTubeFeedRepository {
             renderer.optBoolean("isLiveNow", false) ||
             renderer.optJSONObject("liveBroadcastDetails")?.optBoolean("isLiveNow", false) == true
 
-        var durationText = extractText(renderer.optJSONObject("lengthText")).trim()
-        if (durationText.equals("SHORTS", ignoreCase = true) || durationText.equals("SHORT", ignoreCase = true)) {
+        var isShortsDetected = false
+        val lengthTextObj = renderer.optJSONObject("lengthText")
+        val rawLengthText = extractDirectTextOnly(lengthTextObj).trim()
+        if (isShortsLabel(rawLengthText)) {
             return null
         }
+        if (rawLengthText.equals("LIVE", ignoreCase = true)) {
+            isLive = true
+        }
+        var durationText = extractCleanDurationToken(rawLengthText)
+
+        val overlayDuration = extractDurationFromThumbnailOverlays(
+            overlays = renderer.optJSONArray("thumbnailOverlays"),
+            onShortsDetected = { isShortsDetected = true },
+            onLiveDetected = { isLive = true }
+        )
+        if (isShortsDetected) return null
+        if (durationText.isBlank() && overlayDuration.isNotBlank()) {
+            durationText = overlayDuration
+        }
+
         if (durationText.isBlank()) {
             val lengthSec = renderer.optString("lengthSeconds").toLongOrNull()
+                ?: renderer.optLong("lengthSeconds", 0L).takeIf { it > 0L }
             if (lengthSec != null && lengthSec > 0L) {
-                val mins = lengthSec / 60L
-                val secs = lengthSec % 60L
-                durationText = String.format(Locale.US, "%d:%02d", mins, secs)
+                durationText = formatDurationSeconds(lengthSec)
             }
         }
-        val overlays = renderer.optJSONArray("thumbnailOverlays")
-        if (overlays != null) {
-            for (i in 0 until overlays.length()) {
-                val timeOverlay = overlays.optJSONObject(i)
-                    ?.optJSONObject("thumbnailOverlayTimeStatusRenderer")
-                if (timeOverlay != null) {
-                    val style = timeOverlay.optString("style")
-                    val t = extractText(timeOverlay.optJSONObject("text")).trim()
-                    if (style.contains("SHORTS", ignoreCase = true) ||
-                        t.equals("SHORTS", ignoreCase = true) ||
-                        t.equals("SHORT", ignoreCase = true)
-                    ) {
-                        return null
-                    }
-                    if (style.equals("LIVE", ignoreCase = true) || t.equals("LIVE", ignoreCase = true)) {
-                        isLive = true
-                    }
-                    if (durationText.isBlank() && t.isNotBlank()) {
-                        durationText = t
-                    }
-                }
-            }
+        if (durationText.isBlank() && !isLive) {
+            val lengthAccLabel = lengthTextObj
+                ?.optJSONObject("accessibility")
+                ?.optJSONObject("accessibilityData")
+                ?.optString("label")
+            durationText = extractDurationFromAccessibilityLabel(lengthAccLabel)
         }
+
         val badges = renderer.optJSONArray("badges")
         if (badges != null) {
             for (i in 0 until badges.length()) {
                 val br = badges.optJSONObject(i)?.optJSONObject("metadataBadgeRenderer") ?: continue
                 val style = br.optString("style")
                 val label = br.optString("label")
-                if (style.contains("SHORTS", ignoreCase = true) || label.equals("SHORTS", ignoreCase = true)) {
+                if (style.contains("SHORTS", ignoreCase = true) || isShortsLabel(label)) {
                     return null
                 }
                 if (style.contains("LIVE", ignoreCase = true) || label.equals("LIVE", ignoreCase = true)) {
                     isLive = true
                 }
             }
-        }
-        if (durationText.equals("SHORTS", ignoreCase = true) || durationText.equals("SHORT", ignoreCase = true)) {
-            return null
         }
 
         // playlistVideoRenderer (`VLWL` / `VLLL`) often puts view count & published time inside `videoInfo`
@@ -2444,9 +2451,7 @@ object YouTubeFeedRepository {
         }
 
         if (isLive) {
-            durationText = "LIVE"
-        } else if (durationText.isBlank()) {
-            durationText = "VIDEO"
+            durationText = ""
         }
 
         val viewCountText = normalizeViewCount(rawViews)
@@ -2545,45 +2550,49 @@ object YouTubeFeedRepository {
             ?.optString("url")
             .orEmpty()
 
-        var durationText = "VIDEO"
-        val overlays = lockup.optJSONObject("contentImage")
-            ?.optJSONObject("thumbnailViewModel")
-            ?.optJSONArray("overlays")
-        if (overlays != null) {
-            for (i in 0 until overlays.length()) {
-                val badges = overlays.optJSONObject(i)
-                    ?.optJSONObject("thumbnailOverlayBadgeViewModel")
-                    ?.optJSONArray("thumbnailBadges")
-                if (badges != null) {
-                    for (b in 0 until badges.length()) {
-                        val badgeVm = badges.optJSONObject(b)?.optJSONObject("thumbnailBadgeViewModel") ?: continue
-                        val badgeText = badgeVm.optString("text").trim()
-                        val badgeStyle = badgeVm.optString("badgeStyle").trim()
-                        if (badgeStyle.contains("SHORTS", ignoreCase = true) ||
-                            badgeText.equals("SHORTS", ignoreCase = true) ||
-                            badgeText.equals("SHORT", ignoreCase = true)
-                        ) {
-                            return null
-                        }
-                        if (badgeStyle.contains("LIVE", ignoreCase = true) || badgeText.equals("LIVE", ignoreCase = true)) {
-                            isLive = true
-                        }
-                        if (badgeText.isNotBlank() && durationText == "VIDEO") {
-                            durationText = badgeText
-                        }
-                    }
-                }
+        var isShortsDetected = false
+        val contentImage = lockup.optJSONObject("contentImage")
+        val primaryThumbVm = contentImage?.optJSONObject("thumbnailViewModel")
+            ?: contentImage?.optJSONObject("collectionThumbnailViewModel")
+                ?.optJSONObject("primaryThumbnail")
+                ?.optJSONObject("thumbnailViewModel")
+
+        var durationText = extractDurationFromThumbnailOverlays(
+            overlays = primaryThumbVm?.optJSONArray("overlays"),
+            onShortsDetected = { isShortsDetected = true },
+            onLiveDetected = { isLive = true }
+        )
+        if (isShortsDetected) return null
+
+        if (durationText.isBlank()) {
+            val legacyOverlayDur = extractDurationFromThumbnailOverlays(
+                overlays = lockup.optJSONArray("thumbnailOverlays"),
+                onShortsDetected = { isShortsDetected = true },
+                onLiveDetected = { isLive = true }
+            )
+            if (isShortsDetected) return null
+            if (legacyOverlayDur.isNotBlank()) {
+                durationText = legacyOverlayDur
             }
         }
-        if (durationText.equals("SHORTS", ignoreCase = true) || durationText.equals("SHORT", ignoreCase = true)) {
-            return null
+        if (durationText.isBlank()) {
+            val rawLength = extractDirectTextOnly(lockup.optJSONObject("lengthText")).trim()
+            if (isShortsLabel(rawLength)) return null
+            if (rawLength.equals("LIVE", ignoreCase = true)) isLive = true
+            durationText = extractCleanDurationToken(rawLength)
+        }
+        if (durationText.isBlank()) {
+            val lengthSec = lockup.optString("lengthSeconds").toLongOrNull()
+                ?: lockup.optLong("lengthSeconds", 0L).takeIf { it > 0L }
+            if (lengthSec != null && lengthSec > 0L) {
+                durationText = formatDurationSeconds(lengthSec)
+            }
         }
         if (isLive) {
-            durationText = "LIVE"
+            durationText = ""
         }
 
-        val thumbSources = lockup.optJSONObject("contentImage")
-            ?.optJSONObject("thumbnailViewModel")
+        val thumbSources = primaryThumbVm
             ?.optJSONObject("image")
             ?.optJSONArray("sources")
         val thumbUrl = if (thumbSources != null && thumbSources.length() > 0) {
@@ -2603,6 +2612,145 @@ object YouTubeFeedRepository {
             publishedTimeText = publishedTimeText,
             isLive = isLive
         )
+    }
+
+    private fun isShortsLabel(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        return trimmed.equals("SHORTS", ignoreCase = true) || trimmed.equals("SHORT", ignoreCase = true)
+    }
+
+    private fun extractDirectTextOnly(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val simple = obj.optString("simpleText")
+        if (simple.isNotBlank()) return simple
+        val content = obj.optString("content")
+        if (content.isNotBlank()) return content
+        val runs = obj.optJSONArray("runs")
+        if (runs != null && runs.length() > 0) {
+            val sb = StringBuilder()
+            for (i in 0 until runs.length()) {
+                sb.append(runs.optJSONObject(i)?.optString("text").orEmpty())
+            }
+            if (sb.isNotEmpty()) return sb.toString()
+        }
+        return ""
+    }
+
+    private fun extractCleanDurationToken(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.equals("LIVE", ignoreCase = true) ||
+            trimmed.equals("SHORTS", ignoreCase = true) ||
+            trimmed.equals("SHORT", ignoreCase = true) ||
+            trimmed.equals("VIDEO", ignoreCase = true) ||
+            trimmed.equals("UPCOMING", ignoreCase = true) ||
+            trimmed.equals("PREMIERE", ignoreCase = true)
+        ) {
+            return ""
+        }
+        if (DURATION_TOKEN_REGEX.matches(trimmed)) return trimmed
+        // Support compound strings like "Artist • 3:42" by checking trailing separated segments
+        val parts = trimmed.split('•', '·', '|', '\n')
+        for (i in parts.indices.reversed()) {
+            val part = parts[i].trim()
+            if (DURATION_TOKEN_REGEX.matches(part)) return part
+        }
+        return ""
+    }
+
+    private fun formatDurationSeconds(totalSeconds: Long): String {
+        if (totalSeconds <= 0L) return ""
+        val hours = totalSeconds / 3600L
+        val mins = (totalSeconds % 3600L) / 60L
+        val secs = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%d:%02d", mins, secs)
+        }
+    }
+
+    private fun extractDurationFromAccessibilityLabel(label: String?): String {
+        val trimmed = label?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val direct = extractCleanDurationToken(trimmed)
+        if (direct.isNotBlank()) return direct
+        val hours = Regex("""(\d+)\s+hours?""", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val minutes = Regex("""(\d+)\s+minutes?""", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val seconds = Regex("""(\d+)\s+seconds?""", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val total = hours * 3600L + minutes * 60L + seconds
+        return if (total > 0L) formatDurationSeconds(total) else ""
+    }
+
+    private fun extractDurationFromThumbnailOverlays(
+        overlays: JSONArray?,
+        onShortsDetected: () -> Unit,
+        onLiveDetected: () -> Unit
+    ): String {
+        if (overlays == null) return ""
+        var foundDuration = ""
+        var accessibilityFallback = ""
+
+        fun inspectThumbnailBadges(badges: JSONArray?) {
+            if (badges == null) return
+            for (b in 0 until badges.length()) {
+                val badgeVm = badges.optJSONObject(b)?.optJSONObject("thumbnailBadgeViewModel") ?: continue
+                val badgeStyle = badgeVm.optString("badgeStyle").trim()
+                val rawText = badgeVm.optString("text").trim()
+                    .ifBlank { extractDirectTextOnly(badgeVm.optJSONObject("text")).trim() }
+                if (badgeStyle.contains("SHORTS", ignoreCase = true) || isShortsLabel(rawText)) {
+                    onShortsDetected()
+                    return
+                }
+                if (badgeStyle.contains("LIVE", ignoreCase = true) || rawText.equals("LIVE", ignoreCase = true)) {
+                    onLiveDetected()
+                    continue
+                }
+                if (foundDuration.isBlank()) {
+                    val clean = extractCleanDurationToken(rawText)
+                    if (clean.isNotBlank()) {
+                        foundDuration = clean
+                    } else if (accessibilityFallback.isBlank()) {
+                        val acc = extractDurationFromAccessibilityLabel(badgeVm.optString("accessibilityText"))
+                        if (acc.isNotBlank()) accessibilityFallback = acc
+                    }
+                }
+            }
+        }
+
+        for (i in 0 until overlays.length()) {
+            val entry = overlays.optJSONObject(i) ?: continue
+            entry.optJSONObject("thumbnailOverlayTimeStatusRenderer")?.let { timeOverlay ->
+                val style = timeOverlay.optString("style").trim()
+                val textObj = timeOverlay.optJSONObject("text")
+                val rawText = extractDirectTextOnly(textObj).trim()
+                if (style.contains("SHORTS", ignoreCase = true) || isShortsLabel(rawText)) {
+                    onShortsDetected()
+                    return ""
+                }
+                if (style.equals("LIVE", ignoreCase = true) || rawText.equals("LIVE", ignoreCase = true)) {
+                    onLiveDetected()
+                } else if (foundDuration.isBlank()) {
+                    val clean = extractCleanDurationToken(rawText)
+                    if (clean.isNotBlank()) {
+                        foundDuration = clean
+                    } else if (accessibilityFallback.isBlank()) {
+                        val accLabel = textObj?.optJSONObject("accessibility")
+                            ?.optJSONObject("accessibilityData")
+                            ?.optString("label")
+                        val acc = extractDurationFromAccessibilityLabel(accLabel)
+                        if (acc.isNotBlank()) accessibilityFallback = acc
+                    }
+                }
+            }
+            inspectThumbnailBadges(
+                entry.optJSONObject("thumbnailOverlayBadgeViewModel")?.optJSONArray("thumbnailBadges")
+            )
+            inspectThumbnailBadges(
+                entry.optJSONObject("thumbnailBottomOverlayViewModel")?.optJSONArray("badges")
+            )
+        }
+        return foundDuration.ifBlank { accessibilityFallback }
     }
 
     private fun extractText(obj: JSONObject?): String {
@@ -3094,15 +3242,47 @@ object YouTubeFeedRepository {
         val title = extractText(renderer.optJSONObject("title")).trim()
         if (title.isBlank()) return null
 
-        val durationText = extractText(renderer.optJSONObject("lengthText")).trim()
-        var isLive = durationText.equals("LIVE", ignoreCase = true) ||
+        var isShortsDetected = false
+        val lengthTextObj = renderer.optJSONObject("lengthText")
+        val rawLengthText = extractDirectTextOnly(lengthTextObj).trim()
+        if (isShortsLabel(rawLengthText)) return null
+        var isLive = rawLengthText.equals("LIVE", ignoreCase = true) ||
             hasLiveBadge(renderer.optJSONArray("badges"))
+        var durationText = extractCleanDurationToken(rawLengthText)
+
+        if (durationText.isBlank()) {
+            val overlayDur = extractDurationFromThumbnailOverlays(
+                overlays = renderer.optJSONArray("thumbnailOverlays"),
+                onShortsDetected = { isShortsDetected = true },
+                onLiveDetected = { isLive = true }
+            )
+            if (isShortsDetected) return null
+            if (overlayDur.isNotBlank()) durationText = overlayDur
+        }
+        if (durationText.isBlank()) {
+            val lengthSec = renderer.optString("lengthSeconds").toLongOrNull()
+                ?: renderer.optLong("lengthSeconds", 0L).takeIf { it > 0L }
+            if (lengthSec != null && lengthSec > 0L) {
+                durationText = formatDurationSeconds(lengthSec)
+            }
+        }
+        if (durationText.isBlank() && !isLive) {
+            val lengthAccLabel = lengthTextObj
+                ?.optJSONObject("accessibility")
+                ?.optJSONObject("accessibilityData")
+                ?.optString("label")
+            durationText = extractDurationFromAccessibilityLabel(lengthAccLabel)
+        }
 
         val artistName = extractMusicPanelArtistName(
             bylineObj = renderer.optJSONObject("shortBylineText")
                 ?: renderer.optJSONObject("longBylineText"),
             onLiveDetected = { isLive = true }
         )
+
+        if (isLive) {
+            durationText = ""
+        }
 
         return VideoItem(
             videoId = directVideoId,
@@ -3308,6 +3488,7 @@ object YouTubeFeedRepository {
         var durationText = ""
         var viewCountText = ""
         var isLive = false
+        var isShortsDetected = false
 
         // Inspect secondary flex columns (artist, album, plays, duration)
         if (flexColumns != null) {
@@ -3321,13 +3502,15 @@ object YouTubeFeedRepository {
                         val run = runs.optJSONObject(r) ?: continue
                         val token = run.optString("text").trim()
                         if (token.isBlank() || token == "•" || token == "·" || token == "-") continue
+                        if (isShortsLabel(token)) return null
+                        val extractedDur = extractCleanDurationToken(token)
                         when {
                             token.equals("LIVE", ignoreCase = true) ||
                                 token.contains("watching", ignoreCase = true) -> {
                                 isLive = true
                             }
-                            DURATION_TOKEN_REGEX.matches(token) -> {
-                                durationText = token
+                            extractedDur.isNotBlank() -> {
+                                durationText = extractedDur
                             }
                             token.contains("play", ignoreCase = true) ||
                                 token.contains("view", ignoreCase = true) -> {
@@ -3344,9 +3527,11 @@ object YouTubeFeedRepository {
                         }
                     }
                 } else {
-                    val plain = extractText(textObj).trim()
-                    if (DURATION_TOKEN_REGEX.matches(plain)) {
-                        durationText = plain
+                    val plain = extractDirectTextOnly(textObj).trim()
+                    if (isShortsLabel(plain)) return null
+                    val extractedDur = extractCleanDurationToken(plain)
+                    if (extractedDur.isNotBlank()) {
+                        durationText = extractedDur
                     } else if (artistName.isBlank() && plain.isNotBlank() &&
                         plain.lowercase(Locale.US) !in GENERIC_MUSIC_TYPE_LABELS
                     ) {
@@ -3360,21 +3545,50 @@ object YouTubeFeedRepository {
         val fixedColumns = renderer.optJSONArray("fixedColumns")
         if (fixedColumns != null) {
             for (i in 0 until fixedColumns.length()) {
-                val fixedText = extractText(
-                    fixedColumns.optJSONObject(i)
-                        ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
-                        ?.optJSONObject("text")
-                ).trim()
+                val fixedTextObj = fixedColumns.optJSONObject(i)
+                    ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                    ?.optJSONObject("text")
+                val fixedText = extractDirectTextOnly(fixedTextObj).trim()
+                if (isShortsLabel(fixedText)) return null
                 if (fixedText.equals("LIVE", ignoreCase = true)) {
                     isLive = true
-                } else if (DURATION_TOKEN_REGEX.matches(fixedText)) {
-                    durationText = fixedText
+                } else {
+                    val cleanDur = extractCleanDurationToken(fixedText)
+                    if (cleanDur.isNotBlank()) {
+                        durationText = cleanDur
+                    }
                 }
+            }
+        }
+
+        if (durationText.isBlank()) {
+            val rawLength = extractDirectTextOnly(renderer.optJSONObject("lengthText")).trim()
+            if (isShortsLabel(rawLength)) return null
+            if (rawLength.equals("LIVE", ignoreCase = true)) isLive = true
+            durationText = extractCleanDurationToken(rawLength)
+        }
+        if (durationText.isBlank()) {
+            val overlayDur = extractDurationFromThumbnailOverlays(
+                overlays = renderer.optJSONArray("thumbnailOverlays"),
+                onShortsDetected = { isShortsDetected = true },
+                onLiveDetected = { isLive = true }
+            )
+            if (isShortsDetected) return null
+            if (overlayDur.isNotBlank()) durationText = overlayDur
+        }
+        if (durationText.isBlank()) {
+            val lengthSec = renderer.optString("lengthSeconds").toLongOrNull()
+                ?: renderer.optLong("lengthSeconds", 0L).takeIf { it > 0L }
+            if (lengthSec != null && lengthSec > 0L) {
+                durationText = formatDurationSeconds(lengthSec)
             }
         }
 
         if (hasLiveBadge(renderer.optJSONArray("badges"))) {
             isLive = true
+        }
+        if (isLive) {
+            durationText = ""
         }
 
         return VideoItem(
@@ -3414,6 +3628,7 @@ object YouTubeFeedRepository {
         var durationText = ""
         var viewCountText = ""
         var isLive = false
+        var isShortsDetected = false
 
         val subtitleObj = renderer.optJSONObject("subtitle")
         val runs = subtitleObj?.optJSONArray("runs")
@@ -3422,13 +3637,15 @@ object YouTubeFeedRepository {
                 val run = runs.optJSONObject(i) ?: continue
                 val token = run.optString("text").trim()
                 if (token.isBlank() || token == "•" || token == "·" || token == "-") continue
+                if (isShortsLabel(token)) return null
+                val extractedDur = extractCleanDurationToken(token)
                 when {
                     token.equals("LIVE", ignoreCase = true) ||
                         token.contains("watching", ignoreCase = true) -> {
                         isLive = true
                     }
-                    DURATION_TOKEN_REGEX.matches(token) -> {
-                        durationText = token
+                    extractedDur.isNotBlank() -> {
+                        durationText = extractedDur
                     }
                     token.contains("play", ignoreCase = true) ||
                         token.contains("view", ignoreCase = true) -> {
@@ -3443,14 +3660,78 @@ object YouTubeFeedRepository {
                 }
             }
         } else {
-            val plainSubtitle = extractText(subtitleObj).trim()
-            if (plainSubtitle.isNotBlank() && plainSubtitle.lowercase(Locale.US) !in GENERIC_MUSIC_TYPE_LABELS) {
-                artistName = plainSubtitle
+            val plainSubtitle = extractDirectTextOnly(subtitleObj).trim()
+            if (isShortsLabel(plainSubtitle)) return null
+            val extractedDur = extractCleanDurationToken(plainSubtitle)
+            if (extractedDur.isNotBlank()) {
+                durationText = extractedDur
+            }
+            if (plainSubtitle.isNotBlank()) {
+                val candidateArtist = plainSubtitle.substringBefore("•").substringBefore("·").trim()
+                if (candidateArtist.isNotBlank() &&
+                    !DURATION_TOKEN_REGEX.matches(candidateArtist) &&
+                    candidateArtist.lowercase(Locale.US) !in GENERIC_MUSIC_TYPE_LABELS
+                ) {
+                    artistName = candidateArtist
+                }
+            }
+        }
+
+        // Also check flexColumns / fixedColumns / lengthText / thumbnailOverlays if present on two-row items
+        if (durationText.isBlank()) {
+            val fixedColumns = renderer.optJSONArray("fixedColumns")
+            if (fixedColumns != null) {
+                for (i in 0 until fixedColumns.length()) {
+                    val fixedText = extractDirectTextOnly(
+                        fixedColumns.optJSONObject(i)
+                            ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                            ?.optJSONObject("text")
+                    ).trim()
+                    val cleanDur = extractCleanDurationToken(fixedText)
+                    if (cleanDur.isNotBlank()) durationText = cleanDur
+                }
+            }
+        }
+        if (durationText.isBlank()) {
+            val flexColumns = renderer.optJSONArray("flexColumns")
+            if (flexColumns != null) {
+                for (i in 0 until flexColumns.length()) {
+                    val textObj = flexColumns.optJSONObject(i)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")
+                    val cleanDur = extractCleanDurationToken(extractDirectTextOnly(textObj))
+                    if (cleanDur.isNotBlank()) durationText = cleanDur
+                }
+            }
+        }
+        if (durationText.isBlank()) {
+            val rawLength = extractDirectTextOnly(renderer.optJSONObject("lengthText")).trim()
+            if (isShortsLabel(rawLength)) return null
+            if (rawLength.equals("LIVE", ignoreCase = true)) isLive = true
+            durationText = extractCleanDurationToken(rawLength)
+        }
+        if (durationText.isBlank()) {
+            val overlayDur = extractDurationFromThumbnailOverlays(
+                overlays = renderer.optJSONArray("thumbnailOverlays"),
+                onShortsDetected = { isShortsDetected = true },
+                onLiveDetected = { isLive = true }
+            )
+            if (isShortsDetected) return null
+            if (overlayDur.isNotBlank()) durationText = overlayDur
+        }
+        if (durationText.isBlank()) {
+            val lengthSec = renderer.optString("lengthSeconds").toLongOrNull()
+                ?: renderer.optLong("lengthSeconds", 0L).takeIf { it > 0L }
+            if (lengthSec != null && lengthSec > 0L) {
+                durationText = formatDurationSeconds(lengthSec)
             }
         }
 
         if (hasLiveBadge(renderer.optJSONArray("subtitleBadges"))) {
             isLive = true
+        }
+        if (isLive) {
+            durationText = ""
         }
 
         return VideoItem(

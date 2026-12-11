@@ -1,1 +1,1 @@
-- Hardened app stability across playback, audio fading, Music queues, and scrolling by fixing edge-case bugs and race conditions
+- Added actual video and song duration badges to thumbnails across Home, Music, Search, Subscriptions, and Up Next

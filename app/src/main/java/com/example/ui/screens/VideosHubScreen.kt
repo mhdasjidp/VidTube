@@ -2516,9 +2516,20 @@ fun VidMateVideoCard(
                 }
             }
 
-            // Bottom-right dark pill badge showing video duration or LIVE status
-            val isLiveCard = item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
-            val badgeLabel = if (isLiveCard) "LIVE" else item.durationText
+            // Bottom-right dark pill badge showing actual video/song duration or LIVE status
+            val isLiveCard = item.isLive || item.duration.equals("LIVE", ignoreCase = true)
+            val cleanDurationLabel = item.duration.trim().takeIf {
+                it.isNotBlank() &&
+                    !it.equals("VIDEO", ignoreCase = true) &&
+                    !it.equals("LIVE", ignoreCase = true) &&
+                    !it.equals("SHORTS", ignoreCase = true) &&
+                    !it.equals("SHORT", ignoreCase = true)
+            }.orEmpty()
+            val badgeLabel = when {
+                isLiveCard -> "LIVE"
+                cleanDurationLabel.isNotBlank() -> cleanDurationLabel
+                else -> ""
+            }
             if (badgeLabel.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
@@ -2531,6 +2542,13 @@ fun VidMateVideoCard(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 10.dp, bottom = 9.dp)
+                        .testTag(
+                            if (isLiveCard) {
+                                "video_live_badge_${item.videoId}"
+                            } else {
+                                "video_duration_badge_${item.videoId}"
+                            }
+                        )
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2550,9 +2568,12 @@ fun VidMateVideoCard(
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 11.5.sp
+                                fontSize = 11.5.sp,
+                                fontFeatureSettings = "tnum"
                             ),
-                            color = Color.White
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

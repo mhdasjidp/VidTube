@@ -1,8 +1,8 @@
 {
-  "versionCode": 127,
-  "versionName": "1.0.127",
-  "publishedAt": "2026-12-11T06:32:10Z",
+  "versionCode": 130,
+  "versionName": "1.0.130",
+  "publishedAt": "2026-12-11T07:56:42Z",
   "changelog": [
-    "Hardened app stability across playback, audio fading, Music queues, and scrolling by fixing edge-case bugs and race conditions"
+    "Added actual video and song duration badges to thumbnails across Home, Music, Search, Subscriptions, and Up Next"
   ]
 }
