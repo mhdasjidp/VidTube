@@ -1,1 +1,1 @@
-- Fixed Auto video quality mode so it properly releases previous manual resolution locks and adapts automatically
+- Added a centered buffering spinner overlay when video playback stalls on slow or unstable internet

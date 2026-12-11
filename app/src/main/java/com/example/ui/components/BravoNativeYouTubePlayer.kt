@@ -254,6 +254,7 @@ object NativeYouTubePlayerEngine {
     private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
+    private const val BUFFERING_DEBOUNCE_MS = 300L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var playerWebView: BackgroundAwareWebView? = null
@@ -303,6 +304,7 @@ object NativeYouTubePlayerEngine {
     }
 
     private val fatalPlaybackTimeoutRunnable = Runnable {
+        clearMidPlaybackBufferingOnMain()
         val current = _state.value
         if (!current.isVideoReadyForDisplay && current.stream != null) {
             _state.value = current.copy(
@@ -330,6 +332,49 @@ object NativeYouTubePlayerEngine {
 
     private val _progressState = MutableStateFlow(PlaybackProgressState())
     val progressState: StateFlow<PlaybackProgressState> = _progressState.asStateFlow()
+
+    /**
+     * Dedicated leaf StateFlow for debounced mid-playback buffering/network stalls
+     * (distinct from the 0ms-snap initial video-load curtain `!isVideoReadyForDisplay`).
+     * Collected strictly inside leaf Watch-player composables so feeds never recompose.
+     */
+    private val _isMidPlaybackBuffering = MutableStateFlow(false)
+    val isMidPlaybackBuffering: StateFlow<Boolean> = _isMidPlaybackBuffering.asStateFlow()
+
+    private val bufferingDebounceRunnable = Runnable {
+        val current = _state.value
+        val webView = playerWebView
+        if (current.stream != null &&
+            current.isVideoReadyForDisplay &&
+            !current.hasFatalPlaybackError &&
+            webView?.userExplicitlyPaused != true
+        ) {
+            _isMidPlaybackBuffering.value = true
+        }
+    }
+
+    private fun scheduleMidPlaybackBufferingOnMain() {
+        val current = _state.value
+        val webView = playerWebView
+        if (current.stream == null ||
+            !current.isVideoReadyForDisplay ||
+            current.hasFatalPlaybackError ||
+            webView?.userExplicitlyPaused == true
+        ) {
+            clearMidPlaybackBufferingOnMain()
+            return
+        }
+        if (_isMidPlaybackBuffering.value) return
+        mainHandler.removeCallbacks(bufferingDebounceRunnable)
+        mainHandler.postDelayed(bufferingDebounceRunnable, BUFFERING_DEBOUNCE_MS)
+    }
+
+    private fun clearMidPlaybackBufferingOnMain() {
+        mainHandler.removeCallbacks(bufferingDebounceRunnable)
+        if (_isMidPlaybackBuffering.value) {
+            _isMidPlaybackBuffering.value = false
+        }
+    }
 
     val playbackSpeeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -1661,7 +1706,24 @@ object NativeYouTubePlayerEngine {
                         if (p2 && p2.catch) p2.catch(function(){});
                     }
                 });
+                v.addEventListener('waiting', function() {
+                    if (!v.paused && !v.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                            window.BravoPlayerBridge.onVideoBufferingEvent(true);
+                        }
+                    }
+                });
+                v.addEventListener('stalled', function() {
+                    if (!v.paused && !v.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                            window.BravoPlayerBridge.onVideoBufferingEvent(true);
+                        }
+                    }
+                });
                 v.addEventListener('canplay', function() {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(false);
+                    }
                     if (Date.now() < window.__vidtubeQualityResumeGuardUntil && v.paused && !window.__vidtubeUserPaused && !window.__bravoUserPaused) {
                         window.bravoPlay();
                     }
@@ -1677,6 +1739,9 @@ object NativeYouTubePlayerEngine {
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(1);
                 });
                 v.addEventListener('playing', function() {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(false);
+                    }
                     window.__bravoInternalAllowPause = false;
                     window.enforceBravoUnmute();
                     detectAndReportDirectLiveStatus(v);
@@ -1765,6 +1830,9 @@ object NativeYouTubePlayerEngine {
                     }
                 });
                 v.addEventListener('pause', function() {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(false);
+                    }
                     if (!window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__bravoInternalAllowPause && !window.__vidtubeInternalSwitch && !v.ended) {
                         if (Date.now() < window.__vidtubeQualityResumeGuardUntil) {
                             setTimeout(function() {
@@ -1778,7 +1846,15 @@ object NativeYouTubePlayerEngine {
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(2);
                 });
                 v.addEventListener('ended', function() {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(false);
+                    }
                     if (window.BravoPlayerBridge) window.BravoPlayerBridge.onStateChanged(0);
+                });
+                v.addEventListener('error', function() {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(false);
+                    }
                 });
             }
 
@@ -2097,6 +2173,50 @@ object NativeYouTubePlayerEngine {
         })();
     """
 
+    /**
+     * Document-start HTML5 `<video>` buffering/stall listener injected into both
+     * `youtube-nocookie.com/embed` iframes and `m.youtube.com/watch` pages.
+     * Reports mid-playback stalls on `waiting`/`stalled` (while `!video.paused && !video.ended`)
+     * and immediately clears buffering on `playing`, `canplay`, `pause`, `ended`, and `error`.
+     */
+    private const val VIDEO_BUFFERING_MONITOR_DOCUMENT_START_SCRIPT = """
+        (function() {
+            if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return;
+            if (window.__vidtubeBufferingMonitorBound) return;
+            window.__vidtubeBufferingMonitorBound = true;
+
+            function reportBuffering(isBuffering) {
+                try {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                        window.BravoPlayerBridge.onVideoBufferingEvent(!!isBuffering);
+                    }
+                } catch (_) {}
+            }
+
+            function handleStallEvent(e) {
+                var t = e && e.target;
+                if (!t || t.tagName !== 'VIDEO') return;
+                if (!t.paused && !t.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                    reportBuffering(true);
+                }
+            }
+
+            function handleClearEvent(e) {
+                var t = e && e.target;
+                if (!t || t.tagName !== 'VIDEO') return;
+                reportBuffering(false);
+            }
+
+            document.addEventListener('waiting', handleStallEvent, true);
+            document.addEventListener('stalled', handleStallEvent, true);
+            document.addEventListener('playing', handleClearEvent, true);
+            document.addEventListener('canplay', handleClearEvent, true);
+            document.addEventListener('pause', handleClearEvent, true);
+            document.addEventListener('ended', handleClearEvent, true);
+            document.addEventListener('error', handleClearEvent, true);
+        })();
+    """
+
     private fun isMobileWatchFallbackUrl(url: String): Boolean {
         val lower = url.lowercase()
         return lower.contains("m.youtube.com/watch") ||
@@ -2199,6 +2319,13 @@ object NativeYouTubePlayerEngine {
                         setOf("*")
                     )
                 }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        VIDEO_BUFFERING_MONITOR_DOCUMENT_START_SCRIPT,
+                        setOf("*")
+                    )
+                }
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -2294,6 +2421,10 @@ object NativeYouTubePlayerEngine {
                         )
                         view?.evaluateJavascript(
                             QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT,
+                            null
+                        )
+                        view?.evaluateJavascript(
+                            VIDEO_BUFFERING_MONITOR_DOCUMENT_START_SCRIPT,
                             null
                         )
                     }
@@ -2453,6 +2584,7 @@ object NativeYouTubePlayerEngine {
             mainHandler.post {
                 if (requestId != currentPlaybackRequestId) return@post
                 mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                clearMidPlaybackBufferingOnMain()
                 internalAllowPause = false
                 val current = _state.value
                 _state.value = current.copy(
@@ -2532,6 +2664,7 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onLiveStallRecoveryExhausted() {
             mainHandler.post {
+                clearMidPlaybackBufferingOnMain()
                 val current = _state.value
                 val vid = current.videoId ?: currentLoadedVideoId
                 if (!isDirectWatchFallbackActive && vid.isNotBlank()) {
@@ -2541,6 +2674,17 @@ object NativeYouTubePlayerEngine {
                         isBuffering = false,
                         showReconnectLivePill = true
                     )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onVideoBufferingEvent(isBuffering: Boolean) {
+            mainHandler.post {
+                if (isBuffering) {
+                    scheduleMidPlaybackBufferingOnMain()
+                } else {
+                    clearMidPlaybackBufferingOnMain()
                 }
             }
         }
@@ -2562,6 +2706,16 @@ object NativeYouTubePlayerEngine {
                     return@post
                 }
                 val userPaused = webView?.userExplicitlyPaused == true
+                when (ytState) {
+                    3 -> {
+                        if (!userPaused) {
+                            scheduleMidPlaybackBufferingOnMain()
+                        } else {
+                            clearMidPlaybackBufferingOnMain()
+                        }
+                    }
+                    1, 2, 0 -> clearMidPlaybackBufferingOnMain()
+                }
                 val playing = when (ytState) {
                     1 -> true
                     3 -> !userPaused
@@ -2696,6 +2850,7 @@ object NativeYouTubePlayerEngine {
                     mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
                 }
                 if (isActuallyPlaying) {
+                    clearMidPlaybackBufferingOnMain()
                     internalAllowPause = false
                     webView?.userExplicitlyPaused = false
                 }
@@ -2872,6 +3027,7 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onPlayerError(errorCode: Int) {
             mainHandler.post {
+                clearMidPlaybackBufferingOnMain()
                 // Silent Fallback: on IFrame Error 101, 150, 152, 153, or 5, keep isVideoReadyForDisplay = false
                 // and silently switch to the isolated m.youtube.com fallback player
                 val videoId = _state.value.videoId ?: currentLoadedVideoId
@@ -3004,6 +3160,7 @@ object NativeYouTubePlayerEngine {
      */
     private fun activateDirectWatchFallback(videoId: String) {
         val webView = playerWebView ?: return
+        clearMidPlaybackBufferingOnMain()
         internalAllowPause = false
         webView.isPlayerSessionActive = true
         webView.userExplicitlyPaused = false
@@ -3253,6 +3410,7 @@ object NativeYouTubePlayerEngine {
         currentPlaybackRequestId += 1L
         val reqId = currentPlaybackRequestId
         internalAllowPause = true
+        clearMidPlaybackBufferingOnMain()
 
         _progressState.value = PlaybackProgressState()
         _state.value = _state.value.copy(
@@ -5356,6 +5514,7 @@ object NativeYouTubePlayerEngine {
         val currentlyPlaying = _state.value.isPlaying
         val webView = playerWebView ?: return
         if (currentlyPlaying) {
+            clearMidPlaybackBufferingOnMain()
             webView.userExplicitlyPaused = true
             qualitySwitchResumeGuardUntilMs = 0L
             _state.value = _state.value.copy(isPlaying = false)
@@ -5548,6 +5707,7 @@ object NativeYouTubePlayerEngine {
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
         mainHandler.removeCallbacks(clearFullscreenGuardRunnable)
         mainHandler.removeCallbacks(postTransitionWakeRunnable)
+        clearMidPlaybackBufferingOnMain()
         pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDirectSwitchRunnable = null
         wasPlayingBeforePendingSwitch = false
@@ -5602,6 +5762,7 @@ object NativeYouTubePlayerEngine {
 
     fun pauseIfBackgroundPlaybackDisabled() {
         if (isTransitioningFullscreen) return
+        clearMidPlaybackBufferingOnMain()
         playerWebView?.let { webView ->
             webView.userExplicitlyPaused = true
             webView.notifyAppBackgrounded(false)
@@ -6439,28 +6600,16 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
 
-                        Surface(
-                            shape = CircleShape,
-                            color = if (playerState.isLive) playerLiveCrimson else playerPillActiveEmerald,
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    markControlInteraction()
-                                    NativeYouTubePlayerEngine.togglePlayPause()
-                                }
-                                .testTag("native_yt_play_pause")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
-                                )
+                        BravoCenterPlayPauseButton(
+                            isPlaying = playerState.isPlaying,
+                            isLive = playerState.isLive,
+                            playerLiveCrimson = playerLiveCrimson,
+                            playerPillActiveEmerald = playerPillActiveEmerald,
+                            onTogglePlayPause = {
+                                markControlInteraction()
+                                NativeYouTubePlayerEngine.togglePlayPause()
                             }
-                        }
+                        )
 
                         if (!playerState.isLive || (playerState.isDvrEnabled && !playerState.isAtLiveEdge)) {
                             Surface(
@@ -6519,6 +6668,19 @@ fun BravoNativeYouTubePlayer(
                 )
             }
         }
+
+        // 4b. Leaf Centered Frosted Buffering Wheel (pass-through — never intercepts touches)
+        BravoCenteredBufferingOverlay(
+            isCompactMiniMode = isCompactMiniMode,
+            isFullyMinimized = isFullyMinimized,
+            isVideoReadyForDisplay = playerState.isVideoReadyForDisplay,
+            isAudioOnlyMode = playerState.isAudioOnlyMode,
+            hasFatalPlaybackError = playerState.hasFatalPlaybackError,
+            isInTreeMenuOpen = activeInTreeMenu != InTreePlayerMenu.NONE,
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(5f)
+        )
 
         // 5. In-Tree Compose Box Overlay Panel for Video Quality, Subtitles & Playback Speed
         //    (Zero separate Android PopupWindow/Dialog — status bar NEVER pops out and video alignment NEVER shifts!)
@@ -7286,6 +7448,100 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Leaf composable for the center Play/Pause button that collects [NativeYouTubePlayerEngine.isMidPlaybackBuffering]
+ * locally so it hides its Play/Pause icon while the centered buffering wheel is spinning (preventing overlap)
+ * without recomposing outer player containers or feeds.
+ */
+@Composable
+private fun BravoCenterPlayPauseButton(
+    isPlaying: Boolean,
+    isLive: Boolean,
+    playerLiveCrimson: Color,
+    playerPillActiveEmerald: Color,
+    onTogglePlayPause: () -> Unit
+) {
+    val isMidBuffering by NativeYouTubePlayerEngine.isMidPlaybackBuffering.collectAsStateWithLifecycle()
+    val buttonAlpha by animateFloatAsState(
+        targetValue = if (isMidBuffering) 0f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "bravo_center_play_pause_alpha"
+    )
+    Surface(
+        shape = CircleShape,
+        color = if (isLive) playerLiveCrimson else playerPillActiveEmerald,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+        modifier = Modifier
+            .size(56.dp)
+            .graphicsLayer { alpha = buttonAlpha }
+            .clip(CircleShape)
+            .clickable(onClick = onTogglePlayPause)
+            .testTag("native_yt_play_pause")
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                tint = Color.White,
+                modifier = Modifier.size(30.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Leaf centered frosted buffering wheel overlay collected strictly inside the Watch player.
+ * Pass-through (no pointer/click modifiers) so users can freely tap to toggle controls,
+ * pause, seek, or switch quality while playback recovers on poor internet.
+ */
+@Composable
+private fun BravoCenteredBufferingOverlay(
+    isCompactMiniMode: Boolean,
+    isFullyMinimized: Boolean,
+    isVideoReadyForDisplay: Boolean,
+    isAudioOnlyMode: Boolean,
+    hasFatalPlaybackError: Boolean,
+    isInTreeMenuOpen: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val isMidBuffering by NativeYouTubePlayerEngine.isMidPlaybackBuffering.collectAsStateWithLifecycle()
+    val showSpinner = isMidBuffering &&
+        !isCompactMiniMode &&
+        !isFullyMinimized &&
+        isVideoReadyForDisplay &&
+        !isAudioOnlyMode &&
+        !hasFatalPlaybackError &&
+        !isInTreeMenuOpen
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+    ) {
+        AnimatedVisibility(
+            visible = showSpinner,
+            enter = fadeIn(tween(durationMillis = 150)),
+            exit = fadeOut(tween(durationMillis = 150))
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color(0xAA11161F),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .size(64.dp)
+                    .testTag("native_yt_buffering_spinner")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(36.dp)
+                    )
                 }
             }
         }
