@@ -247,6 +247,8 @@ object YouTubeFeedRepository {
     private const val MUSIC_ORIGIN = "https://music.youtube.com"
     private const val MUSIC_BROWSE_ENDPOINT =
         "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+    private const val MUSIC_NEXT_ENDPOINT =
+        "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
     private const val WEB_REMIX_CLIENT_NAME = "WEB_REMIX"
     private const val WEB_REMIX_CLIENT_ID = "67"
     private const val WEB_REMIX_CLIENT_VERSION = "1.20241201.01.00"
@@ -256,6 +258,7 @@ object YouTubeFeedRepository {
     private const val MUSIC_CONT_PREFIX_BROWSE = "yt_music_browse:"
     private const val MUSIC_CONT_PREFIX_SEARCH = "yt_music_search:"
     private const val MIN_MUSIC_PRIMARY_TRACKS = 6
+    private const val MIN_MUSIC_UP_NEXT_TRACKS = 4
     private const val MIN_SONG_DURATION_SECONDS = 45
     private const val MAX_SONG_DURATION_SECONDS = 600
 
@@ -283,6 +286,7 @@ object YouTubeFeedRepository {
 
     private val feedCache = ConcurrentHashMap<String, CachedPage>()
     private val relatedCache = ConcurrentHashMap<String, List<VideoFeedItem>>()
+    private val musicUpNextCache = ConcurrentHashMap<String, List<VideoItem>>()
     private val channelVideosCache = ConcurrentHashMap<String, CachedPage>()
     @Volatile
     private var cachedSubscribedChannels: List<SubscribedChannel> = emptyList()
@@ -2833,11 +2837,12 @@ object YouTubeFeedRepository {
 
     private fun postMusicInnerTubeJson(
         payload: JSONObject,
-        allowAuth: Boolean = true
+        allowAuth: Boolean = true,
+        endpoint: String = MUSIC_BROWSE_ENDPOINT
     ): JSONObject? {
         val authHeaders = if (allowAuth) buildMusicAuthHeaders() else emptyMap()
         val requestBuilder = Request.Builder()
-            .url(MUSIC_BROWSE_ENDPOINT)
+            .url(endpoint)
             .header("User-Agent", WEB_USER_AGENT)
             .header("Content-Type", "application/json")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -2854,7 +2859,7 @@ object YouTubeFeedRepository {
         return runCatching {
             httpClient.newCall(requestBuilder.build()).execute().use { response ->
                 if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
-                    return postMusicInnerTubeJson(payload, allowAuth = false)
+                    return postMusicInnerTubeJson(payload, allowAuth = false, endpoint = endpoint)
                 }
                 if (!response.isSuccessful) return null
                 val raw = response.body?.string().orEmpty()
@@ -2862,6 +2867,234 @@ object YouTubeFeedRepository {
                 JSONObject(raw)
             }
         }.getOrNull()
+    }
+
+    /**
+     * Pure-Kotlin song-only "Up Next" radio queue fetcher for the Music section.
+     *
+     * - Primary source: YouTube Music InnerTube `next` (`WEB_REMIX`) with `playlistId = "RDAMVM<videoId>"`
+     *   and `videoId = <videoId>`, passing existing session cookies if signed in.
+     * - Parses `playlistPanelVideoRenderer` items, excludes the currently playing track, and enforces
+     *   [isStrictMusicSongItem] (no Shorts, no live streams, duration 45s–10:00, no podcasts/trailers/vlogs/etc.).
+     * - Fallback: if fewer than 4 songs are returned, filters standard [fetchRelatedVideos] through
+     *   [isStrictMusicSongItem] and, if still below 4, appends tracks from [fetchMusicSongs].
+     * - Deduplicates by `videoId` on [Dispatchers.Default] and returns immutable [VideoItem] objects.
+     */
+    suspend fun fetchMusicUpNext(videoId: String): List<VideoItem> = withContext(Dispatchers.IO) {
+        val cleanId = videoId.trim()
+        if (!STRICT_VIDEO_ID_REGEX.matches(cleanId)) return@withContext emptyList()
+
+        musicUpNextCache[cleanId]?.let { cached ->
+            if (cached.isNotEmpty()) return@withContext cached
+        }
+
+        val combined = mutableListOf<VideoItem>()
+
+        // 1. Primary source: YouTube Music WEB_REMIX /youtubei/v1/next song radio ("RDAMVM<videoId>")
+        val payload = JSONObject().apply {
+            put("context", buildWebRemixContextJson())
+            put("videoId", cleanId)
+            put("playlistId", "RDAMVM$cleanId")
+            put("isAudioOnly", true)
+            put("enablePersistentPlaylistPanel", true)
+        }
+        val musicNextRoot = postMusicInnerTubeJson(
+            payload = payload,
+            endpoint = MUSIC_NEXT_ENDPOINT
+        )
+        if (musicNextRoot != null) {
+            combined.addAll(
+                parseMusicUpNextFromWebRemixJson(
+                    root = musicNextRoot,
+                    excludeVideoId = cleanId
+                )
+            )
+        }
+
+        var filtered = withContext(Dispatchers.Default) {
+            combined
+                .asSequence()
+                .filter { it.videoId != cleanId && isStrictMusicSongItem(it) }
+                .distinctBy { it.videoId }
+                .toList()
+        }
+
+        // 2. Fallback A: Filter standard Up Next related videos through the strict song-only filter
+        if (filtered.size < MIN_MUSIC_UP_NEXT_TRACKS) {
+            val standardRelated = runCatching {
+                fetchRelatedVideos(videoId = cleanId)
+            }.getOrDefault(emptyList())
+            if (standardRelated.isNotEmpty()) {
+                val fallbackRelatedSongs = withContext(Dispatchers.Default) {
+                    standardRelated
+                        .asSequence()
+                        .map(::normalizeFallbackMusicTrack)
+                        .filter { it.videoId != cleanId && isStrictMusicSongItem(it) }
+                        .toList()
+                }
+                if (fallbackRelatedSongs.isNotEmpty()) {
+                    filtered = withContext(Dispatchers.Default) {
+                        (filtered + fallbackRelatedSongs)
+                            .distinctBy { it.videoId }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback B: Append songs from the Music home feed so Music Up Next is never empty
+        if (filtered.size < MIN_MUSIC_UP_NEXT_TRACKS) {
+            val musicFeedSongs = runCatching {
+                fetchMusicSongs().getOrNull()?.items.orEmpty()
+            }.getOrDefault(emptyList())
+            if (musicFeedSongs.isNotEmpty()) {
+                filtered = withContext(Dispatchers.Default) {
+                    (filtered + musicFeedSongs.filter { it.videoId != cleanId && isStrictMusicSongItem(it) })
+                        .distinctBy { it.videoId }
+                }
+            }
+        }
+
+        if (filtered.isNotEmpty()) {
+            musicUpNextCache[cleanId] = filtered
+        }
+        filtered
+    }
+
+    internal fun parseMusicUpNextFromWebRemixJson(
+        root: JSONObject,
+        excludeVideoId: String
+    ): List<VideoItem> {
+        val collected = LinkedHashMap<String, VideoItem>()
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 32 || collected.size >= 40) return
+            when (node) {
+                is JSONObject -> {
+                    // Handle wrapper renderers by preferring primaryRenderer (skip duplicate counterpart)
+                    val wrapper = node.optJSONObject("playlistPanelVideoWrapperRenderer")
+                    if (wrapper != null) {
+                        wrapper.optJSONObject("primaryRenderer")
+                            ?.optJSONObject("playlistPanelVideoRenderer")
+                            ?.let { renderer ->
+                                parsePlaylistPanelVideoRenderer(renderer, excludeVideoId)?.let { song ->
+                                    collected.putIfAbsent(song.videoId, song)
+                                }
+                            }
+                        return
+                    }
+
+                    node.optJSONObject("playlistPanelVideoRenderer")?.let { renderer ->
+                        parsePlaylistPanelVideoRenderer(renderer, excludeVideoId)?.let { song ->
+                            collected.putIfAbsent(song.videoId, song)
+                        }
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        if (key == "playlistPanelVideoRenderer" ||
+                            key == "playlistPanelVideoWrapperRenderer" ||
+                            key == "counterpart"
+                        ) {
+                            continue
+                        }
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
+        return collected.values.toList()
+    }
+
+    private fun parsePlaylistPanelVideoRenderer(
+        renderer: JSONObject,
+        excludeVideoId: String
+    ): VideoItem? {
+        if (renderer.optBoolean("unplayable", false) || renderer.optJSONObject("unplayableText") != null) {
+            return null
+        }
+        if (containsShortOrReelEndpoint(renderer)) return null
+
+        val directVideoId = extractDirectStrictVideoId(renderer.optString("videoId"))
+            .ifEmpty {
+                extractDirectStrictVideoId(
+                    renderer.optJSONObject("navigationEndpoint")
+                        ?.optJSONObject("watchEndpoint")
+                        ?.optString("videoId")
+                )
+            }
+        if (directVideoId.isEmpty() || directVideoId == excludeVideoId) return null
+
+        val title = extractText(renderer.optJSONObject("title")).trim()
+        if (title.isBlank()) return null
+
+        val durationText = extractText(renderer.optJSONObject("lengthText")).trim()
+        var isLive = durationText.equals("LIVE", ignoreCase = true) ||
+            hasLiveBadge(renderer.optJSONArray("badges"))
+
+        val artistName = extractMusicPanelArtistName(
+            bylineObj = renderer.optJSONObject("shortBylineText")
+                ?: renderer.optJSONObject("longBylineText"),
+            onLiveDetected = { isLive = true }
+        )
+
+        return VideoItem(
+            videoId = directVideoId,
+            title = title,
+            channelName = artistName.ifBlank { "YouTube Music" },
+            channelAvatarUrl = "",
+            thumbnailUrl = "https://i.ytimg.com/vi/$directVideoId/hqdefault.jpg",
+            durationText = durationText,
+            viewCountText = "",
+            publishedTimeText = "",
+            isLive = isLive
+        )
+    }
+
+    private fun extractMusicPanelArtistName(
+        bylineObj: JSONObject?,
+        onLiveDetected: () -> Unit
+    ): String {
+        if (bylineObj == null) return ""
+        val runs = bylineObj.optJSONArray("runs")
+        if (runs != null && runs.length() > 0) {
+            val builder = StringBuilder()
+            for (i in 0 until runs.length()) {
+                val rawToken = runs.optJSONObject(i)?.optString("text").orEmpty()
+                val token = rawToken.trim()
+                if (token.isBlank()) continue
+                if (token == "•" || token == "·") {
+                    if (builder.isNotEmpty()) break else continue
+                }
+                if (token.equals("LIVE", ignoreCase = true) ||
+                    token.contains("watching", ignoreCase = true)
+                ) {
+                    onLiveDetected()
+                    continue
+                }
+                if (DURATION_TOKEN_REGEX.matches(token) ||
+                    token.contains("play", ignoreCase = true) ||
+                    token.contains("view", ignoreCase = true) ||
+                    token.lowercase(Locale.US) in GENERIC_MUSIC_TYPE_LABELS
+                ) {
+                    continue
+                }
+                builder.append(rawToken)
+            }
+            val cleaned = builder.toString().trim().trimEnd(',', '&', '-', '•', '·').trim()
+            if (cleaned.isNotBlank()) return cleaned
+        }
+        val plain = extractText(bylineObj).trim()
+        val beforeDot = plain.substringBefore("•").substringBefore("·").trim()
+        return if (beforeDot.lowercase(Locale.US) in GENERIC_MUSIC_TYPE_LABELS) "" else beforeDot
     }
 
     private fun executeMusicWebRemixBrowseRequest(

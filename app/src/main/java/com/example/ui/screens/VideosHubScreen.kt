@@ -291,6 +291,8 @@ fun VideosHubScreen(
     var extractionFailureReason by remember { mutableStateOf("") }
     var relatedVideos by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var isLoadingRelated by remember { mutableStateOf(false) }
+    var isMusicSession by remember { mutableStateOf(false) }
+    var relatedVideosJob by remember { mutableStateOf<Job?>(null) }
     var extractionJob by remember { mutableStateOf<Job?>(null) }
 
     // Native Video Comments state (works in both Guest Mode and Signed-In Mode)
@@ -339,9 +341,11 @@ fun VideosHubScreen(
 
     fun dismissActivePlayerAnimated(afterClose: (() -> Unit)? = null) {
         extractionJob?.cancel()
+        relatedVideosJob?.cancel()
         commentsJob?.cancel()
         commentsPaginationJob?.cancel()
         isCommentsPanelOpen = false
+        isMusicSession = false
         coroutineScope.launch {
             if (!isWatchSheetExpanded) {
                 miniDismissFraction.animateTo(
@@ -350,6 +354,7 @@ fun VideosHubScreen(
                 )
             }
             commentsUiState = VideoCommentsUiState()
+            relatedVideos = emptyList()
             NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
             activeWatchItem = null
             isWatchSheetExpanded = false
@@ -454,6 +459,47 @@ fun VideosHubScreen(
         }
     }
 
+    fun loadUpNextForActiveVideo(
+        item: VideoFeedItem,
+        musicSession: Boolean
+    ) {
+        relatedVideosJob?.cancel()
+        relatedVideosJob = coroutineScope.launch {
+            isLoadingRelated = true
+            val resolvedRelated = if (musicSession) {
+                val fetchedMusicUpNext = YouTubeFeedRepository.fetchMusicUpNext(item.videoId)
+                if (fetchedMusicUpNext.isNotEmpty()) {
+                    fetchedMusicUpNext
+                } else {
+                    withContext(Dispatchers.Default) {
+                        feedItems
+                            .asSequence()
+                            .filter {
+                                it.videoId != item.videoId &&
+                                    YouTubeFeedRepository.isStrictMusicSongItem(it)
+                            }
+                            .distinctBy { it.videoId }
+                            .toList()
+                    }
+                }
+            } else {
+                YouTubeFeedRepository.fetchRelatedVideos(
+                    videoId = item.videoId,
+                    fallbackTitle = item.title,
+                    fallbackChannel = item.channelName
+                )
+            }
+            if (activeWatchItem?.videoId != item.videoId || isMusicSession != musicSession) {
+                return@launch
+            }
+            relatedVideos = resolvedRelated
+            NativeYouTubePlayerEngine.updateUpNextCandidates(
+                if (musicSession) resolvedRelated else resolvedRelated.ifEmpty { feedItems }
+            )
+            isLoadingRelated = false
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         NativeYouTubePlayerEngine.onVideosHubPlaybackExhausted = { failedVideoId, reason ->
             if (activeWatchItem?.videoId == failedVideoId) {
@@ -484,19 +530,10 @@ fun VideosHubScreen(
                         videoId = mergedItem.videoId,
                         sortOrder = CommentSortOrder.TOP
                     )
-                    coroutineScope.launch {
-                        isLoadingRelated = true
-                        val fetchedRelated = YouTubeFeedRepository.fetchRelatedVideos(
-                            videoId = mergedItem.videoId,
-                            fallbackTitle = mergedItem.title,
-                            fallbackChannel = mergedItem.channelName
-                        )
-                        relatedVideos = fetchedRelated
-                        NativeYouTubePlayerEngine.updateUpNextCandidates(
-                            fetchedRelated.ifEmpty { feedItems }
-                        )
-                        isLoadingRelated = false
-                    }
+                    loadUpNextForActiveVideo(
+                        item = mergedItem,
+                        musicSession = isMusicSession
+                    )
                 }
             }
         }
@@ -656,7 +693,7 @@ fun VideosHubScreen(
                 loadedFeedKey = targetFeedKey
                 feedItems = dedupedItems
                 continuationToken = page.continuationToken
-                if (relatedVideos.isEmpty()) {
+                if (relatedVideos.isEmpty() && !isMusicSession) {
                     NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
                 }
                 if (dedupedItems.isEmpty()) {
@@ -756,7 +793,7 @@ fun VideosHubScreen(
                         if (appended.isEmpty()) currentSnapshot else currentSnapshot + appended
                     }
                     feedItems = mergedItems
-                    if (relatedVideos.isEmpty()) {
+                    if (relatedVideos.isEmpty() && !isMusicSession) {
                         NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
                     }
                 }
@@ -1030,7 +1067,8 @@ fun VideosHubScreen(
 
     fun startNativeVideoPlayback(
         item: VideoFeedItem,
-        audioOnly: Boolean = false
+        audioOnly: Boolean = false,
+        preserveMusicSession: Boolean = false
     ) {
         val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
         val desiredOverrideQuality = when {
@@ -1039,6 +1077,15 @@ fun VideosHubScreen(
                 NativeYouTubePlayerEngine.getLastNonAudioQuality()
             else -> null
         }
+
+        val nextMusicSession = if (preserveMusicSession) {
+            isMusicSession
+        } else {
+            selectedCategory == VideoFeedCategory.MUSIC &&
+                activeSearchQuery.isBlank() &&
+                selectedSubscribedChannel == null
+        }
+        isMusicSession = nextMusicSession
 
         // Synchronously update player state (increment playbackRequestId, set isVideoReadyForDisplay = false,
         // reset positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false) BEFORE any WebView load command
@@ -1068,37 +1115,23 @@ fun VideosHubScreen(
             onShowStatusNotice("Starting background audio: ${item.title}")
         }
 
-        // Fetch related "Up Next" videos/songs in parallel and keep Up Next auto-play candidates synced
-        val startedFromMusicSection = selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank()
-        NativeYouTubePlayerEngine.updateUpNextCandidates(feedItems)
-        coroutineScope.launch {
-            isLoadingRelated = true
-            val fetchedRelated = YouTubeFeedRepository.fetchRelatedVideos(
-                videoId = item.videoId,
-                fallbackTitle = item.title,
-                fallbackChannel = item.channelName
-            )
-            val resolvedRelated = if (startedFromMusicSection) {
-                val songRelated = withContext(Dispatchers.Default) {
-                    fetchedRelated
-                        .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
-                        .distinctBy { it.videoId }
+        // Keep auto-next candidates strictly song-only during Music sessions and fetch Up Next in parallel
+        val interimCandidates = if (nextMusicSession) {
+            relatedVideos
+                .filter { it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it) }
+                .ifEmpty {
+                    feedItems.filter {
+                        it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it)
+                    }
                 }
-                if (songRelated.size >= 4) {
-                    songRelated
-                } else {
-                    val remainingFeedSongs = feedItems.filter { it.videoId != item.videoId }
-                    (songRelated + remainingFeedSongs).distinctBy { it.videoId }
-                }
-            } else {
-                fetchedRelated
-            }
-            relatedVideos = resolvedRelated
-            NativeYouTubePlayerEngine.updateUpNextCandidates(
-                resolvedRelated.ifEmpty { feedItems }
-            )
-            isLoadingRelated = false
+        } else {
+            feedItems
         }
+        NativeYouTubePlayerEngine.updateUpNextCandidates(interimCandidates)
+        loadUpNextForActiveVideo(
+            item = item,
+            musicSession = nextMusicSession
+        )
     }
 
     DisposableEffect(Unit) {
@@ -1117,7 +1150,8 @@ fun VideosHubScreen(
                 )
             startNativeVideoPlayback(
                 item = matchedItem,
-                audioOnly = false
+                audioOnly = false,
+                preserveMusicSession = isMusicSession && relatedVideos.any { it.videoId == interceptedVideoId }
             )
         }
         onDispose {
@@ -1707,10 +1741,10 @@ fun VideosHubScreen(
                     dismissActivePlayerAnimated()
                 },
                 onSelectRelatedVideo = { nextItem ->
-                    startNativeVideoPlayback(nextItem, audioOnly = false)
+                    startNativeVideoPlayback(nextItem, audioOnly = false, preserveMusicSession = true)
                 },
                 onPlayRelatedAudioOnly = { nextItem ->
-                    startNativeVideoPlayback(nextItem, audioOnly = true)
+                    startNativeVideoPlayback(nextItem, audioOnly = true, preserveMusicSession = true)
                 },
                 onOpenInBrowserTab = { vid ->
                     dismissActivePlayerAnimated {

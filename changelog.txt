@@ -1,1 +1,1 @@
-- Fixed 1:1 Music album art and square videos to scale cleanly to full player height and stay perfectly centered
+- Updated Up Next and auto-play to stay strictly song-only when playing tracks from the Music section

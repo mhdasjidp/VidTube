@@ -1,8 +1,8 @@
 {
-  "versionCode": 118,
-  "versionName": "1.0.118",
-  "publishedAt": "2026-12-11T02:45:17Z",
+  "versionCode": 122,
+  "versionName": "1.0.122",
+  "publishedAt": "2026-12-11T05:58:26Z",
   "changelog": [
-    "Fixed 1:1 Music album art and square videos to scale cleanly to full player height and stay perfectly centered"
+    "Updated Up Next and auto-play to stay strictly song-only when playing tracks from the Music section"
   ]
 }
