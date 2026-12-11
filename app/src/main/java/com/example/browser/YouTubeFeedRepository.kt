@@ -2,6 +2,7 @@ package com.example.browser
 
 import android.webkit.CookieManager
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -294,8 +295,19 @@ object YouTubeFeedRepository {
     private var cachedSubscribedChannelsTimestampMs: Long = 0L
     private const val CACHE_TTL_MS = 8 * 60 * 1000L
 
+    private inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
     fun clearCache() {
         feedCache.clear()
+        relatedCache.clear()
+        musicUpNextCache.clear()
         channelVideosCache.clear()
         cachedSubscribedChannels = emptyList()
         cachedSubscribedChannelsTimestampMs = 0L
@@ -407,7 +419,7 @@ object YouTubeFeedRepository {
         videoId: String,
         like: Boolean
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val cleanId = videoId.trim()
             require(cleanId.isNotEmpty()) { "Invalid video ID" }
             val endpoint = if (like) LIKE_ENDPOINT else REMOVE_LIKE_ENDPOINT
@@ -434,7 +446,7 @@ object YouTubeFeedRepository {
         videoId: String,
         commentText: String
     ): Result<YouTubeCommentItem> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val trimmedText = commentText.trim()
             require(trimmedText.isNotEmpty()) { "Comment cannot be empty." }
             val resolvedParams = createCommentParams?.trim()?.takeIf { it.isNotEmpty() }
@@ -462,7 +474,7 @@ object YouTubeFeedRepository {
         parentCommentId: String,
         commentText: String
     ): Result<YouTubeCommentItem> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val trimmedText = commentText.trim()
             require(trimmedText.isNotEmpty()) { "Reply cannot be empty." }
             val resolvedParams = createReplyParams?.trim()?.takeIf { it.isNotEmpty() }
@@ -582,27 +594,32 @@ object YouTubeFeedRepository {
     suspend fun fetchSubscribedChannels(
         forceRefresh: Boolean = false
     ): Result<List<SubscribedChannel>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             if (!YouTubeAuthManager.isSignedIn()) {
-                return@runCatching emptyList()
+                return@runSuspendCatching emptyList()
             }
             val now = System.currentTimeMillis()
             if (!forceRefresh &&
                 cachedSubscribedChannels.isNotEmpty() &&
                 now - cachedSubscribedChannelsTimestampMs < CACHE_TTL_MS
             ) {
-                return@runCatching cachedSubscribedChannels
+                return@runSuspendCatching cachedSubscribedChannels
             }
 
             val collected = LinkedHashMap<String, SubscribedChannel>()
+            var lastError: Throwable? = null
 
             // 1. Query `FEchannels` (dedicated subscribed channels list)
             val channelsPayload = JSONObject().apply {
                 put("context", buildWebContextJson())
                 put("browseId", "FEchannels")
             }
-            postInnerTubeJson(BROWSE_ENDPOINT, channelsPayload)?.let { root ->
-                parseSubscribedChannelsFromJson(root, collected)
+            runSuspendCatching {
+                postInnerTubeJson(BROWSE_ENDPOINT, channelsPayload)
+            }.onSuccess { root ->
+                root?.let { parseSubscribedChannelsFromJson(it, collected) }
+            }.onFailure { err ->
+                lastError = err
             }
 
             // 2. Also query or inspect `FEsubscriptions` to capture channels with recent uploads & channel Guide/Shelf entries
@@ -610,11 +627,18 @@ object YouTubeFeedRepository {
                 put("context", buildWebContextJson())
                 put("browseId", "FEsubscriptions")
             }
-            postInnerTubeJson(BROWSE_ENDPOINT, subsPayload)?.let { subsRoot ->
-                parseSubscribedChannelsFromJson(subsRoot, collected)
+            runSuspendCatching {
+                postInnerTubeJson(BROWSE_ENDPOINT, subsPayload)
+            }.onSuccess { subsRoot ->
+                subsRoot?.let { parseSubscribedChannelsFromJson(it, collected) }
+            }.onFailure { err ->
+                lastError = err
             }
 
             val resultList = collected.values.toList()
+            if (resultList.isEmpty()) {
+                lastError?.let { throw it }
+            }
             if (resultList.isNotEmpty()) {
                 cachedSubscribedChannels = resultList
                 cachedSubscribedChannelsTimestampMs = now
@@ -633,7 +657,7 @@ object YouTubeFeedRepository {
         continuationToken: String? = null,
         forceRefresh: Boolean = false
     ): Result<VideoFeedPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val cleanChannelId = channelId.trim()
             require(cleanChannelId.isNotEmpty()) { "Invalid channel ID" }
             val cacheKey = "channel:$cleanChannelId"
@@ -643,7 +667,7 @@ object YouTubeFeedRepository {
                     if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                         cached.page.items.isNotEmpty()
                     ) {
-                        return@runCatching cached.page
+                        return@runSuspendCatching cached.page
                     }
                 }
             }
@@ -654,8 +678,8 @@ object YouTubeFeedRepository {
                     put("continuation", continuationToken)
                 }
                 val contRoot = postInnerTubeJson(BROWSE_ENDPOINT, contPayload)
-                    ?: return@runCatching VideoFeedPage(emptyList(), null)
-                return@runCatching parseVideoFeedPageFromJson(contRoot)
+                    ?: return@runSuspendCatching VideoFeedPage(emptyList(), null)
+                return@runSuspendCatching parseVideoFeedPageFromJson(contRoot)
             }
 
             // First try with Videos tab params (`EgZ2aWRlb3PyBgQKAjoA` or channel-provided params)
@@ -664,10 +688,13 @@ object YouTubeFeedRepository {
                 put("browseId", cleanChannelId)
                 put("params", videosParams?.takeIf { it.isNotBlank() } ?: DEFAULT_CHANNEL_VIDEOS_PARAMS)
             }
-            val primaryRoot = postInnerTubeJson(BROWSE_ENDPOINT, primaryPayload)
-            var page = primaryRoot?.let { parseVideoFeedPageFromJson(it) } ?: VideoFeedPage(emptyList(), null)
+            val primaryAttempt = runSuspendCatching {
+                postInnerTubeJson(BROWSE_ENDPOINT, primaryPayload)
+            }
+            var page = primaryAttempt.getOrNull()?.let { parseVideoFeedPageFromJson(it) }
+                ?: VideoFeedPage(emptyList(), null)
 
-            // Fallback to default channel browse (Home tab) if Videos tab params returned empty
+            // Fallback to default channel browse (Home tab) if Videos tab params returned empty or failed
             if (page.items.isEmpty()) {
                 val fallbackPayload = JSONObject().apply {
                     put("context", buildWebContextJson())
@@ -676,6 +703,8 @@ object YouTubeFeedRepository {
                 val fallbackRoot = postInnerTubeJson(BROWSE_ENDPOINT, fallbackPayload)
                 if (fallbackRoot != null) {
                     page = parseVideoFeedPageFromJson(fallbackRoot)
+                } else {
+                    primaryAttempt.exceptionOrNull()?.let { throw it }
                 }
             }
 
@@ -844,7 +873,7 @@ object YouTubeFeedRepository {
         continuationToken: String? = null,
         forceRefresh: Boolean = false
     ): Result<VideoFeedPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val signedIn = YouTubeAuthManager.isSignedIn()
             val effectiveCategory = if (!signedIn && category.isPersonalSection) {
                 VideoFeedCategory.ALL
@@ -865,7 +894,7 @@ object YouTubeFeedRepository {
                     if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                         cached.page.items.isNotEmpty()
                     ) {
-                        return@runCatching cached.page
+                        return@runSuspendCatching cached.page
                     }
                 }
             }
@@ -874,30 +903,44 @@ object YouTubeFeedRepository {
                 // 1. Continuation pagination request
                 !continuationToken.isNullOrBlank() -> {
                     if (effectiveCategory.browseId != null && cleanQuery.isEmpty()) {
-                        val browseContPage = executeBrowseRequest(
-                            browseId = null,
-                            continuationToken = continuationToken
-                        )
-                        if (browseContPage.items.isNotEmpty()) {
+                        val browseAttempt = runSuspendCatching {
+                            executeBrowseRequest(
+                                browseId = null,
+                                continuationToken = continuationToken
+                            )
+                        }
+                        val browseContPage = browseAttempt.getOrNull()
+                        if (browseContPage != null && browseContPage.items.isNotEmpty()) {
                             browseContPage
                         } else {
+                            val searchFallback = executeSearchRequest(
+                                query = null,
+                                continuationToken = continuationToken
+                            )
+                            if (searchFallback.items.isEmpty()) {
+                                browseAttempt.exceptionOrNull()?.let { throw it }
+                            }
+                            searchFallback
+                        }
+                    } else {
+                        val searchAttempt = runSuspendCatching {
                             executeSearchRequest(
                                 query = null,
                                 continuationToken = continuationToken
                             )
                         }
-                    } else {
-                        val searchContPage = executeSearchRequest(
-                            query = null,
-                            continuationToken = continuationToken
-                        )
-                        if (searchContPage.items.isNotEmpty()) {
+                        val searchContPage = searchAttempt.getOrNull()
+                        if (searchContPage != null && searchContPage.items.isNotEmpty()) {
                             searchContPage
                         } else {
-                            executeBrowseRequest(
+                            val browseFallback = executeBrowseRequest(
                                 browseId = null,
                                 continuationToken = continuationToken
                             )
+                            if (browseFallback.items.isEmpty()) {
+                                searchAttempt.exceptionOrNull()?.let { throw it }
+                            }
+                            browseFallback
                         }
                     }
                 }
@@ -912,7 +955,7 @@ object YouTubeFeedRepository {
 
                 // 3. Personal Signed-In Sections (Home, Subscriptions, History, Watch Later, Liked)
                 effectiveCategory.isPersonalSection && effectiveCategory.browseId != null -> {
-                    val personalPage = runCatching {
+                    val personalPage = runSuspendCatching {
                         executeBrowseRequest(
                             browseId = effectiveCategory.browseId,
                             continuationToken = null
@@ -923,7 +966,7 @@ object YouTubeFeedRepository {
                         personalPage
                     } else {
                         // Only fall back for HOME if FEwhat_to_watch returned empty on a brand-new account
-                        val trendingFallback = runCatching {
+                        val trendingFallback = runSuspendCatching {
                             executeBrowseRequest(browseId = "FEtrending", continuationToken = null)
                         }.getOrNull()
                         if (trendingFallback != null && trendingFallback.items.isNotEmpty()) {
@@ -944,7 +987,7 @@ object YouTubeFeedRepository {
                     } else {
                         effectiveCategory.browseId
                     }
-                    val browsePage = runCatching {
+                    val browsePage = runSuspendCatching {
                         executeBrowseRequest(browseId = primaryBrowseId, continuationToken = null)
                     }.getOrNull()
 
@@ -952,7 +995,7 @@ object YouTubeFeedRepository {
                         browsePage
                     } else {
                         val secondTry = if (primaryBrowseId != effectiveCategory.browseId) {
-                            runCatching {
+                            runSuspendCatching {
                                 executeBrowseRequest(browseId = effectiveCategory.browseId, continuationToken = null)
                             }.getOrNull()
                         } else {
@@ -1002,7 +1045,7 @@ object YouTubeFeedRepository {
             if (cached.isNotEmpty()) return@withContext cached
         }
 
-        val fromNext = runCatching {
+        val fromNext = runSuspendCatching {
             executeNextRequest(cleanId)
         }.getOrDefault(emptyList())
             .filter { it.videoId != cleanId }
@@ -1021,7 +1064,7 @@ object YouTubeFeedRepository {
             }
         }.ifBlank { "trending videos" }
 
-        val fromSearch = runCatching {
+        val fromSearch = runSuspendCatching {
             executeSearchRequest(
                 query = fallbackQuery,
                 continuationToken = null
@@ -1055,10 +1098,10 @@ object YouTubeFeedRepository {
         knownTopToken: String? = null,
         knownNewestToken: String? = null
     ): Result<VideoCommentsPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val cleanId = videoId.trim()
             if (cleanId.isEmpty() && explicitContinuationToken.isNullOrBlank()) {
-                return@runCatching VideoCommentsPage(comments = emptyList())
+                return@runSuspendCatching VideoCommentsPage(comments = emptyList())
             }
 
             if (!explicitContinuationToken.isNullOrBlank()) {
@@ -1068,7 +1111,7 @@ object YouTubeFeedRepository {
                     fallbackTopToken = knownTopToken,
                     fallbackNewestToken = knownNewestToken
                 )
-                return@runCatching page
+                return@runSuspendCatching page
             }
 
             // Step 1: Call /youtubei/v1/next with videoId to discover comments continuation tokens, like metadata & header metadata
@@ -1077,11 +1120,11 @@ object YouTubeFeedRepository {
                 put("videoId", cleanId)
             }
             val nextRoot = postInnerTubeJson(NEXT_ENDPOINT, nextPayload)
-                ?: return@runCatching VideoCommentsPage(comments = emptyList())
+                ?: return@runSuspendCatching VideoCommentsPage(comments = emptyList())
 
             val extractedMeta = extractCommentsEntryMetadataFromNext(nextRoot)
             if (extractedMeta.commentsDisabled) {
-                return@runCatching VideoCommentsPage(
+                return@runSuspendCatching VideoCommentsPage(
                     comments = emptyList(),
                     totalCountText = extractedMeta.commentCountText,
                     commentsDisabled = true,
@@ -1098,7 +1141,7 @@ object YouTubeFeedRepository {
             }
 
             if (initialToken.isNullOrBlank()) {
-                return@runCatching VideoCommentsPage(
+                return@runSuspendCatching VideoCommentsPage(
                     comments = emptyList(),
                     totalCountText = extractedMeta.commentCountText,
                     commentsDisabled = true,
@@ -1137,7 +1180,7 @@ object YouTubeFeedRepository {
                     fallbackTopToken = enrichedFirstPage.topCommentsToken ?: extractedMeta.topToken,
                     fallbackNewestToken = enrichedFirstPage.newestCommentsToken
                 )
-                return@runCatching newestPage.copy(
+                return@runSuspendCatching newestPage.copy(
                     createCommentParams = newestPage.createCommentParams ?: enrichedFirstPage.createCommentParams,
                     videoLikeCountText = extractedMeta.videoLikeCountText,
                     videoLikeCountNumeric = extractedMeta.videoLikeCountNumeric,
@@ -1155,10 +1198,10 @@ object YouTubeFeedRepository {
     suspend fun fetchCommentReplies(
         continuationToken: String
     ): Result<VideoCommentRepliesPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val cleanToken = continuationToken.trim()
             if (cleanToken.isEmpty()) {
-                return@runCatching VideoCommentRepliesPage(emptyList(), null)
+                return@runSuspendCatching VideoCommentRepliesPage(emptyList(), null)
             }
             val page = executeCommentsContinuationRequest(
                 continuationToken = cleanToken,
@@ -2667,13 +2710,14 @@ object YouTubeFeedRepository {
         continuation: String? = null,
         moodParams: String? = null
     ): Result<MusicSongsPage> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val trimmedCont = continuation?.trim().orEmpty()
             val trimmedMood = moodParams?.trim().orEmpty()
 
             val rawItems = mutableListOf<VideoItem>()
             var moodChips: List<MusicMoodChip> = emptyList()
             var nextContinuation: String? = null
+            var fallbackError: Throwable? = null
 
             when {
                 trimmedCont.startsWith(MUSIC_CONT_PREFIX_BROWSE) -> {
@@ -2720,14 +2764,19 @@ object YouTubeFeedRepository {
                         .count()
 
                     if (filteredPrimaryCount < MIN_MUSIC_PRIMARY_TRACKS) {
-                        val hubPage = executeBrowseRequest(
-                            browseId = MUSIC_HUB_FALLBACK_BROWSE_ID,
-                            continuationToken = null
-                        )
-                        val normalizedHub = hubPage.items.map(::normalizeFallbackMusicTrack)
-                        rawItems.addAll(normalizedHub)
-                        if (nextContinuation.isNullOrBlank() && !hubPage.continuationToken.isNullOrBlank()) {
-                            nextContinuation = "$MUSIC_CONT_PREFIX_BROWSE${hubPage.continuationToken}"
+                        runSuspendCatching {
+                            executeBrowseRequest(
+                                browseId = MUSIC_HUB_FALLBACK_BROWSE_ID,
+                                continuationToken = null
+                            )
+                        }.onSuccess { hubPage ->
+                            val normalizedHub = hubPage.items.map(::normalizeFallbackMusicTrack)
+                            rawItems.addAll(normalizedHub)
+                            if (nextContinuation.isNullOrBlank() && !hubPage.continuationToken.isNullOrBlank()) {
+                                nextContinuation = "$MUSIC_CONT_PREFIX_BROWSE${hubPage.continuationToken}"
+                            }
+                        }.onFailure { err ->
+                            fallbackError = err
                         }
 
                         val afterHubCount = rawItems
@@ -2737,18 +2786,27 @@ object YouTubeFeedRepository {
                             .count()
 
                         if (afterHubCount < MIN_MUSIC_PRIMARY_TRACKS) {
-                            val searchPage = executeSearchRequest(
-                                query = MUSIC_FALLBACK_SEARCH_QUERY,
-                                continuationToken = null
-                            )
-                            val normalizedSearch = searchPage.items.map(::normalizeFallbackMusicTrack)
-                            rawItems.addAll(normalizedSearch)
-                            if (nextContinuation.isNullOrBlank() && !searchPage.continuationToken.isNullOrBlank()) {
-                                nextContinuation = "$MUSIC_CONT_PREFIX_SEARCH${searchPage.continuationToken}"
+                            runSuspendCatching {
+                                executeSearchRequest(
+                                    query = MUSIC_FALLBACK_SEARCH_QUERY,
+                                    continuationToken = null
+                                )
+                            }.onSuccess { searchPage ->
+                                val normalizedSearch = searchPage.items.map(::normalizeFallbackMusicTrack)
+                                rawItems.addAll(normalizedSearch)
+                                if (nextContinuation.isNullOrBlank() && !searchPage.continuationToken.isNullOrBlank()) {
+                                    nextContinuation = "$MUSIC_CONT_PREFIX_SEARCH${searchPage.continuationToken}"
+                                }
+                            }.onFailure { err ->
+                                fallbackError = err
                             }
                         }
                     }
                 }
+            }
+
+            if (rawItems.isEmpty()) {
+                fallbackError?.let { throw it }
             }
 
             withContext(Dispatchers.Default) {
@@ -2856,7 +2914,7 @@ object YouTubeFeedRepository {
             requestBuilder.header(k, v)
         }
 
-        return runCatching {
+        return runSuspendCatching {
             httpClient.newCall(requestBuilder.build()).execute().use { response ->
                 if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
                     return postMusicInnerTubeJson(payload, allowAuth = false, endpoint = endpoint)
@@ -2921,7 +2979,7 @@ object YouTubeFeedRepository {
 
         // 2. Fallback A: Filter standard Up Next related videos through the strict song-only filter
         if (filtered.size < MIN_MUSIC_UP_NEXT_TRACKS) {
-            val standardRelated = runCatching {
+            val standardRelated = runSuspendCatching {
                 fetchRelatedVideos(videoId = cleanId)
             }.getOrDefault(emptyList())
             if (standardRelated.isNotEmpty()) {
@@ -2943,7 +3001,7 @@ object YouTubeFeedRepository {
 
         // 3. Fallback B: Append songs from the Music home feed so Music Up Next is never empty
         if (filtered.size < MIN_MUSIC_UP_NEXT_TRACKS) {
-            val musicFeedSongs = runCatching {
+            val musicFeedSongs = runSuspendCatching {
                 fetchMusicSongs().getOrNull()?.items.orEmpty()
             }.getOrDefault(emptyList())
             if (musicFeedSongs.isNotEmpty()) {

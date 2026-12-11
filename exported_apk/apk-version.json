@@ -1,8 +1,8 @@
 {
-  "versionCode": 122,
-  "versionName": "1.0.122",
-  "publishedAt": "2026-12-11T05:58:26Z",
+  "versionCode": 127,
+  "versionName": "1.0.127",
+  "publishedAt": "2026-12-11T06:32:10Z",
   "changelog": [
-    "Updated Up Next and auto-play to stay strictly song-only when playing tracks from the Music section"
+    "Hardened app stability across playback, audio fading, Music queues, and scrolling by fixing edge-case bugs and race conditions"
   ]
 }

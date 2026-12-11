@@ -2623,7 +2623,9 @@ fun VidTubeSubscribedChannelsStrip(
                     contentPadding = PaddingValues(start = 14.dp, end = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .clipToBounds()
                 ) {
                     // 1. "All" combined Subscriptions item
                     item(
@@ -2962,6 +2964,7 @@ fun VidTubeAllSubscribedChannelsOverlay(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .fillMaxWidth()
+                        .clipToBounds()
                 ) {
                     item(
                         key = "all_channels_combined_row",

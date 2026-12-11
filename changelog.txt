@@ -1,1 +1,1 @@
-- Updated Up Next and auto-play to stay strictly song-only when playing tracks from the Music section
+- Hardened app stability across playback, audio fading, Music queues, and scrolling by fixing edge-case bugs and race conditions

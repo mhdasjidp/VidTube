@@ -120,6 +120,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -211,6 +212,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -260,7 +262,9 @@ fun VideosHubScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val coroutineScope = rememberCoroutineScope()
-    val nativePlayerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val isPlayerFullscreen by remember {
+        NativeYouTubePlayerEngine.state.map { it.isFullscreen }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isFullscreen)
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
     val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
@@ -390,7 +394,9 @@ fun VideosHubScreen(
             isLoadingSubscribedChannels = true
             YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = false)
                 .onSuccess { channels ->
-                    subscribedChannels = channels
+                    subscribedChannels = withContext(Dispatchers.Default) {
+                        channels.distinctBy { it.channelId }
+                    }
                 }
             isLoadingSubscribedChannels = false
         }
@@ -992,7 +998,7 @@ fun VideosHubScreen(
                 val finalItem = createdItem.copy(authorName = displayAuthor)
                 commentsUiState = commentsUiState.copy(
                     isPostingComment = false,
-                    comments = listOf(finalItem) + commentsUiState.comments,
+                    comments = listOf(finalItem) + commentsUiState.comments.filterNot { it.commentId == finalItem.commentId },
                     postSuccessMessage = "Comment posted",
                     postErrorMessage = null
                 )
@@ -1034,7 +1040,7 @@ fun VideosHubScreen(
                 val updatedThread = CommentRepliesUiState(
                     isExpanded = true,
                     isLoading = false,
-                    replies = (existingThread?.replies ?: emptyList()) + finalReply,
+                    replies = (existingThread?.replies ?: emptyList()).filterNot { it.commentId == finalReply.commentId } + finalReply,
                     nextContinuationToken = existingThread?.nextContinuationToken
                 )
                 val updatedTopComments = commentsUiState.comments.map { item ->
@@ -1192,10 +1198,13 @@ fun VideosHubScreen(
     // 4. If a Subscribed Channel filter is active inside Subscriptions, clear it back to All Subscriptions
     // 5. If activeSearchQuery is non-empty, clear search back to category feed
     // 6. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
+    val isPlayerMostlyExpanded by remember {
+        derivedStateOf { playerExpandFraction.value > 0.5f }
+    }
     BackHandler(
-        enabled = !nativePlayerState.isFullscreen &&
+        enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || playerExpandFraction.value > 0.5f || selectedSubscribedChannel != null || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || selectedSubscribedChannel != null || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
@@ -1583,6 +1592,7 @@ fun VideosHubScreen(
                                     verticalArrangement = Arrangement.spacedBy(18.dp),
                                     modifier = Modifier
                                         .fillMaxSize()
+                                        .clipToBounds()
                                         .testTag("videos_hub_phone_list")
                                 ) {
                                     itemsIndexed(
@@ -4063,7 +4073,9 @@ private fun VideosShimmerSkeletonList(gridColumns: Int) {
         LazyColumn(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
         ) {
             items(
                 count = 4,
