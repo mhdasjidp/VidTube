@@ -67,6 +67,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
@@ -90,6 +91,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -128,6 +131,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -325,6 +329,11 @@ fun VidTubeOptionalAccountCardOverlay(
     val colorScheme = MaterialTheme.colorScheme
     val backdropInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+    val playerUiState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+
+    LaunchedEffect(context) {
+        NativeYouTubePlayerEngine.ensurePreferencesInitialized(context)
+    }
 
     fun checkIsBatteryUnrestricted(ctx: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
@@ -722,6 +731,83 @@ fun VidTubeOptionalAccountCardOverlay(
                 Spacer(modifier = Modifier.height(14.dp))
                 HorizontalDivider(color = colorScheme.outlineVariant)
                 Spacer(modifier = Modifier.height(12.dp))
+
+                // Smooth Audio Fade toggle inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (playerUiState.audioFadeEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            NativeYouTubePlayerEngine.setAudioFadeEnabled(
+                                context,
+                                !playerUiState.audioFadeEnabled
+                            )
+                        }
+                        .testTag("vidtube_smooth_audio_fade_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = if (playerUiState.audioFadeEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Smooth Audio Fade",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Gently fade audio when pausing or switching videos",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = playerUiState.audioFadeEnabled,
+                            onCheckedChange = { enabled ->
+                                NativeYouTubePlayerEngine.setAudioFadeEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_smooth_audio_fade_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Compact "Background Audio Stability" status row inside the Account / Settings sheet
                 Surface(

@@ -1,8 +1,8 @@
 {
-  "versionCode": 108,
-  "versionName": "1.0.108",
-  "publishedAt": "2026-12-11T01:24:41Z",
+  "versionCode": 111,
+  "versionName": "1.0.111",
+  "publishedAt": "2026-12-11T01:47:43Z",
   "changelog": [
-    "Removed the centered play button overlay from video thumbnails so thumbnail artwork stays completely unobstructed"
+    "Added an optional Smooth Audio Fade setting to gently fade audio in and out when pausing, resuming, or switching videos"
   ]
 }

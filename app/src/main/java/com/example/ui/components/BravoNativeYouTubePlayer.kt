@@ -228,6 +228,7 @@ data class NativePlayerUiState(
     val availableCaptionTracks: List<YouTubeCaptionTrack> = emptyList(),
     val activeCaptionLanguageCode: String? = null,
     val maxAudioQualityEnabled: Boolean = true,
+    val audioFadeEnabled: Boolean = true,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
     val isDirectWatchFallbackMode: Boolean = false,
     val isLive: Boolean = false,
@@ -250,6 +251,7 @@ object NativeYouTubePlayerEngine {
     private const val KEY_PREFERRED_QUALITY = "preferred_video_quality"
     private const val KEY_CAPTIONS_ENABLED = "captions_enabled_default_off"
     private const val KEY_MAX_AUDIO_QUALITY = "max_audio_quality_lock_enabled"
+    private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
 
@@ -264,6 +266,8 @@ object NativeYouTubePlayerEngine {
     private var currentLoadedVideoId: String = ""
     private var lastCoolEcoMode: Boolean = true
     private var isHostInBackground: Boolean = false
+    private var wasPlayingBeforePendingSwitch: Boolean = false
+    private var pendingDirectSwitchRunnable: Runnable? = null
 
     @Volatile
     private var currentPlaybackRequestId: Long = 0L
@@ -348,6 +352,7 @@ object NativeYouTubePlayerEngine {
             .let { if (it == YouTubeQualityOption.AUDIO_ONLY) YouTubeQualityOption.Q_360P else it }
         lastNonAudioQuality = restoredQuality
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
+        val savedAudioFade = sp.getBoolean(KEY_AUDIO_FADE_ENABLED, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = restoredQuality,
@@ -356,8 +361,13 @@ object NativeYouTubePlayerEngine {
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = savedMaxAudio,
+            audioFadeEnabled = savedAudioFade,
             activeAudioTierBadge = initialAudioBadge
         )
+    }
+
+    fun ensurePreferencesInitialized(context: Context) {
+        ensurePrefsLoaded(context)
     }
 
     fun getLastNonAudioQuality(): YouTubeQualityOption = lastNonAudioQuality
@@ -386,6 +396,530 @@ object NativeYouTubePlayerEngine {
         mainHandler.postDelayed(postTransitionWakeRunnable, 220L)
         mainHandler.postDelayed(postTransitionWakeRunnable, 450L)
     }
+
+    /**
+     * Race-safe HTML5 `<video>` / IFrame audio fade helper injected at document-start into
+     * every frame (wrapper, `youtube-nocookie.com/embed` iframe, and `m.youtube.com/watch`).
+     * - Uses `requestAnimationFrame` with a `setTimeout` fallback so fades complete smoothly
+     *   even when the screen is off or the app is backgrounded.
+     * - Uses a monotonically increasing `window.__vidtubeFadeToken` so any new play, pause,
+     *   or video switch immediately cancels any in-flight fade.
+     * - Includes error, seek, pause, and timeupdate watchdogs so `video.volume` is never stuck at `0.0`.
+     */
+    private const val AUDIO_FADE_DOCUMENT_START_SCRIPT = """
+        (function() {
+            if (window.__vidtubeAudioFadeInstalled) return;
+            window.__vidtubeAudioFadeInstalled = true;
+
+            if (typeof window.__vidtubeAudioFadeEnabled !== 'boolean') {
+                window.__vidtubeAudioFadeEnabled = true;
+            }
+            if (typeof window.__vidtubeFadeToken !== 'number') {
+                window.__vidtubeFadeToken = 0;
+            }
+            window.__vidtubeFadeActive = false;
+            window.__vidtubeFadingOutToPause = false;
+            window.__vidtubePendingSwitchFadeIn = false;
+            window.__vidtubePendingSwitchFadeInMs = 250;
+            window.__vidtubeIframeFadeReady = false;
+
+            var activeRafId = null;
+            var activeStepTimerId = null;
+            var activeSafetyTimerId = null;
+            var pendingFadeInGuardTimerId = null;
+
+            function clearStepTimers() {
+                if (activeRafId !== null) {
+                    try { cancelAnimationFrame(activeRafId); } catch (_) {}
+                    activeRafId = null;
+                }
+                if (activeStepTimerId !== null) {
+                    clearTimeout(activeStepTimerId);
+                    activeStepTimerId = null;
+                }
+            }
+
+            function clearAllFadeTimers() {
+                clearStepTimers();
+                if (activeSafetyTimerId !== null) {
+                    clearTimeout(activeSafetyTimerId);
+                    activeSafetyTimerId = null;
+                }
+            }
+
+            function clearPendingFadeInGuard() {
+                if (pendingFadeInGuardTimerId !== null) {
+                    clearTimeout(pendingFadeInGuardTimerId);
+                    pendingFadeInGuardTimerId = null;
+                }
+            }
+
+            function postToChildIframes(payload) {
+                try {
+                    var frames = document.querySelectorAll('iframe');
+                    if (!frames || frames.length === 0) return false;
+                    var msg = JSON.stringify(payload);
+                    var sent = false;
+                    for (var i = 0; i < frames.length; i++) {
+                        if (frames[i] && frames[i].contentWindow) {
+                            frames[i].contentWindow.postMessage(msg, '*');
+                            sent = true;
+                        }
+                    }
+                    return sent;
+                } catch (_) {
+                    return false;
+                }
+            }
+
+            function setLocalVideoVolume(vol) {
+                var clamped = Math.max(0, Math.min(1, Number(vol)));
+                if (!isFinite(clamped)) clamped = 1.0;
+                try {
+                    var vids = document.querySelectorAll('video');
+                    for (var i = 0; i < vids.length; i++) {
+                        vids[i].volume = clamped;
+                    }
+                    return vids.length > 0;
+                } catch (_) {
+                    return false;
+                }
+            }
+
+            function getPrimaryLocalVideo() {
+                try {
+                    return document.querySelector('video');
+                } catch (_) {
+                    return null;
+                }
+            }
+
+            function nowHighRes() {
+                return (typeof performance !== 'undefined' && performance && typeof performance.now === 'function')
+                    ? performance.now()
+                    : Date.now();
+            }
+
+            window.__vidtubeCancelFade = function(restoreVolume) {
+                window.__vidtubeFadeToken += 1;
+                clearAllFadeTimers();
+                clearPendingFadeInGuard();
+                window.__vidtubeFadeActive = false;
+                window.__vidtubeFadingOutToPause = false;
+                if (restoreVolume) {
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    setLocalVideoVolume(1.0);
+                    try {
+                        if (window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function' && !window.__bravoUserMuted) {
+                            window.bravoPlayer.setVolume(100);
+                        }
+                    } catch (_) {}
+                }
+                if (window.self === window.top) {
+                    postToChildIframes({
+                        __vidtubeFadeCmd: 'cancel',
+                        restoreVolume: !!restoreVolume
+                    });
+                }
+                return window.__vidtubeFadeToken;
+            };
+
+            window.__vidtubeFadeTo = function(targetVol, durationMs, onDone) {
+                var target = Math.max(0, Math.min(1, Number(targetVol)));
+                if (!isFinite(target)) target = 1.0;
+                var dur = Math.max(0, Number(durationMs) || 0);
+                var token = ++window.__vidtubeFadeToken;
+                clearAllFadeTimers();
+
+                var callbackFired = false;
+                function invokeDone() {
+                    if (callbackFired) return;
+                    callbackFired = true;
+                    if (typeof onDone === 'function' && token === window.__vidtubeFadeToken) {
+                        try { onDone(); } catch (_) {}
+                    }
+                }
+
+                if (!window.__vidtubeAudioFadeEnabled || dur <= 0) {
+                    window.__vidtubeFadeActive = false;
+                    var hasLocalNow = setLocalVideoVolume(target);
+                    if (!hasLocalNow && window.self === window.top) {
+                        postToChildIframes({ __vidtubeFadeCmd: 'snapVolume', volume: target });
+                        try {
+                            if (window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                                window.bravoPlayer.setVolume(Math.round(target * 100));
+                            }
+                        } catch (_) {}
+                    }
+                    invokeDone();
+                    return token;
+                }
+
+                var v = getPrimaryLocalVideo();
+                if (v) {
+                    var startVol = (typeof v.volume === 'number' && isFinite(v.volume))
+                        ? Math.max(0, Math.min(1, v.volume))
+                        : (target > 0 ? 0.0 : 1.0);
+                    if (Math.abs(target - startVol) < 0.005) {
+                        window.__vidtubeFadeActive = false;
+                        setLocalVideoVolume(target);
+                        invokeDone();
+                        return token;
+                    }
+                    var startMs = nowHighRes();
+                    var finished = false;
+                    window.__vidtubeFadeActive = true;
+
+                    function finishLocal() {
+                        if (finished || token !== window.__vidtubeFadeToken) return;
+                        finished = true;
+                        clearAllFadeTimers();
+                        window.__vidtubeFadeActive = false;
+                        setLocalVideoVolume(target);
+                        invokeDone();
+                    }
+
+                    function scheduleNextLocal() {
+                        if (finished || token !== window.__vidtubeFadeToken) return;
+                        if (typeof requestAnimationFrame === 'function') {
+                            activeRafId = requestAnimationFrame(stepLocal);
+                        }
+                        // Dual-clock fallback: rAF pauses when screen is off/backgrounded
+                        activeStepTimerId = setTimeout(stepLocal, 24);
+                    }
+
+                    function stepLocal() {
+                        if (finished || token !== window.__vidtubeFadeToken) {
+                            clearAllFadeTimers();
+                            return;
+                        }
+                        clearStepTimers();
+                        var elapsed = Math.max(0, nowHighRes() - startMs);
+                        var progress = Math.min(1, elapsed / dur);
+                        var nextVol = Math.max(0, Math.min(1, startVol + (target - startVol) * progress));
+                        setLocalVideoVolume(nextVol);
+                        if (progress >= 1) {
+                            finishLocal();
+                            return;
+                        }
+                        scheduleNextLocal();
+                    }
+
+                    activeSafetyTimerId = setTimeout(finishLocal, dur + 40);
+                    scheduleNextLocal();
+                    return token;
+                }
+
+                // Wrapper frame delegating smooth fade to embedded iframe (or YT.Player fallback)
+                window.__vidtubeFadeActive = true;
+                var sentToFrame = postToChildIframes({
+                    __vidtubeFadeCmd: 'fadeTo',
+                    targetVol: target,
+                    durationMs: dur,
+                    enabled: !!window.__vidtubeAudioFadeEnabled
+                });
+
+                if ((!sentToFrame || !window.__vidtubeIframeFadeReady) &&
+                    window.bravoPlayer &&
+                    typeof window.bravoPlayer.setVolume === 'function'
+                ) {
+                    var startYtVol = (typeof window.bravoPlayer.getVolume === 'function')
+                        ? Math.max(0, Math.min(100, Number(window.bravoPlayer.getVolume()))) / 100.0
+                        : (target > 0 ? 0.0 : 1.0);
+                    var startWrapperMs = nowHighRes();
+                    var wrapperDone = false;
+
+                    function finishWrapperFallback() {
+                        if (wrapperDone || token !== window.__vidtubeFadeToken) return;
+                        wrapperDone = true;
+                        clearAllFadeTimers();
+                        window.__vidtubeFadeActive = false;
+                        try { window.bravoPlayer.setVolume(Math.round(target * 100)); } catch (_) {}
+                        invokeDone();
+                    }
+
+                    function scheduleWrapperFallback() {
+                        if (wrapperDone || token !== window.__vidtubeFadeToken) return;
+                        if (typeof requestAnimationFrame === 'function') {
+                            activeRafId = requestAnimationFrame(stepWrapperFallback);
+                        }
+                        activeStepTimerId = setTimeout(stepWrapperFallback, 24);
+                    }
+
+                    function stepWrapperFallback() {
+                        if (wrapperDone || token !== window.__vidtubeFadeToken) {
+                            clearAllFadeTimers();
+                            return;
+                        }
+                        clearStepTimers();
+                        var elapsed = Math.max(0, nowHighRes() - startWrapperMs);
+                        var progress = Math.min(1, elapsed / dur);
+                        var nextVol = Math.max(0, Math.min(1, startYtVol + (target - startYtVol) * progress));
+                        try { window.bravoPlayer.setVolume(Math.round(nextVol * 100)); } catch (_) {}
+                        if (progress >= 1) {
+                            finishWrapperFallback();
+                            return;
+                        }
+                        scheduleWrapperFallback();
+                    }
+
+                    activeSafetyTimerId = setTimeout(finishWrapperFallback, dur + 40);
+                    scheduleWrapperFallback();
+                } else {
+                    activeSafetyTimerId = setTimeout(function() {
+                        if (token !== window.__vidtubeFadeToken) return;
+                        clearAllFadeTimers();
+                        window.__vidtubeFadeActive = false;
+                        invokeDone();
+                    }, dur);
+                }
+                return token;
+            };
+
+            function armPendingSwitchFadeInLocal(fadeInMs) {
+                clearPendingFadeInGuard();
+                if (!window.__vidtubeAudioFadeEnabled || window.__bravoUserMuted) {
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    setLocalVideoVolume(1.0);
+                    return;
+                }
+                window.__vidtubePendingSwitchFadeIn = true;
+                window.__vidtubePendingSwitchFadeInMs = Math.max(50, Number(fadeInMs) || 250);
+                setLocalVideoVolume(0.0);
+                // Hard safety watchdog: never leave volume stuck at 0.0 if playing already fired
+                pendingFadeInGuardTimerId = setTimeout(function() {
+                    pendingFadeInGuardTimerId = null;
+                    if (!window.__vidtubePendingSwitchFadeIn) return;
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    var lv = getPrimaryLocalVideo();
+                    if (lv && !lv.paused && !lv.ended && !window.__bravoUserMuted && !window.__vidtubeFadingOutToPause) {
+                        window.__vidtubeFadeTo(1.0, window.__vidtubePendingSwitchFadeInMs || 250);
+                    } else if (lv && !window.__vidtubeFadeActive) {
+                        lv.volume = 1.0;
+                    }
+                }, 1500);
+            }
+
+            window.__vidtubeArmSwitchFadeIn = function(fadeInMs) {
+                var dur = Math.max(50, Number(fadeInMs) || 250);
+                if (!window.__vidtubeAudioFadeEnabled) {
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    window.__vidtubeCancelFade(true);
+                    return;
+                }
+                if (getPrimaryLocalVideo()) {
+                    armPendingSwitchFadeInLocal(dur);
+                } else {
+                    window.__vidtubePendingSwitchFadeIn = true;
+                    window.__vidtubePendingSwitchFadeInMs = dur;
+                    if (window.self === window.top) {
+                        postToChildIframes({
+                            __vidtubeFadeCmd: 'armSwitchFadeIn',
+                            durationMs: dur,
+                            enabled: true
+                        });
+                    }
+                }
+            };
+
+            function hookVideoForAudioFade(v) {
+                if (!v || v.__vidtubeAudioFadeHooked) return;
+                v.__vidtubeAudioFadeHooked = true;
+
+                if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn && !window.__bravoUserMuted) {
+                    try { v.volume = 0.0; } catch (_) {}
+                }
+
+                v.addEventListener('playing', function() {
+                    window.__vidtubeFadingOutToPause = false;
+                    if (window.__bravoUserMuted) return;
+                    if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn) {
+                        window.__vidtubePendingSwitchFadeIn = false;
+                        clearPendingFadeInGuard();
+                        try { v.volume = 0.0; } catch (_) {}
+                        window.__vidtubeFadeTo(1.0, window.__vidtubePendingSwitchFadeInMs || 250);
+                    } else if (!window.__vidtubeFadeActive && v.volume < 0.99) {
+                        try { v.volume = 1.0; } catch (_) {}
+                    }
+                });
+
+                v.addEventListener('error', function() {
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    window.__vidtubeCancelFade(true);
+                });
+
+                v.addEventListener('seeked', function() {
+                    if (!v.paused && !window.__vidtubeFadeActive && !window.__vidtubeFadingOutToPause && !window.__vidtubePendingSwitchFadeIn && !window.__bravoUserMuted && v.volume < 0.99) {
+                        try { v.volume = 1.0; } catch (_) {}
+                    }
+                });
+
+                v.addEventListener('pause', function() {
+                    if (!window.__vidtubeFadeActive && !window.__vidtubeFadingOutToPause && !window.__vidtubePendingSwitchFadeIn) {
+                        setTimeout(function() {
+                            try {
+                                if (v.paused && !window.__vidtubeFadeActive && !window.__vidtubePendingSwitchFadeIn && v.volume < 0.99) {
+                                    v.volume = 1.0;
+                                }
+                            } catch (_) {}
+                        }, 30);
+                    }
+                });
+
+                v.addEventListener('timeupdate', function() {
+                    if (!v.paused && !v.ended && !window.__vidtubeFadeActive && !window.__vidtubeFadingOutToPause && !window.__vidtubePendingSwitchFadeIn && !window.__bravoUserMuted && v.volume < 0.99) {
+                        try { v.volume = 1.0; } catch (_) {}
+                    }
+                });
+            }
+
+            function scanVideosForAudioFade() {
+                try {
+                    var vids = document.querySelectorAll('video');
+                    for (var i = 0; i < vids.length; i++) {
+                        hookVideoForAudioFade(vids[i]);
+                    }
+                } catch (_) {}
+            }
+
+            scanVideosForAudioFade();
+            try {
+                var obs = new MutationObserver(function() {
+                    scanVideosForAudioFade();
+                });
+                var observeTarget = document.documentElement || document;
+                obs.observe(observeTarget, { childList: true, subtree: true });
+            } catch (_) {}
+
+            if (window.self !== window.top) {
+                function announceIframeReady() {
+                    try {
+                        window.parent.postMessage(JSON.stringify({ __vidtubeIframeFadeReady: true }), '*');
+                    } catch (_) {}
+                }
+                announceIframeReady();
+                try { document.addEventListener('DOMContentLoaded', announceIframeReady); } catch (_) {}
+                try { window.addEventListener('load', announceIframeReady); } catch (_) {}
+            }
+
+            window.addEventListener('message', function(ev) {
+                if (!ev || !ev.data) return;
+                var data = null;
+                try {
+                    data = (typeof ev.data === 'string' && ev.data.charAt(0) === '{')
+                        ? JSON.parse(ev.data)
+                        : ev.data;
+                } catch (_) {
+                    return;
+                }
+                if (!data || typeof data !== 'object') return;
+
+                if (window.self === window.top && data.__vidtubeIframeFadeReady === true) {
+                    window.__vidtubeIframeFadeReady = true;
+                    postToChildIframes({
+                        __vidtubeSyncAudioFade: true,
+                        enabled: !!window.__vidtubeAudioFadeEnabled
+                    });
+                    if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn) {
+                        postToChildIframes({
+                            __vidtubeFadeCmd: 'armSwitchFadeIn',
+                            durationMs: window.__vidtubePendingSwitchFadeInMs || 250,
+                            enabled: true
+                        });
+                    }
+                    return;
+                }
+
+                if (data.__vidtubeSyncAudioFade === true) {
+                    window.__vidtubeAudioFadeEnabled = !!data.enabled;
+                    if (!window.__vidtubeAudioFadeEnabled) {
+                        window.__vidtubePendingSwitchFadeIn = false;
+                        window.__vidtubeCancelFade(true);
+                    }
+                    return;
+                }
+
+                if (typeof data.__vidtubeFadeCmd === 'string') {
+                    if (typeof data.enabled === 'boolean') {
+                        window.__vidtubeAudioFadeEnabled = data.enabled;
+                    }
+                    var cmd = data.__vidtubeFadeCmd;
+                    if (cmd === 'cancel') {
+                        window.__vidtubeCancelFade(!!data.restoreVolume);
+                    } else if (cmd === 'snapVolume') {
+                        window.__vidtubeCancelFade(false);
+                        setLocalVideoVolume(typeof data.volume === 'number' ? data.volume : 1.0);
+                    } else if (cmd === 'resetVolume') {
+                        window.__vidtubePendingSwitchFadeIn = false;
+                        window.__vidtubeCancelFade(true);
+                    } else if (cmd === 'fadeTo') {
+                        window.__vidtubeFadingOutToPause = false;
+                        window.__vidtubeFadeTo(data.targetVol, data.durationMs);
+                    } else if (cmd === 'fadeOutAndPause') {
+                        var lvPause = getPrimaryLocalVideo();
+                        if (!window.__vidtubeAudioFadeEnabled || !lvPause || lvPause.paused || lvPause.ended) {
+                            window.__vidtubeFadingOutToPause = false;
+                            window.__vidtubeCancelFade(false);
+                            if (lvPause) {
+                                try { lvPause.pause(); } catch (_) {}
+                                try { lvPause.volume = 1.0; } catch (_) {}
+                            }
+                        } else {
+                            window.__vidtubePendingSwitchFadeIn = false;
+                            window.__vidtubeFadingOutToPause = true;
+                            window.__vidtubeFadeTo(0.0, data.durationMs || 250, function() {
+                                window.__vidtubeFadingOutToPause = false;
+                                if (!window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                                    window.__vidtubeFadeTo(1.0, 200);
+                                    return;
+                                }
+                                var curV = getPrimaryLocalVideo();
+                                if (curV) {
+                                    try { curV.pause(); } catch (_) {}
+                                    setTimeout(function() {
+                                        try {
+                                            if (curV.paused && !window.__vidtubeFadeActive && !window.__vidtubePendingSwitchFadeIn) {
+                                                curV.volume = 1.0;
+                                            }
+                                        } catch (_) {}
+                                    }, 35);
+                                }
+                            });
+                        }
+                    } else if (cmd === 'prepareResumeFadeIn') {
+                        window.__vidtubeFadingOutToPause = false;
+                        window.__vidtubePendingSwitchFadeIn = false;
+                        clearPendingFadeInGuard();
+                        var lvPlay = getPrimaryLocalVideo();
+                        if (!window.__vidtubeAudioFadeEnabled || window.__bravoUserMuted) {
+                            window.__vidtubeCancelFade(true);
+                            if (lvPlay && lvPlay.paused) {
+                                try {
+                                    var pr0 = lvPlay.play();
+                                    if (pr0 && pr0.catch) pr0.catch(function(){});
+                                } catch (_) {}
+                            }
+                        } else if (lvPlay) {
+                            if (lvPlay.paused) {
+                                window.__vidtubeCancelFade(false);
+                                try { lvPlay.volume = 0.0; } catch (_) {}
+                                try {
+                                    var pr1 = lvPlay.play();
+                                    if (pr1 && pr1.catch) pr1.catch(function(){});
+                                } catch (_) {}
+                                window.__vidtubeFadeTo(1.0, data.durationMs || 250);
+                            } else {
+                                // Rapid Pause -> Play during fade-out: ramp smoothly back from current volume to 1.0
+                                window.__vidtubeFadeTo(1.0, data.durationMs || 250);
+                            }
+                        }
+                    } else if (cmd === 'armSwitchFadeIn') {
+                        armPendingSwitchFadeInLocal(data.durationMs || 250);
+                    }
+                }
+            });
+        })();
+    """
 
     /**
      * CSS & JS injected when a video has third-party embedding disabled (Error 101 / 150 / 153 / 5)
@@ -599,11 +1133,12 @@ object NativeYouTubePlayerEngine {
 
             window.enforceBravoUnmute = function() {
                 if (window.__bravoUserMuted) return;
+                var skipVolRestore = !!(window.__vidtubeFadeActive || window.__vidtubeFadingOutToPause || window.__vidtubePendingSwitchFadeIn);
                 try {
                     var mp = document.getElementById('movie_player');
                     if (mp && typeof mp.unMute === 'function') {
                         mp.unMute();
-                        if (typeof mp.setVolume === 'function') mp.setVolume(100);
+                        if (!skipVolRestore && typeof mp.setVolume === 'function') mp.setVolume(100);
                     }
                 } catch (e) {}
                 try {
@@ -621,7 +1156,7 @@ object NativeYouTubePlayerEngine {
                     for (var j = 0; j < vids.length; j++) {
                         var v = vids[j];
                         if (v.muted) v.muted = false;
-                        if (v.volume < 1.0) v.volume = 1.0;
+                        if (!skipVolRestore && v.volume < 1.0) v.volume = 1.0;
                     }
                 } catch (e) {}
             };
@@ -631,11 +1166,26 @@ object NativeYouTubePlayerEngine {
                 window.__vidtubeUserPaused = false;
                 window.__bravoInternalAllowPause = false;
                 window.__vidtubeInternalSwitch = false;
-                window.enforceBravoUnmute();
+                window.__vidtubeFadingOutToPause = false;
                 var v = document.querySelector('video');
+                var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false) && !window.__bravoUserMuted;
                 if (v && !v.paused && !v.ended) {
+                    if (fadeEnabled && (window.__vidtubeFadeActive || v.volume < 0.99) && typeof window.__vidtubeFadeTo === 'function') {
+                        window.__vidtubeFadeTo(1.0, 250);
+                    } else if (!fadeEnabled && typeof window.__vidtubeCancelFade === 'function') {
+                        window.__vidtubeCancelFade(true);
+                    }
+                    window.enforceBravoUnmute();
                     return;
                 }
+                if (fadeEnabled && v && typeof window.__vidtubeFadeTo === 'function') {
+                    if (typeof window.__vidtubeCancelFade === 'function') window.__vidtubeCancelFade(false);
+                    try { v.volume = 0.0; } catch (e) {}
+                    window.__vidtubeFadeActive = true;
+                } else {
+                    if (typeof window.__vidtubeCancelFade === 'function') window.__vidtubeCancelFade(true);
+                }
+                window.enforceBravoUnmute();
                 var mp = document.getElementById('movie_player');
                 if (mp && typeof mp.playVideo === 'function') {
                     try { mp.playVideo(); } catch (e) {}
@@ -646,12 +1196,16 @@ object NativeYouTubePlayerEngine {
                         if (p && p.catch) p.catch(function(){});
                     }
                 } catch (e) {}
+                if (fadeEnabled && v && typeof window.__vidtubeFadeTo === 'function') {
+                    window.__vidtubeFadeTo(1.0, 250);
+                }
             };
 
             window.bravoUserTapPlay = function() {
                 window.__bravoUserPaused = false;
                 window.__vidtubeUserPaused = false;
                 window.__bravoInternalAllowPause = false;
+                window.__vidtubeFadingOutToPause = false;
                 window.__bravoLastPlayTapMs = Date.now();
                 window.__bravoPlayTapRetry = 0;
                 window.bravoPlay();
@@ -663,13 +1217,37 @@ object NativeYouTubePlayerEngine {
                 window.__vidtubeQualityResumeGuardUntil = 0;
                 window.__bravoLastPlayTapMs = 0;
                 var mp = document.getElementById('movie_player');
-                if (mp && typeof mp.pauseVideo === 'function') {
-                    try { mp.pauseVideo(); } catch (e) {}
+                var v = document.querySelector('video');
+                var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false) && !window.__bravoUserMuted;
+                function commitDirectPause() {
+                    window.__vidtubeFadingOutToPause = false;
+                    if (!window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                        if (typeof window.__vidtubeFadeTo === 'function') window.__vidtubeFadeTo(1.0, 200);
+                        return;
+                    }
+                    if (mp && typeof mp.pauseVideo === 'function') {
+                        try { mp.pauseVideo(); } catch (e) {}
+                    } else {
+                        try {
+                            if (v) v.pause();
+                        } catch (e) {}
+                    }
+                    setTimeout(function() {
+                        try {
+                            var curV = document.querySelector('video');
+                            if (curV && curV.paused && !window.__vidtubeFadeActive && !window.__vidtubePendingSwitchFadeIn) {
+                                curV.volume = 1.0;
+                            }
+                        } catch (e) {}
+                    }, 35);
+                }
+                if (fadeEnabled && v && !v.paused && !v.ended && typeof window.__vidtubeFadeTo === 'function') {
+                    window.__vidtubePendingSwitchFadeIn = false;
+                    window.__vidtubeFadingOutToPause = true;
+                    window.__vidtubeFadeTo(0.0, 250, commitDirectPause);
                 } else {
-                    try {
-                        var v = document.querySelector('video');
-                        if (v) v.pause();
-                    } catch (e) {}
+                    if (typeof window.__vidtubeCancelFade === 'function') window.__vidtubeCancelFade(true);
+                    commitDirectPause();
                 }
             };
 
@@ -1034,7 +1612,12 @@ object NativeYouTubePlayerEngine {
                     }
                 });
                 v.addEventListener('volumechange', function() {
-                    if (!window.__bravoUserMuted && (v.muted || v.volume < 0.99)) {
+                    if (!window.__bravoUserMuted &&
+                        !window.__vidtubeFadeActive &&
+                        !window.__vidtubeFadingOutToPause &&
+                        !window.__vidtubePendingSwitchFadeIn &&
+                        (v.muted || v.volume < 0.99)
+                    ) {
                         window.enforceBravoUnmute();
                     }
                 });
@@ -1054,7 +1637,7 @@ object NativeYouTubePlayerEngine {
                         window.BravoPlayerBridge.onProgressWithState(
                             v.currentTime || 0,
                             isFinite(reportedDur) ? reportedDur : 0,
-                            !v.paused && !v.ended,
+                            !v.paused && !v.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause,
                             activeReqId
                         );
                     }
@@ -1280,6 +1863,13 @@ object NativeYouTubePlayerEngine {
                         setOf("https://m.youtube.com")
                     )
                 }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        AUDIO_FADE_DOCUMENT_START_SCRIPT,
+                        setOf("*")
+                    )
+                }
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -1352,15 +1942,20 @@ object NativeYouTubePlayerEngine {
                     val currentUrl = url.orEmpty()
                     val s = _state.value
                     val maxAudioFlag = s.maxAudioQualityEnabled
+                    val audioFadeFlag = s.audioFadeEnabled
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
                     view?.evaluateJavascript(
-                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                         null
                     )
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view?.evaluateJavascript(
                             YouTubeAdShield.DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT,
+                            null
+                        )
+                        view?.evaluateJavascript(
+                            AUDIO_FADE_DOCUMENT_START_SCRIPT,
                             null
                         )
                     }
@@ -1371,7 +1966,7 @@ object NativeYouTubePlayerEngine {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off');",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off'); if ($audioFadeFlag && typeof window.__vidtubeArmSwitchFadeIn === 'function') { window.__vidtubeArmSwitchFadeIn(250); } else { window.__vidtubePendingSwitchFadeIn = $audioFadeFlag; }",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -1391,6 +1986,7 @@ object NativeYouTubePlayerEngine {
                     val currentUrl = url.orEmpty()
                     val s = _state.value
                     val maxAudioFlag = s.maxAudioQualityEnabled
+                    val audioFadeFlag = s.audioFadeEnabled
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
                     if (isMobileWatchFallbackUrl(currentUrl)) {
@@ -1400,7 +1996,7 @@ object NativeYouTubePlayerEngine {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -2300,6 +2896,7 @@ object NativeYouTubePlayerEngine {
         // Synchronous 0ms state update BEFORE triggering any WebView command:
         // Increment monotonic playbackRequestId, set isVideoReadyForDisplay = false,
         // update videoId/stream, and reset captionsEnabled = false, positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false.
+        wasPlayingBeforePendingSwitch = _state.value.isPlaying || webView.isMediaPlaying
         currentPlaybackRequestId += 1L
         val reqId = currentPlaybackRequestId
         internalAllowPause = true
@@ -2377,7 +2974,10 @@ object NativeYouTubePlayerEngine {
         val quotedYtQuality = JSONObject.quote(targetYtLevel)
         val captionsEnabled = current.captionsEnabled
         val maxAudioEnabled = current.maxAudioQualityEnabled
+        val audioFadeEnabled = current.audioFadeEnabled
         val isLiveMode = current.isLive
+        pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDirectSwitchRunnable = null
 
         // Reuse the SAME IFrame player instance when switching to a new video
         if (isIframeShellLoaded && !isDirectWatchFallbackActive) {
@@ -2388,7 +2988,7 @@ object NativeYouTubePlayerEngine {
                         internalAllowPause = false
                     }
                 },
-                350L
+                600L
             )
             webView.evaluateJavascript(
                 """
@@ -2396,9 +2996,13 @@ object NativeYouTubePlayerEngine {
                     window.__bravoUserMuted = false;
                     window.__bravoUserPaused = false;
                     window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
+                    window.__vidtubeAudioFadeEnabled = $audioFadeEnabled;
                     window.__vidtubeIsLive = $isLiveMode;
                     if (typeof window.bravoSetMaxAudioEnabled === 'function') {
                         window.bravoSetMaxAudioEnabled($maxAudioEnabled);
+                    }
+                    if (typeof window.bravoSetAudioFadeEnabled === 'function') {
+                        window.bravoSetAudioFadeEnabled($audioFadeEnabled);
                     }
                     if (window.bravoLoadVideo) {
                         window.bravoLoadVideo($safeVidJs, $requestId, $quotedYtQuality);
@@ -2410,9 +3014,7 @@ object NativeYouTubePlayerEngine {
                 null
             )
         } else {
-            internalAllowPause = false
-            isIframeShellLoaded = false
-            isDirectWatchFallbackActive = false
+            val shouldFadeOutDirectWatch = isDirectWatchFallbackActive && audioFadeEnabled && wasPlayingBeforePendingSwitch
             val html = buildIframeWrapperHtml(
                 initialVideoId = stream.videoId,
                 initialRequestId = requestId,
@@ -2420,15 +3022,43 @@ object NativeYouTubePlayerEngine {
                 initialPlaybackRate = current.playbackSpeed,
                 initialCaptionsEnabled = captionsEnabled,
                 initialMaxAudioEnabled = maxAudioEnabled,
+                initialAudioFadeEnabled = audioFadeEnabled,
                 initialIsLiveMode = isLiveMode
             )
-            webView.loadDataWithBaseURL(
-                "https://www.youtube.com",
-                html,
-                "text/html",
-                "UTF-8",
-                null
-            )
+            fun loadFreshWrapperNow() {
+                if (currentPlaybackRequestId != requestId) return
+                internalAllowPause = false
+                isIframeShellLoaded = false
+                isDirectWatchFallbackActive = false
+                webView.loadDataWithBaseURL(
+                    "https://www.youtube.com",
+                    html,
+                    "text/html",
+                    "UTF-8",
+                    null
+                )
+            }
+            if (shouldFadeOutDirectWatch) {
+                webView.evaluateJavascript(
+                    """
+                    (function() {
+                        window.__vidtubeAudioFadeEnabled = true;
+                        if (typeof window.__vidtubeFadeTo === 'function') {
+                            window.__vidtubeFadeTo(0.0, 200);
+                        }
+                    })();
+                    """.trimIndent(),
+                    null
+                )
+                val switchTask = Runnable {
+                    pendingDirectSwitchRunnable = null
+                    loadFreshWrapperNow()
+                }
+                pendingDirectSwitchRunnable = switchTask
+                mainHandler.postDelayed(switchTask, 220L)
+            } else {
+                loadFreshWrapperNow()
+            }
         }
     }
 
@@ -2443,6 +3073,7 @@ object NativeYouTubePlayerEngine {
         initialPlaybackRate: Float,
         initialCaptionsEnabled: Boolean,
         initialMaxAudioEnabled: Boolean,
+        initialAudioFadeEnabled: Boolean = true,
         initialIsLiveMode: Boolean = false
     ): String {
         val quotedVideoId = JSONObject.quote(initialVideoId)
@@ -2595,6 +3226,9 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeCaptionRetryTimers = [];
                     window.__vidtubeFirstPlayingCaptionEnforced = false;
                     window.__vidtubeMaxAudioEnabled = $initialMaxAudioEnabled;
+                    window.__vidtubeAudioFadeEnabled = $initialAudioFadeEnabled;
+                    window.__vidtubePendingSwitchFadeIn = $initialAudioFadeEnabled;
+                    window.__vidtubePendingSwitchFadeInMs = 250;
                     window.__vidtubeIsLive = $initialIsLiveMode;
                     window.__vidtubeLiveStallRetries = 0;
                     window.__bravoInitialPlayUnmutedForVideo = false;
@@ -2797,6 +3431,44 @@ object NativeYouTubePlayerEngine {
 
                     window.bravoSetMaxAudioEnabled = function(enabled) {
                         syncMaxAudioToIframes(enabled);
+                    };
+
+                    function syncAudioFadeToIframes(audioFadeEnabled) {
+                        window.__vidtubeAudioFadeEnabled = !!audioFadeEnabled;
+                        if (!window.__vidtubeAudioFadeEnabled) {
+                            window.__vidtubePendingSwitchFadeIn = false;
+                            if (typeof window.__vidtubeCancelFade === 'function') {
+                                window.__vidtubeCancelFade(true);
+                            }
+                        }
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify({
+                                __vidtubeSyncAudioFade: true,
+                                enabled: window.__vidtubeAudioFadeEnabled
+                            });
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    function postAudioFadeCmdToIframes(payload) {
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify(payload);
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    window.bravoSetAudioFadeEnabled = function(enabled) {
+                        syncAudioFadeToIframes(enabled);
                     };
 
                     function syncPauseFlagsToIframes(userPaused, internalAllowPause) {
@@ -3132,10 +3804,11 @@ object NativeYouTubePlayerEngine {
 
                     window.enforceBravoUnmute = function() {
                         if (window.__bravoUserMuted) return;
+                        var skipVolRestore = !!(window.__vidtubeFadeActive || window.__vidtubeFadingOutToPause || window.__vidtubePendingSwitchFadeIn);
                         try {
                             if (window.bravoPlayer) {
                                 if (typeof window.bravoPlayer.unMute === 'function') window.bravoPlayer.unMute();
-                                if (typeof window.bravoPlayer.setVolume === 'function') window.bravoPlayer.setVolume(100);
+                                if (!skipVolRestore && typeof window.bravoPlayer.setVolume === 'function') window.bravoPlayer.setVolume(100);
                             }
                         } catch (e) {}
                         try {
@@ -3143,7 +3816,7 @@ object NativeYouTubePlayerEngine {
                             for (var j = 0; j < vids.length; j++) {
                                 var v = vids[j];
                                 if (v.muted) v.muted = false;
-                                if (v.volume < 1.0) v.volume = 1.0;
+                                if (!skipVolRestore && v.volume < 1.0) v.volume = 1.0;
                             }
                         } catch (e) {}
                     };
@@ -3426,21 +4099,46 @@ object NativeYouTubePlayerEngine {
                         }
                     };
 
-                    // Strict if/else: set __bravoUserPaused = false FIRST, sync to iframe, then invoke playVideo/play only if not already playing
+                    // Strict if/else: set __bravoUserPaused = false FIRST, sync to iframe, then invoke playVideo/play with optional 250ms fade-in
                     window.bravoPlay = function(forcePlay) {
+                        window.__vidtubeFadingOutToPause = false;
+                        window.__vidtubePendingSwitchFadeIn = false;
                         syncPauseFlagsToIframes(false, false);
-                        window.enforceBravoUnmute();
                         var v = document.querySelector('video');
-                        if (!forcePlay) {
-                            try {
-                                var curSt = (window.bravoPlayer && typeof window.bravoPlayer.getPlayerState === 'function')
-                                    ? window.bravoPlayer.getPlayerState()
-                                    : -1;
-                                if (curSt === 1 && (!v || (!v.paused && !v.ended))) {
-                                    return;
-                                }
-                            } catch (e) {}
+                        var curSt = -1;
+                        try {
+                            curSt = (window.bravoPlayer && typeof window.bravoPlayer.getPlayerState === 'function')
+                                ? window.bravoPlayer.getPlayerState()
+                                : -1;
+                        } catch (e) {}
+                        var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false) && !window.__bravoUserMuted;
+                        if (!forcePlay && curSt === 1 && (!v || (!v.paused && !v.ended)) && !window.__vidtubeFadeActive) {
+                            window.enforceBravoUnmute();
+                            return;
                         }
+                        if (fadeEnabled) {
+                            window.__vidtubeFadeToken = (window.__vidtubeFadeToken || 0) + 1;
+                            if (window.__vidtubeIframeFadeReady) {
+                                postAudioFadeCmdToIframes({
+                                    __vidtubeFadeCmd: 'prepareResumeFadeIn',
+                                    durationMs: 250,
+                                    enabled: true
+                                });
+                            } else {
+                                if (curSt !== 1 && window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                                    try { window.bravoPlayer.setVolume(0); } catch (e) {}
+                                }
+                                if (typeof window.__vidtubeFadeTo === 'function') {
+                                    window.__vidtubeFadeTo(1.0, 250);
+                                }
+                            }
+                        } else {
+                            if (typeof window.__vidtubeCancelFade === 'function') {
+                                window.__vidtubeCancelFade(true);
+                            }
+                            postAudioFadeCmdToIframes({ __vidtubeFadeCmd: 'resetVolume' });
+                        }
+                        window.enforceBravoUnmute();
                         if (window.bravoPlayer && typeof window.bravoPlayer.playVideo === 'function') {
                             try { window.bravoPlayer.playVideo(); } catch (e) {}
                         } else {
@@ -3454,25 +4152,82 @@ object NativeYouTubePlayerEngine {
                     };
 
                     window.bravoUserTapPlay = function() {
+                        window.__vidtubeFadingOutToPause = false;
                         syncPauseFlagsToIframes(false, false);
                         window.__bravoLastPlayTapMs = Date.now();
                         window.__bravoPlayTapRetry = 0;
                         window.bravoPlay(true);
                     };
 
-                    // Set __bravoUserPaused = true FIRST, sync to iframe, then invoke pauseVideo/pause
+                    // Set __bravoUserPaused = true FIRST, sync to iframe, then fade out over 250ms (when enabled) and pause
                     window.bravoPause = function() {
                         clearQualityResumeTimers();
                         window.__vidtubeQualityResumeGuardUntil = 0;
                         syncPauseFlagsToIframes(true, false);
                         window.__bravoLastPlayTapMs = 0;
-                        if (window.bravoPlayer && typeof window.bravoPlayer.pauseVideo === 'function') {
-                            try { window.bravoPlayer.pauseVideo(); } catch (e) {}
+                        var curSt = -1;
+                        try {
+                            curSt = (window.bravoPlayer && typeof window.bravoPlayer.getPlayerState === 'function')
+                                ? window.bravoPlayer.getPlayerState()
+                                : -1;
+                        } catch (e) {}
+                        var v = document.querySelector('video');
+                        var isPlayingNow = (curSt === 1 || curSt === 3) || (v && !v.paused && !v.ended);
+                        var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false) && !window.__bravoUserMuted;
+
+                        function commitWrapperPause(resetYtVol) {
+                            window.__vidtubeFadingOutToPause = false;
+                            if (!window.__bravoUserPaused && !window.__vidtubeUserPaused) {
+                                return;
+                            }
+                            if (window.bravoPlayer && typeof window.bravoPlayer.pauseVideo === 'function') {
+                                try { window.bravoPlayer.pauseVideo(); } catch (e) {}
+                            } else {
+                                try {
+                                    var lv = document.querySelector('video');
+                                    if (lv) lv.pause();
+                                } catch (e) {}
+                            }
+                            if (resetYtVol) {
+                                setTimeout(function() {
+                                    if (window.__bravoUserPaused && !window.__vidtubeFadeActive && !window.__vidtubePendingSwitchFadeIn) {
+                                        try {
+                                            if (window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                                                window.bravoPlayer.setVolume(100);
+                                            }
+                                        } catch (e) {}
+                                    }
+                                }, 40);
+                            }
+                        }
+
+                        if (fadeEnabled && isPlayingNow) {
+                            window.__vidtubePendingSwitchFadeIn = false;
+                            window.__vidtubeFadingOutToPause = true;
+                            if (window.__vidtubeIframeFadeReady) {
+                                var pauseToken = ++window.__vidtubeFadeToken;
+                                postAudioFadeCmdToIframes({
+                                    __vidtubeFadeCmd: 'fadeOutAndPause',
+                                    durationMs: 250,
+                                    enabled: true
+                                });
+                                setTimeout(function() {
+                                    if (pauseToken !== window.__vidtubeFadeToken) return;
+                                    commitWrapperPause(false);
+                                }, 265);
+                            } else if (typeof window.__vidtubeFadeTo === 'function') {
+                                window.__vidtubeFadeTo(0.0, 250, function() {
+                                    commitWrapperPause(true);
+                                });
+                            } else {
+                                commitWrapperPause(true);
+                            }
                         } else {
-                            try {
-                                var v = document.querySelector('video');
-                                if (v) v.pause();
-                            } catch (e) {}
+                            if (typeof window.__vidtubeCancelFade === 'function') {
+                                window.__vidtubeCancelFade(true);
+                            }
+                            postAudioFadeCmdToIframes({ __vidtubeFadeCmd: 'resetVolume' });
+                            commitWrapperPause(true);
                         }
                     };
 
@@ -3508,6 +4263,7 @@ object NativeYouTubePlayerEngine {
                         window.__vidtubeFirstPlayingCaptionEnforced = false;
                         window.__vidtubeLiveStallRetries = 0;
                         window.__vidtubeLastLiveStatusSig = '';
+                        window.__vidtubeFadingOutToPause = false;
                         clearLiveStallWatcher();
                         clearWrapperCaptionRetryTimers();
                         try {
@@ -3518,8 +4274,6 @@ object NativeYouTubePlayerEngine {
                         postCaptionCommandToIframes({ __vidtubeResetCaptions: true });
                         clearFirstFrameWatcher();
                         clearQualityResumeTimers();
-                        // Briefly set __bravoInternalAllowPause = true to silence outgoing video's audio cleanly
-                        syncPauseFlagsToIframes(false, true);
                         if (nextQuality && nextQuality !== 'null') {
                             window.__bravoPreferredQuality = nextQuality;
                             window.__vidtubePreferredQuality = nextQuality;
@@ -3529,26 +4283,70 @@ object NativeYouTubePlayerEngine {
                             window.__vidtubeSyncYtPlayerQualityStorage(window.__vidtubePreferredQuality);
                         }
                         var p = window.bravoPlayer;
-                        if (p && typeof p.pauseVideo === 'function') {
-                            try { p.pauseVideo(); } catch (e) {}
-                        }
-                        // Reset __bravoInternalAllowPause = false right before loading the new video
-                        syncPauseFlagsToIframes(false, false);
-                        if (p && typeof p.loadVideoById === 'function') {
-                            var pref = window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium';
-                            var initialSuggested = (pref === 'max_available') ? 'highres' : ((pref === 'default' || pref === 'auto') ? 'default' : pref);
-                            p.loadVideoById({
-                                videoId: nextVideoId,
-                                suggestedQuality: initialSuggested
-                            });
-                            if (pref !== 'auto' && pref !== 'default') {
-                                window.bravoSetQuality(pref, true);
-                            } else {
-                                applyPreferredQualityToPlayer(p, pref, false, true);
+                        var outgoingState = -1;
+                        try {
+                            outgoingState = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
+                        } catch (e) {}
+                        var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false);
+                        var isOutgoingPlaying = (outgoingState === 1 || outgoingState === 3);
+                        var didSwitch = false;
+                        var switchSafetyTimer = null;
+
+                        function executeVideoSwitch() {
+                            if (didSwitch || window.__bravoActiveRequestId !== reqId) return;
+                            didSwitch = true;
+                            if (switchSafetyTimer !== null) {
+                                clearTimeout(switchSafetyTimer);
+                                switchSafetyTimer = null;
                             }
-                            window.__vidtubeSetCaptions(false);
-                            window.enforceBravoUnmute();
-                            startFirstFrameWatcher();
+                            // Briefly set __bravoInternalAllowPause = true to silence outgoing video's audio cleanly
+                            syncPauseFlagsToIframes(false, true);
+                            if (p && typeof p.pauseVideo === 'function') {
+                                try { p.pauseVideo(); } catch (e) {}
+                            }
+                            if (fadeEnabled) {
+                                window.__vidtubePendingSwitchFadeIn = true;
+                                window.__vidtubePendingSwitchFadeInMs = 250;
+                                postAudioFadeCmdToIframes({
+                                    __vidtubeFadeCmd: 'armSwitchFadeIn',
+                                    durationMs: 250,
+                                    enabled: true
+                                });
+                                if (!window.__vidtubeIframeFadeReady && p && typeof p.setVolume === 'function') {
+                                    try { p.setVolume(0); } catch (e) {}
+                                }
+                            } else {
+                                window.__vidtubePendingSwitchFadeIn = false;
+                                if (typeof window.__vidtubeCancelFade === 'function') {
+                                    window.__vidtubeCancelFade(true);
+                                }
+                                postAudioFadeCmdToIframes({ __vidtubeFadeCmd: 'resetVolume' });
+                            }
+                            // Reset __bravoInternalAllowPause = false right before loading the new video
+                            syncPauseFlagsToIframes(false, false);
+                            if (p && typeof p.loadVideoById === 'function') {
+                                var pref = window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium';
+                                var initialSuggested = (pref === 'max_available') ? 'highres' : ((pref === 'default' || pref === 'auto') ? 'default' : pref);
+                                p.loadVideoById({
+                                    videoId: nextVideoId,
+                                    suggestedQuality: initialSuggested
+                                });
+                                if (pref !== 'auto' && pref !== 'default') {
+                                    window.bravoSetQuality(pref, true);
+                                } else {
+                                    applyPreferredQualityToPlayer(p, pref, false, true);
+                                }
+                                window.__vidtubeSetCaptions(false);
+                                window.enforceBravoUnmute();
+                                startFirstFrameWatcher();
+                            }
+                        }
+
+                        if (fadeEnabled && isOutgoingPlaying && typeof window.__vidtubeFadeTo === 'function') {
+                            switchSafetyTimer = setTimeout(executeVideoSwitch, 220);
+                            window.__vidtubeFadeTo(0.0, 200, executeVideoSwitch);
+                        } else {
+                            executeVideoSwitch();
                         }
                     };
 
@@ -3584,6 +4382,17 @@ object NativeYouTubePlayerEngine {
                                 onReady: function(event) {
                                     syncPauseFlagsToIframes(false, false);
                                     syncMaxAudioToIframes(window.__vidtubeMaxAudioEnabled);
+                                    syncAudioFadeToIframes(window.__vidtubeAudioFadeEnabled);
+                                    if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn) {
+                                        postAudioFadeCmdToIframes({
+                                            __vidtubeFadeCmd: 'armSwitchFadeIn',
+                                            durationMs: 250,
+                                            enabled: true
+                                        });
+                                        if (!window.__vidtubeIframeFadeReady && event.target && typeof event.target.setVolume === 'function') {
+                                            try { event.target.setVolume(0); } catch (e) {}
+                                        }
+                                    }
                                     try {
                                         window.enforceBravoUnmute();
                                         reportAvailableQualities(event.target);
@@ -3663,6 +4472,12 @@ object NativeYouTubePlayerEngine {
                                         window.BravoPlayerBridge.onStateChanged(event.data);
                                     }
                                     if (event.data === 1) {
+                                        if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn && !window.__bravoUserMuted) {
+                                            window.__vidtubePendingSwitchFadeIn = false;
+                                            if (!window.__vidtubeIframeFadeReady && typeof window.__vidtubeFadeTo === 'function') {
+                                                window.__vidtubeFadeTo(1.0, 250);
+                                            }
+                                        }
                                         window.enforceBravoUnmute();
                                         startFirstFrameWatcher();
                                         reportAvailableQualities(event.target);
@@ -3730,6 +4545,11 @@ object NativeYouTubePlayerEngine {
                                 onError: function(event) {
                                     clearFirstFrameWatcher();
                                     clearLiveStallWatcher();
+                                    window.__vidtubePendingSwitchFadeIn = false;
+                                    if (typeof window.__vidtubeCancelFade === 'function') {
+                                        window.__vidtubeCancelFade(true);
+                                    }
+                                    postAudioFadeCmdToIframes({ __vidtubeFadeCmd: 'resetVolume' });
                                     var code = (event && typeof event.data === 'number') ? event.data : -1;
                                     if (window.BravoPlayerBridge) {
                                         window.BravoPlayerBridge.onPlayerError(code);
@@ -3971,6 +4791,52 @@ object NativeYouTubePlayerEngine {
         )
     }
 
+    /**
+     * Immediately updates and persists the Smooth Audio Fade preference (`audio_fade_enabled`)
+     * and syncs `window.__vidtubeAudioFadeEnabled` into the active player WebView and iframe
+     * without restarting or interrupting playback.
+     */
+    fun setAudioFadeEnabled(context: Context, enabled: Boolean) {
+        ensurePrefsLoaded(context)
+        prefs?.edit()?.putBoolean(KEY_AUDIO_FADE_ENABLED, enabled)?.apply()
+        val current = _state.value
+        if (current.audioFadeEnabled != enabled) {
+            _state.value = current.copy(audioFadeEnabled = enabled)
+        }
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                window.__vidtubeAudioFadeEnabled = $enabled;
+                if (!$enabled && typeof window.__vidtubeCancelFade === 'function') {
+                    window.__vidtubeCancelFade(true);
+                }
+                if (typeof window.bravoSetAudioFadeEnabled === 'function') {
+                    window.bravoSetAudioFadeEnabled($enabled);
+                } else {
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({
+                            __vidtubeSyncAudioFade: true,
+                            enabled: $enabled
+                        });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                            }
+                        }
+                    } catch (_) {}
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    fun toggleAudioFade(context: Context) {
+        ensurePrefsLoaded(context)
+        setAudioFadeEnabled(context, !_state.value.audioFadeEnabled)
+    }
+
     fun cycleOrSelectPlaybackSpeed(speed: Float? = null) {
         val currentSpeed = _state.value.playbackSpeed
         val nextSpeed = speed ?: run {
@@ -4120,7 +4986,7 @@ object NativeYouTubePlayerEngine {
                         cur = window.bravoPlayer.getCurrentTime() || 0;
                         dur = window.bravoPlayer.getDuration() || 0;
                         var st = (typeof window.bravoPlayer.getPlayerState === 'function') ? window.bravoPlayer.getPlayerState() : -1;
-                        playing = (st === 1);
+                        playing = (st === 1) && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause;
                     } catch (e) {}
                 } else if (v) {
                     if (window.__bravoExpectedVideoId) {
@@ -4130,7 +4996,7 @@ object NativeYouTubePlayerEngine {
                     }
                     cur = v.currentTime || 0;
                     dur = v.duration || 0;
-                    playing = !v.paused && !v.ended;
+                    playing = !v.paused && !v.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause;
                 }
                 if (matchesTarget && window.BravoPlayerBridge) {
                     window.BravoPlayerBridge.onProgressWithState(cur, dur, playing, activeReqId);
@@ -4196,6 +5062,9 @@ object NativeYouTubePlayerEngine {
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
         mainHandler.removeCallbacks(clearFullscreenGuardRunnable)
         mainHandler.removeCallbacks(postTransitionWakeRunnable)
+        pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDirectSwitchRunnable = null
+        wasPlayingBeforePendingSwitch = false
         isTransitioningFullscreen = false
         isIframeShellLoaded = false
         isDirectWatchFallbackActive = false
@@ -4210,6 +5079,9 @@ object NativeYouTubePlayerEngine {
                 """
                 (function() {
                     try {
+                        if (typeof window.__vidtubeCancelFade === 'function') {
+                            window.__vidtubeCancelFade(true);
+                        }
                         window.__bravoInternalAllowPause = true;
                         window.__bravoUserPaused = true;
                         if (window.bravoPlayer && typeof window.bravoPlayer.stopVideo === 'function') {
@@ -4236,6 +5108,7 @@ object NativeYouTubePlayerEngine {
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = current.maxAudioQualityEnabled,
+            audioFadeEnabled = current.audioFadeEnabled,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
         )
         appContext?.let { MediaPlaybackService.stop(it) }
@@ -5633,6 +6506,90 @@ fun BravoNativeYouTubePlayer(
                                             Spacer(modifier = Modifier.height(3.dp))
                                             Text(
                                                 text = "Locks YouTube's highest available 48 kHz Opus audio (~160 kbps) even in background or low video quality.",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontSize = 9.5.sp,
+                                                    lineHeight = 12.5.sp
+                                                ),
+                                                color = Color.White.copy(alpha = 0.80f)
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (playerState.audioFadeEnabled) {
+                                            Color(0xFF0E2A22)
+                                        } else {
+                                            playerPanelChipUnselected
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (playerState.audioFadeEnabled) {
+                                                Color(0xFF34D399).copy(alpha = 0.55f)
+                                            } else {
+                                                Color.White.copy(alpha = 0.16f)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                markControlInteraction()
+                                                NativeYouTubePlayerEngine.toggleAudioFade(context)
+                                            }
+                                            .testTag("native_yt_audio_fade_toggle")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = "Smooth Audio Fade",
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 11.sp
+                                                    ),
+                                                    color = Color.White,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = if (playerState.audioFadeEnabled) {
+                                                        playerPillActiveEmerald
+                                                    } else {
+                                                        playerPanelChipUnselected
+                                                    },
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (playerState.audioFadeEnabled) {
+                                                            Color.White.copy(alpha = 0.45f)
+                                                        } else {
+                                                            Color.White.copy(alpha = 0.18f)
+                                                        }
+                                                    )
+                                                ) {
+                                                    Text(
+                                                        text = if (playerState.audioFadeEnabled) "ON" else "OFF",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = JetBrainsMonoFontFamily,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 9.5.sp
+                                                        ),
+                                                        color = Color.White,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(3.dp))
+                                            Text(
+                                                text = "Gently fade audio when pausing or switching videos",
                                                 style = MaterialTheme.typography.bodySmall.copy(
                                                     fontSize = 9.5.sp,
                                                     lineHeight = 12.5.sp

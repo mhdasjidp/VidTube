@@ -1,1 +1,1 @@
-- Removed the centered play button overlay from video thumbnails so thumbnail artwork stays completely unobstructed
+- Added an optional Smooth Audio Fade setting to gently fade audio in and out when pausing, resuming, or switching videos
