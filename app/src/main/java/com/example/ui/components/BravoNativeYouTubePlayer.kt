@@ -1719,10 +1719,18 @@ object NativeYouTubePlayerEngine {
                     '#player-container-id { ' +
                     'position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
                     'width: 100vw !important; height: 100vh !important; max-height: 100vh !important; ' +
-                    'margin: 0 !important; padding: 0 !important; z-index: 9999 !important; } ' +
-                    '#movie_player, .html5-video-player, video.html5-main-video { ' +
-                    'width: 100% !important; height: 100% !important; object-fit: contain !important; background: transparent !important; } ' +
-                    '.html5-video-container { width: 100% !important; height: 100% !important; background: transparent !important; } ';
+                    'margin: 0 !important; padding: 0 !important; direction: ltr !important; z-index: 9999 !important; } ' +
+                    '#movie_player, .html5-video-player { ' +
+                    'width: 100% !important; height: 100% !important; direction: ltr !important; background: transparent !important; } ' +
+                    '.html5-video-container { ' +
+                    'position: relative !important; width: 100% !important; height: 100% !important; ' +
+                    'left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                    'margin: 0 !important; padding: 0 !important; direction: ltr !important; background: transparent !important; } ' +
+                    'video.html5-main-video { ' +
+                    'position: absolute !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                    'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
+                    'margin: auto !important; transform: none !important; object-fit: contain !important; ' +
+                    'object-position: center center !important; background: transparent !important; } ';
                 if (hideBuiltInControls) {
                     css +=
                         '.player-controls-overlay, .player-controls-content, #player-control-overlay, ' +
@@ -1783,6 +1791,79 @@ object NativeYouTubePlayerEngine {
         })();
     """
 
+    /**
+     * Document-start video viewport centering CSS injected into BOTH `youtube-nocookie.com/embed`
+     * iframes and `m.youtube.com/watch` pages so 1:1 Music album art and square/vertical videos
+     * stay strictly centered inside the 16:9 viewport regardless of YouTube's inline `left`/`top`
+     * offsets or RTL page direction. Never sets `display: none`, `visibility: hidden`, or opaque
+     * `background: #000` on inner `<video>` wrappers.
+     */
+    private const val VIDEO_VIEWPORT_CENTER_CSS_SCRIPT = """
+        (function() {
+            if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return;
+
+            var CENTER_CSS =
+                '#player-container-id, .html5-video-player { ' +
+                'direction: ltr !important; text-align: left !important; } ' +
+                '.html5-video-container { ' +
+                'position: relative !important; width: 100% !important; height: 100% !important; ' +
+                'left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                'margin: 0 !important; padding: 0 !important; direction: ltr !important; background: transparent !important; } ' +
+                'video.html5-main-video { ' +
+                'position: absolute !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
+                'width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important; ' +
+                'margin: auto !important; transform: none !important; object-fit: contain !important; ' +
+                'object-position: center center !important; background: transparent !important; }';
+
+            function applyLtrToPlayerContainers() {
+                try {
+                    var els = document.querySelectorAll('#player-container-id, .html5-video-player');
+                    for (var i = 0; i < els.length; i++) {
+                        if (els[i] && els[i].getAttribute('dir') !== 'ltr') {
+                            els[i].setAttribute('dir', 'ltr');
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            function ensureVideoCenterCss() {
+                try {
+                    var host = document.head || document.documentElement;
+                    if (!host) return;
+                    var existing = document.getElementById('vidtube-video-center-css');
+                    if (existing) {
+                        if (existing.textContent !== CENTER_CSS) {
+                            existing.textContent = CENTER_CSS;
+                        }
+                        if (!existing.parentNode) {
+                            host.appendChild(existing);
+                        }
+                    } else {
+                        var style = document.createElement('style');
+                        style.id = 'vidtube-video-center-css';
+                        style.type = 'text/css';
+                        style.textContent = CENTER_CSS;
+                        host.appendChild(style);
+                    }
+                    applyLtrToPlayerContainers();
+                } catch (_) {}
+            }
+
+            ensureVideoCenterCss();
+            if (!window.__vidtubeVideoCenterBound) {
+                window.__vidtubeVideoCenterBound = true;
+                try {
+                    if (document.readyState === 'loading') {
+                        document.addEventListener('DOMContentLoaded', ensureVideoCenterCss, { once: true });
+                    }
+                    window.addEventListener('load', ensureVideoCenterCss, false);
+                    window.addEventListener('yt-navigate-finish', ensureVideoCenterCss, false);
+                    document.addEventListener('yt-navigate-finish', ensureVideoCenterCss, false);
+                } catch (_) {}
+            }
+        })();
+    """
+
     private fun isMobileWatchFallbackUrl(url: String): Boolean {
         val lower = url.lowercase()
         return lower.contains("m.youtube.com/watch") ||
@@ -1808,6 +1889,7 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             pinImportantRendererPriority()
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
@@ -1867,6 +1949,13 @@ object NativeYouTubePlayerEngine {
                     WebViewCompat.addDocumentStartJavaScript(
                         this,
                         AUDIO_FADE_DOCUMENT_START_SCRIPT,
+                        setOf("*")
+                    )
+                }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        VIDEO_VIEWPORT_CENTER_CSS_SCRIPT,
                         setOf("*")
                     )
                 }
@@ -1958,6 +2047,10 @@ object NativeYouTubePlayerEngine {
                             AUDIO_FADE_DOCUMENT_START_SCRIPT,
                             null
                         )
+                        view?.evaluateJavascript(
+                            VIDEO_VIEWPORT_CENTER_CSS_SCRIPT,
+                            null
+                        )
                     }
                     if (isMobileWatchFallbackUrl(currentUrl)) {
                         injectMobileWatchKioskCss(view, currentUrl)
@@ -2023,7 +2116,8 @@ object NativeYouTubePlayerEngine {
                     webView,
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.Gravity.CENTER
                     )
                 )
             }
@@ -2031,6 +2125,7 @@ object NativeYouTubePlayerEngine {
         }
         val frame = FrameLayout(context.applicationContext).apply {
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             clipChildren = true
             clipToPadding = true
             clipToOutline = true
@@ -2043,7 +2138,8 @@ object NativeYouTubePlayerEngine {
                 webView,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.Gravity.CENTER
                 )
             )
         }
@@ -3080,7 +3176,7 @@ object NativeYouTubePlayerEngine {
         val quotedQuality = JSONObject.quote(preferredQuality)
         return """
             <!DOCTYPE html>
-            <html class="vidtube-cc-off">
+            <html dir="ltr" class="vidtube-cc-off">
             <head>
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
@@ -3092,6 +3188,7 @@ object NativeYouTubePlayerEngine {
                         width: 100% !important;
                         height: 100% !important;
                         overflow: hidden !important;
+                        direction: ltr !important;
                         background: #0B0E14 !important;
                     }
                     html.vidtube-cc-off .ytp-caption-window-container,
@@ -3100,7 +3197,7 @@ object NativeYouTubePlayerEngine {
                         visibility: hidden !important;
                         opacity: 0 !important;
                     }
-                    #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container, iframe {
+                    #player, #player-container-id, #movie_player, .html5-video-player, iframe {
                         position: fixed !important;
                         inset: 0 !important;
                         top: 0 !important;
@@ -3114,13 +3211,27 @@ object NativeYouTubePlayerEngine {
                         margin: 0 !important;
                         padding: 0 !important;
                         border: 0 !important;
+                        direction: ltr !important;
                         transform: none !important;
                         background: transparent !important;
                         opacity: 1 !important;
                         visibility: visible !important;
                     }
+                    .html5-video-container {
+                        position: relative !important;
+                        width: 100% !important;
+                        height: 100% !important;
+                        left: 0 !important;
+                        top: 0 !important;
+                        right: 0 !important;
+                        bottom: 0 !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                        direction: ltr !important;
+                        background: transparent !important;
+                    }
                     video, video.html5-main-video {
-                        position: fixed !important;
+                        position: absolute !important;
                         inset: 0 !important;
                         top: 0 !important;
                         left: 0 !important;
@@ -3133,6 +3244,7 @@ object NativeYouTubePlayerEngine {
                         margin: auto !important;
                         transform: none !important;
                         object-fit: contain !important;
+                        object-position: center center !important;
                         background: transparent !important;
                         display: block !important;
                         visibility: visible !important;
@@ -3161,7 +3273,7 @@ object NativeYouTubePlayerEngine {
                 </style>
             </head>
             <body>
-                <div id="player"></div>
+                <div id="player" dir="ltr"></div>
                 <script>
                     (function() {
                         if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return;
@@ -5392,6 +5504,7 @@ fun BravoNativeYouTubePlayer(
             },
             modifier = Modifier
                 .fillMaxSize()
+                .align(Alignment.Center)
                 .clipToBounds()
         )
 

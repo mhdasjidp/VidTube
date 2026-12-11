@@ -1,8 +1,8 @@
 {
-  "versionCode": 111,
-  "versionName": "1.0.111",
-  "publishedAt": "2026-12-11T01:47:43Z",
+  "versionCode": 115,
+  "versionName": "1.0.115",
+  "publishedAt": "2026-12-11T02:06:39Z",
   "changelog": [
-    "Added an optional Smooth Audio Fade setting to gently fade audio in and out when pausing, resuming, or switching videos"
+    "Fixed 1:1 Music album art and square videos shifting to the top-right corner of the player viewport"
   ]
 }

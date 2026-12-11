@@ -3665,7 +3665,9 @@ private fun NativeVideoWatchOverlay(
                 onSwitchToWebPlayer = { vid ->
                     onOpenInBrowserTab(vid)
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .align(Alignment.Center),
                 isCompactMiniMode = !playerState.isFullscreen && expandFraction < 0.72f,
                 isFullyMinimized = isFullyMinimized,
                 onPortraitVerticalDragDelta = { deltaPx ->
