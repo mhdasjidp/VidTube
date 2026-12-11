@@ -1,8 +1,8 @@
 {
-  "versionCode": 132,
-  "versionName": "1.0.132",
-  "publishedAt": "2026-12-11T08:37:34Z",
+  "versionCode": 136,
+  "versionName": "1.0.136",
+  "publishedAt": "2026-12-11T09:04:00Z",
   "changelog": [
-    "Added instant push notifications via Firebase Cloud Messaging so you are alerted the moment a new VidTube update goes live"
+    "Fixed Auto video quality mode so it properly releases previous manual resolution locks and adapts automatically"
   ]
 }

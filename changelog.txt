@@ -1,1 +1,1 @@
-- Added instant push notifications via Firebase Cloud Messaging so you are alerted the moment a new VidTube update goes live
+- Fixed Auto video quality mode so it properly releases previous manual resolution locks and adapts automatically

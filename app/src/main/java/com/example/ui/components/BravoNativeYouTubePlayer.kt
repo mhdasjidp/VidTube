@@ -1412,6 +1412,37 @@ object NativeYouTubePlayerEngine {
 
             var DIRECT_YT_QUALITY_ORDER = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
 
+            function mapDirectYtQualityBadge(q) {
+                switch (String(q || '').trim()) {
+                    case 'highres': return '2160p+';
+                    case 'hd2160': return '2160p';
+                    case 'hd1440': return '1440p';
+                    case 'hd1080': return '1080p';
+                    case 'hd720': return '720p';
+                    case 'large': return '480p';
+                    case 'medium': return '360p';
+                    case 'small': return '240p';
+                    case 'tiny': return '144p';
+                    default: return 'Auto';
+                }
+            }
+
+            function bindDirectWatchQualityChangeListener(mp) {
+                try {
+                    if (!mp || mp.__vidtubeQualityEvtBound || typeof mp.addEventListener !== 'function') return;
+                    mp.__vidtubeQualityEvtBound = true;
+                    mp.addEventListener('onPlaybackQualityChange', function(evt) {
+                        try {
+                            var rawQ = (typeof evt === 'string') ? evt : (evt && evt.data ? evt.data : (typeof mp.getPlaybackQuality === 'function' ? mp.getPlaybackQuality() : ''));
+                            var q = String(rawQ || '').trim();
+                            if (q && q !== 'unknown' && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onQualityChanged === 'function') {
+                                window.BravoPlayerBridge.onQualityChanged(mapDirectYtQualityBadge(q));
+                            }
+                        } catch (_) {}
+                    });
+                } catch (_) {}
+            }
+
             function resolveDirectWatchQualityLevel(avail, prefLevel) {
                 var pref = String(prefLevel || window.__vidtubePreferredQuality || 'medium').trim();
                 if (pref === 'default' || pref === 'auto') return 'default';
@@ -1442,40 +1473,72 @@ object NativeYouTubePlayerEngine {
                 try {
                     var pref = String(level || window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium').trim();
                     if (!pref || pref === 'null') pref = 'medium';
-                    window.__vidtubePreferredQuality = pref;
-                    window.__vidtubeTargetQuality = pref;
-                    window.__bravoPreferredQuality = pref;
+                    var isAuto = (pref === 'auto' || pref === 'default');
+                    var storedPref = isAuto ? 'default' : pref;
+                    window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
+                    window.__vidtubePreferredQuality = storedPref;
+                    window.__vidtubeTargetQuality = storedPref;
+                    window.__bravoPreferredQuality = storedPref;
+                    if (isAuto) {
+                        window.__vidtubeDirectQualityEnforceCount = 0;
+                    }
                     if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
-                        window.__vidtubeSyncYtPlayerQualityStorage(pref);
+                        window.__vidtubeSyncYtPlayerQualityStorage(storedPref);
                     }
                     var mp = document.getElementById('movie_player');
                     var v = document.querySelector('video');
                     var st = (mp && typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
+                    var isCurrentlyPlaying = (st === 1) || (v ? (!v.paused && !v.ended) : false);
                     var wasPlaying = (st === 1 || st === 3) || (v ? (!v.paused && !v.ended) : true) || (!window.__vidtubeUserPaused && !window.__bravoUserPaused);
-                    var resumeTime = 0;
+                    var isLiveNow = !!window.__vidtubeIsLive;
+                    try {
+                        if (!isLiveNow && mp && typeof mp.getVideoData === 'function') {
+                            var vd = mp.getVideoData();
+                            if (vd && vd.isLive === true) isLiveNow = true;
+                        }
+                    } catch (_) {}
+                    var resumeTime = NaN;
                     if (mp && typeof mp.getCurrentTime === 'function') {
-                        resumeTime = mp.getCurrentTime() || 0;
+                        resumeTime = Number(mp.getCurrentTime());
                     } else if (v) {
-                        resumeTime = v.currentTime || 0;
+                        resumeTime = Number(v.currentTime);
                     }
                     window.__vidtubeUserPaused = false;
                     window.__bravoUserPaused = false;
                     window.__bravoInternalAllowPause = false;
                     var avail = reportDirectWatchQualities();
+                    var lowestLevel = (avail && avail.length > 0) ? avail[avail.length - 1] : 'tiny';
                     var highestLevel = (avail && avail.length > 0) ? avail[0] : 'highres';
-                    var resolvedLevel = resolveDirectWatchQualityLevel(avail, pref);
-                    if (mp && typeof mp.setPlaybackQualityRange === 'function') {
-                        if (resolvedLevel === 'default') {
-                            mp.setPlaybackQualityRange('tiny', highestLevel);
+                    var resolvedLevel = isAuto ? 'default' : resolveDirectWatchQualityLevel(avail, storedPref);
+                    if (mp) {
+                        bindDirectWatchQualityChangeListener(mp);
+                        if (isAuto || resolvedLevel === 'default') {
+                            if (typeof mp.setPlaybackQualityRange === 'function') {
+                                mp.setPlaybackQualityRange(lowestLevel, highestLevel);
+                            }
+                            if (typeof mp.setPlaybackQuality === 'function') {
+                                mp.setPlaybackQuality('default');
+                            }
+                            if (!skipSeekFlush && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onQualityChanged === 'function') {
+                                window.BravoPlayerBridge.onQualityChanged('Auto');
+                            }
                         } else {
-                            mp.setPlaybackQualityRange(resolvedLevel, resolvedLevel);
-                            if (typeof mp.setPlaybackQuality === 'function') mp.setPlaybackQuality(resolvedLevel);
+                            if (typeof mp.setPlaybackQualityRange === 'function') {
+                                mp.setPlaybackQualityRange(resolvedLevel, resolvedLevel);
+                            }
+                            if (typeof mp.setPlaybackQuality === 'function') {
+                                mp.setPlaybackQuality(resolvedLevel);
+                            }
                         }
                     }
                     // NEVER run seek-flushing on live streams — prevents live buffer jumps & restarts!
-                    var allowFlush = !skipSeekFlush && !window.__vidtubeIsLive;
+                    var hasValidTime = (typeof resumeTime === 'number' && isFinite(resumeTime) && resumeTime >= 0);
+                    var allowFlush = !skipSeekFlush && !isLiveNow && isCurrentlyPlaying && hasValidTime;
                     if (allowFlush && mp && typeof mp.seekTo === 'function') {
-                        try { mp.seekTo(Math.max(0, resumeTime - 0.05), true); } catch (e) {}
+                        try {
+                            var targetSeek = isAuto ? resumeTime : Math.max(0, resumeTime - 0.05);
+                            mp.seekTo(targetSeek, true);
+                        } catch (e) {}
                     }
                     if (!skipSeekFlush && wasPlaying) {
                         window.bravoTriggerBoundedResume([250, 700, 1500]);
@@ -1585,7 +1648,11 @@ object NativeYouTubePlayerEngine {
                     window.enforceBravoUnmute();
                     detectAndReportDirectLiveStatus(v);
                     reportDirectWatchQualities();
-                    if (window.__vidtubePreferredQuality && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
+                    if (window.__bravoQualityMode !== 'auto' &&
+                        window.__vidtubePreferredQuality &&
+                        window.__vidtubePreferredQuality !== 'auto' &&
+                        window.__vidtubePreferredQuality !== 'default'
+                    ) {
                         window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                     }
                     if (!window.__bravoInitialAutoplayRequested && v.paused && !window.__bravoUserPaused && !window.__vidtubeUserPaused) {
@@ -1615,12 +1682,17 @@ object NativeYouTubePlayerEngine {
                     detectAndReportDirectLiveStatus(v);
                     var availDirect = reportDirectWatchQualities();
                     reportDirectWatchActiveVideo();
-                    if (window.__vidtubePreferredQuality && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
-                        var mpDirect = document.getElementById('movie_player');
+                    var mpDirect = document.getElementById('movie_player');
+                    bindDirectWatchQualityChangeListener(mpDirect);
+                    var curDirectQ = (mpDirect && typeof mpDirect.getPlaybackQuality === 'function')
+                        ? String(mpDirect.getPlaybackQuality() || '').trim()
+                        : '';
+                    if (window.__bravoQualityMode !== 'auto' &&
+                        window.__vidtubePreferredQuality &&
+                        window.__vidtubePreferredQuality !== 'auto' &&
+                        window.__vidtubePreferredQuality !== 'default'
+                    ) {
                         var resolvedDirect = resolveDirectWatchQualityLevel(availDirect, window.__vidtubePreferredQuality);
-                        var curDirectQ = (mpDirect && typeof mpDirect.getPlaybackQuality === 'function')
-                            ? String(mpDirect.getPlaybackQuality() || '').trim()
-                            : '';
                         var expectedVid = String(window.__bravoExpectedVideoId || location.search || '');
                         if (window.__vidtubeDirectQualityEnforceVid !== expectedVid) {
                             window.__vidtubeDirectQualityEnforceVid = expectedVid;
@@ -1636,6 +1708,8 @@ object NativeYouTubePlayerEngine {
                         } else {
                             window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                         }
+                    } else if (curDirectQ && curDirectQ !== 'unknown' && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onQualityChanged === 'function') {
+                        window.BravoPlayerBridge.onQualityChanged(mapDirectYtQualityBadge(curDirectQ));
                     }
                     if (!v.__vidtubeFirstPlayingCaptionEnforced) {
                         v.__vidtubeFirstPlayingCaptionEnforced = true;
@@ -1909,6 +1983,120 @@ object NativeYouTubePlayerEngine {
         })();
     """
 
+    /**
+     * Document-start Auto quality unlock wrapper injected into both `youtube-nocookie.com/embed`
+     * iframes and `m.youtube.com/watch` pages right after `YouTubeAdShield`.
+     * Ensures selecting Auto explicitly releases `#movie_player`'s min/max quality clamp via
+     * `setPlaybackQualityRange(lowest, highest)` + `setPlaybackQuality('default')`, skips any
+     * manual re-enforcement when `window.__bravoQualityMode === 'auto'`, and never seek-flushes Live streams.
+     */
+    private const val QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT = """
+        (function() {
+            if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(location.hostname)) return;
+            if (window.__vidtubeAutoQualityUnlockWrapped) return;
+            window.__vidtubeAutoQualityUnlockWrapped = true;
+
+            try {
+                var initPref = '';
+                if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.getPreferredYtQuality === 'function') {
+                    initPref = String(window.BravoPlayerBridge.getPreferredYtQuality() || '').trim();
+                } else if (typeof window.__vidtubePreferredQuality === 'string') {
+                    initPref = String(window.__vidtubePreferredQuality || '').trim();
+                }
+                if (initPref === 'auto' || initPref === 'default') {
+                    window.__bravoQualityMode = 'auto';
+                    window.__vidtubePreferredQuality = 'default';
+                    window.__vidtubeTargetQuality = 'default';
+                    window.__bravoPreferredQuality = 'default';
+                } else if (!window.__bravoQualityMode) {
+                    window.__bravoQualityMode = 'manual';
+                }
+            } catch (_) {}
+
+            var origApplyInner = window.__vidtubeApplyInnerMoviePlayerQuality;
+            window.__vidtubeApplyInnerMoviePlayerQuality = function(level, allowSeekFlush) {
+                var pref = String(level || window.__vidtubePreferredQuality || 'medium').trim();
+                if (!pref || pref === 'null') pref = 'medium';
+                var isAuto = (pref === 'auto' || pref === 'default');
+                var mp = (typeof document !== 'undefined' && document.getElementById) ? document.getElementById('movie_player') : null;
+                var isLiveNow = !!window.__vidtubeIsLive;
+                try {
+                    if (!isLiveNow && mp && typeof mp.getVideoData === 'function') {
+                        var vd = mp.getVideoData();
+                        if (vd && vd.isLive === true) isLiveNow = true;
+                    }
+                } catch (_) {}
+
+                if (!isAuto) {
+                    window.__bravoQualityMode = 'manual';
+                    if (typeof origApplyInner === 'function') {
+                        return origApplyInner(pref, !!(allowSeekFlush && !isLiveNow));
+                    }
+                    return;
+                }
+
+                window.__bravoQualityMode = 'auto';
+                window.__vidtubePreferredQuality = 'default';
+                window.__vidtubeTargetQuality = 'default';
+                window.__bravoPreferredQuality = 'default';
+                window.__vidtubeInnerQualityEnforceCount = 0;
+                if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
+                    try { window.__vidtubeSyncYtPlayerQualityStorage('default'); } catch (_) {}
+                } else {
+                    try { localStorage.removeItem('yt-player-quality'); } catch (_) {}
+                    try { sessionStorage.removeItem('yt-player-quality'); } catch (_) {}
+                }
+                if (!mp) return;
+
+                var levels = [];
+                try {
+                    if (typeof mp.getAvailableQualityLevels === 'function') {
+                        var raw = mp.getAvailableQualityLevels();
+                        if (Array.isArray(raw)) {
+                            for (var i = 0; i < raw.length; i++) {
+                                var lv = String(raw[i] || '').trim();
+                                if (lv && lv !== 'auto' && lv !== 'default' && levels.indexOf(lv) === -1) {
+                                    levels.push(lv);
+                                }
+                            }
+                        }
+                    }
+                } catch (_) {}
+                var lowest = levels.length > 0 ? levels[levels.length - 1] : 'tiny';
+                var highest = levels.length > 0 ? levels[0] : 'highres';
+
+                try {
+                    if (typeof mp.setPlaybackQualityRange === 'function') {
+                        mp.setPlaybackQualityRange(lowest, highest);
+                    }
+                    if (typeof mp.setPlaybackQuality === 'function') {
+                        mp.setPlaybackQuality('default');
+                    }
+                } catch (_) {}
+
+                if (allowSeekFlush && !isLiveNow) {
+                    var v = document.querySelector('video');
+                    var st = (typeof mp.getPlayerState === 'function') ? mp.getPlayerState() : -1;
+                    var isCurrentlyPlaying = (st === 1) || (v ? (!v.paused && !v.ended) : false);
+                    var curTime = NaN;
+                    try {
+                        if (typeof mp.getCurrentTime === 'function') {
+                            curTime = Number(mp.getCurrentTime());
+                        } else if (v) {
+                            curTime = Number(v.currentTime);
+                        }
+                    } catch (_) {}
+                    if (isCurrentlyPlaying && typeof curTime === 'number' && isFinite(curTime) && curTime >= 0 && typeof mp.seekTo === 'function') {
+                        try { mp.seekTo(curTime, true); } catch (_) {}
+                        if (typeof window.__vidtubeArmAutoResume === 'function') {
+                            window.__vidtubeArmAutoResume([250, 700, 1500], 2200);
+                        }
+                    }
+                }
+            };
+        })();
+    """
+
     private fun isMobileWatchFallbackUrl(url: String): Boolean {
         val lower = url.lowercase()
         return lower.contains("m.youtube.com/watch") ||
@@ -2004,6 +2192,13 @@ object NativeYouTubePlayerEngine {
                         setOf("*")
                     )
                 }
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT,
+                        setOf("*")
+                    )
+                }
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -2079,8 +2274,9 @@ object NativeYouTubePlayerEngine {
                     val audioFadeFlag = s.audioFadeEnabled
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
+                    val qualityModeJs = if (s.selectedQuality == YouTubeQualityOption.AUTO) "'auto'" else "'manual'"
                     view?.evaluateJavascript(
-                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                        "window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__bravoQualityMode = $qualityModeJs; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                         null
                     )
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -2096,6 +2292,10 @@ object NativeYouTubePlayerEngine {
                             VIDEO_VIEWPORT_CENTER_CSS_SCRIPT,
                             null
                         )
+                        view?.evaluateJavascript(
+                            QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT,
+                            null
+                        )
                     }
                     if (isMobileWatchFallbackUrl(currentUrl)) {
                         injectMobileWatchKioskCss(view, currentUrl)
@@ -2104,7 +2304,7 @@ object NativeYouTubePlayerEngine {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off'); if ($audioFadeFlag && typeof window.__vidtubeArmSwitchFadeIn === 'function') { window.__vidtubeArmSwitchFadeIn(250); } else { window.__vidtubePendingSwitchFadeIn = $audioFadeFlag; }",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__bravoFirstFrameSentForId = -1; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__bravoQualityMode = $qualityModeJs; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality; window.__vidtubeCaptionsEnabled = false; window.__vidtubeSelectedTrack = null; if (document.documentElement) document.documentElement.classList.add('vidtube-cc-off'); if ($audioFadeFlag && typeof window.__vidtubeArmSwitchFadeIn === 'function') { window.__vidtubeArmSwitchFadeIn(250); } else { window.__vidtubePendingSwitchFadeIn = $audioFadeFlag; }",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -2127,6 +2327,7 @@ object NativeYouTubePlayerEngine {
                     val audioFadeFlag = s.audioFadeEnabled
                     val isLiveFlag = s.isLive
                     val preferredYtQuality = JSONObject.quote(mapOptionToYtQuality(s.selectedQuality))
+                    val qualityModeJs = if (s.selectedQuality == YouTubeQualityOption.AUTO) "'auto'" else "'manual'"
                     if (isMobileWatchFallbackUrl(currentUrl)) {
                         injectMobileWatchKioskCss(view, currentUrl)
                     }
@@ -2134,7 +2335,7 @@ object NativeYouTubePlayerEngine {
                         val reqId = currentPlaybackRequestId
                         val quotedExpectedVid = JSONObject.quote(currentLoadedVideoId)
                         view?.evaluateJavascript(
-                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
+                            "window.__bravoActiveRequestId = $reqId; window.__bravoExpectedVideoId = $quotedExpectedVid; window.__vidtubeMaxAudioEnabled = $maxAudioFlag; window.__vidtubeAudioFadeEnabled = $audioFadeFlag; window.__vidtubeIsLive = $isLiveFlag; window.__bravoQualityMode = $qualityModeJs; window.__vidtubePreferredQuality = $preferredYtQuality; window.__vidtubeTargetQuality = $preferredYtQuality; window.__bravoPreferredQuality = $preferredYtQuality;",
                             null
                         )
                         view?.evaluateJavascript(DIRECT_WATCH_ISOLATION_SCRIPT, null)
@@ -2568,7 +2769,14 @@ object NativeYouTubePlayerEngine {
                         val highest = YouTubeQualityOption.resolveHighestReportedOption(parsed)
                         if (highest != null) "Max (${highest.shortBadge})" else "Max"
                     }
-                    else -> current.resolvedQualityBadge
+                    current.selectedQuality == YouTubeQualityOption.AUTO -> {
+                        if (current.resolvedQualityBadge.startsWith("Auto")) {
+                            current.resolvedQualityBadge
+                        } else {
+                            "Auto"
+                        }
+                    }
+                    else -> current.selectedQuality.shortBadge
                 }
                 _state.value = current.copy(
                     availableYtQualityLevels = parsed,
@@ -2581,14 +2789,18 @@ object NativeYouTubePlayerEngine {
         fun onQualityChanged(qualityLabel: String) {
             mainHandler.post {
                 val current = _state.value
-                if (!current.isAudioOnlyMode && qualityLabel.isNotBlank()) {
+                val normalized = qualityLabel.trim()
+                if (!current.isAudioOnlyMode && normalized.isNotBlank()) {
+                    val isGenericAuto = normalized.equals("Auto", ignoreCase = true) ||
+                        normalized.equals("default", ignoreCase = true) ||
+                        normalized.equals("unknown", ignoreCase = true)
                     val badge = when (current.selectedQuality) {
                         YouTubeQualityOption.AUTO -> {
-                            if (qualityLabel == "Auto") "Auto" else "Auto ($qualityLabel)"
+                            if (isGenericAuto) "Auto" else "Auto ($normalized)"
                         }
                         YouTubeQualityOption.MAX_AVAILABLE -> {
                             val highest = YouTubeQualityOption.resolveHighestReportedOption(current.availableYtQualityLevels)
-                            val activeLabel = if (qualityLabel != "Auto") qualityLabel else highest?.shortBadge.orEmpty()
+                            val activeLabel = if (!isGenericAuto) normalized else highest?.shortBadge.orEmpty()
                             if (activeLabel.isNotBlank()) "Max ($activeLabel)" else "Max"
                         }
                         else -> current.selectedQuality.shortBadge
@@ -3347,9 +3559,15 @@ object NativeYouTubePlayerEngine {
                     if (typeof __initPreferredQ !== 'string' || !__initPreferredQ || __initPreferredQ === 'null') {
                         __initPreferredQ = 'medium';
                     }
+                    var __initIsAutoQ = (__initPreferredQ === 'auto' || __initPreferredQ === 'default');
+                    if (__initIsAutoQ) {
+                        __initPreferredQ = 'default';
+                    }
                     window.__bravoCurrentVideoId = $quotedVideoId;
                     window.__bravoActiveRequestId = $initialRequestId;
                     window.__bravoFirstFrameSentForId = -1;
+                    window.__bravoQualityMode = __initIsAutoQ ? 'auto' : 'manual';
+                    window.__bravoAutoRangeUnlockedForVid = '';
                     window.__bravoPreferredQuality = __initPreferredQ;
                     window.__vidtubePreferredQuality = __initPreferredQ;
                     window.__vidtubeTargetQuality = __initPreferredQ;
@@ -3752,11 +3970,20 @@ object NativeYouTubePlayerEngine {
                                 if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAvailableQualitiesChanged === 'function') {
                                     window.BravoPlayerBridge.onAvailableQualitiesChanged(filtered.join(','));
                                 }
-                                var highest = filtered[0];
+                                var highest = filtered[0] || 'highres';
+                                var lowest = filtered[filtered.length - 1] || 'tiny';
                                 var pref = String(window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium').trim();
-                                if (pref === 'default' || pref === 'auto') {
-                                    if (typeof targetPlayer.setPlaybackQualityRange === 'function') {
-                                        targetPlayer.setPlaybackQualityRange('tiny', highest);
+                                var isAuto = (window.__bravoQualityMode === 'auto' || pref === 'default' || pref === 'auto');
+                                if (isAuto) {
+                                    var activeVid = String(window.__bravoCurrentVideoId || '');
+                                    if (window.__bravoAutoRangeUnlockedForVid !== activeVid) {
+                                        window.__bravoAutoRangeUnlockedForVid = activeVid;
+                                        if (typeof targetPlayer.setPlaybackQualityRange === 'function') {
+                                            targetPlayer.setPlaybackQualityRange(lowest, highest);
+                                        }
+                                        if (typeof targetPlayer.setPlaybackQuality === 'function') {
+                                            targetPlayer.setPlaybackQuality('default');
+                                        }
                                     }
                                 } else {
                                     var resolvedLevel = resolveEffectiveYtQualityLevel(targetPlayer, pref);
@@ -3895,39 +4122,72 @@ object NativeYouTubePlayerEngine {
                     function applyPreferredQualityToPlayer(p, level, nudgeSeek, resetEnforceCount) {
                         var pref = String(level || window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium').trim();
                         if (!pref || pref === 'null') pref = 'medium';
-                        window.__bravoPreferredQuality = pref;
-                        window.__vidtubePreferredQuality = pref;
-                        window.__vidtubeTargetQuality = pref;
-                        if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
-                            window.__vidtubeSyncYtPlayerQualityStorage(pref);
+                        var isAuto = (pref === 'auto' || pref === 'default');
+                        var storedPref = isAuto ? 'default' : pref;
+                        window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
+                        window.__bravoPreferredQuality = storedPref;
+                        window.__vidtubePreferredQuality = storedPref;
+                        window.__vidtubeTargetQuality = storedPref;
+                        if (isAuto) {
+                            window.__vidtubeQualityEnforceCount = 0;
                         }
-                        var allowFlush = !!(nudgeSeek && !window.__vidtubeIsLive);
-                        postQualityLockToIframes(pref, allowFlush, !!resetEnforceCount);
+                        if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
+                            window.__vidtubeSyncYtPlayerQualityStorage(storedPref);
+                        }
 
-                        if (!p) return;
-                        var st = -1;
+                        var isLiveNow = !!window.__vidtubeIsLive;
                         try {
-                            if (typeof p.getPlayerState === 'function') st = p.getPlayerState();
-                        } catch (e) {}
-                        var v = document.querySelector('video');
-                        var wasPlaying = (st === 1 || st === 3) || (v ? (!v.paused && !v.ended) : false) || (!window.__vidtubeUserPaused && !window.__bravoUserPaused);
-                        var resumeTime = 0;
-                        try {
-                            if (typeof p.getCurrentTime === 'function') {
-                                resumeTime = p.getCurrentTime() || 0;
+                            if (!isLiveNow && p && typeof p.getVideoData === 'function') {
+                                var vd = p.getVideoData();
+                                if (vd && vd.isLive === true) isLiveNow = true;
                             }
                         } catch (e) {}
 
+                        var st = -1;
+                        try {
+                            if (p && typeof p.getPlayerState === 'function') st = p.getPlayerState();
+                        } catch (e) {}
+                        var v = document.querySelector('video');
+                        var isCurrentlyPlaying = (st === 1) || (v ? (!v.paused && !v.ended) : false);
+                        var wasPlaying = (st === 1 || st === 3) || (v ? (!v.paused && !v.ended) : false) || (!window.__vidtubeUserPaused && !window.__bravoUserPaused);
+                        var resumeTime = NaN;
+                        try {
+                            if (p && typeof p.getCurrentTime === 'function') {
+                                resumeTime = Number(p.getCurrentTime());
+                            } else if (v) {
+                                resumeTime = Number(v.currentTime);
+                            }
+                        } catch (e) {}
+
+                        var hasValidTime = (typeof resumeTime === 'number' && isFinite(resumeTime) && resumeTime >= 0);
+                        var canOuterSeek = !!(p && typeof p.seekTo === 'function');
+                        var allowFlush = !!(nudgeSeek && !isLiveNow && isCurrentlyPlaying && hasValidTime);
+
+                        // Pass allowSeekFlush=false to inner iframe when outer YT.Player will perform the single seamless seekTo
+                        postQualityLockToIframes(storedPref, allowFlush && !canOuterSeek, !!resetEnforceCount);
+
+                        if (!p) return;
+
                         syncPauseFlagsToIframes(false, false);
-                        var highestLevel = getHighestAvailableYtLevel(p);
-                        var resolvedLevel = resolveEffectiveYtQualityLevel(p, pref);
+                        var avail = getAvailableQualityLevelsList(p);
+                        var lowestLevel = (avail.length > 0) ? avail[avail.length - 1] : 'tiny';
+                        var highestLevel = (avail.length > 0) ? avail[0] : 'highres';
+                        var resolvedLevel = isAuto ? 'default' : resolveEffectiveYtQualityLevel(p, storedPref);
 
                         try {
-                            if (resolvedLevel === 'default') {
+                            if (isAuto || resolvedLevel === 'default') {
+                                window.__bravoAutoRangeUnlockedForVid = String(window.__bravoCurrentVideoId || '');
                                 if (typeof p.setPlaybackQualityRange === 'function') {
-                                    p.setPlaybackQualityRange('tiny', highestLevel);
+                                    p.setPlaybackQualityRange(lowestLevel, highestLevel);
+                                }
+                                if (typeof p.setPlaybackQuality === 'function') {
+                                    p.setPlaybackQuality('default');
+                                }
+                                if (nudgeSeek && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onQualityChanged === 'function') {
+                                    window.BravoPlayerBridge.onQualityChanged('Auto');
                                 }
                             } else {
+                                window.__bravoAutoRangeUnlockedForVid = '';
                                 if (typeof p.setPlaybackQualityRange === 'function') {
                                     p.setPlaybackQualityRange(resolvedLevel, resolvedLevel);
                                 }
@@ -3937,11 +4197,10 @@ object NativeYouTubePlayerEngine {
                             }
                         } catch (e) {}
 
-                        if (allowFlush) {
+                        if (allowFlush && canOuterSeek) {
                             try {
-                                if (typeof p.seekTo === 'function') {
-                                    p.seekTo(Math.max(0, resumeTime - 0.05), true);
-                                }
+                                var targetSeek = isAuto ? resumeTime : Math.max(0, resumeTime - 0.05);
+                                p.seekTo(targetSeek, true);
                             } catch (e) {}
                             if (wasPlaying) {
                                 window.bravoTriggerBoundedResume([250, 700, 1500]);
@@ -4226,14 +4485,17 @@ object NativeYouTubePlayerEngine {
                     window.bravoSetQuality = function(level, skipSeekFlush) {
                         var nextPref = String(level || window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium').trim();
                         if (!nextPref || nextPref === 'null') nextPref = 'medium';
-                        window.__bravoPreferredQuality = nextPref;
-                        window.__vidtubePreferredQuality = nextPref;
-                        window.__vidtubeTargetQuality = nextPref;
-                        if (!skipSeekFlush) {
+                        var isAuto = (nextPref === 'auto' || nextPref === 'default');
+                        var storedPref = isAuto ? 'default' : nextPref;
+                        window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
+                        window.__bravoPreferredQuality = storedPref;
+                        window.__vidtubePreferredQuality = storedPref;
+                        window.__vidtubeTargetQuality = storedPref;
+                        if (!skipSeekFlush || isAuto) {
                             window.__vidtubeQualityEnforceVid = String(window.__bravoCurrentVideoId || '');
                             window.__vidtubeQualityEnforceCount = 0;
                         }
-                        applyPreferredQualityToPlayer(window.bravoPlayer, nextPref, !skipSeekFlush, !skipSeekFlush);
+                        applyPreferredQualityToPlayer(window.bravoPlayer, storedPref, !skipSeekFlush, !skipSeekFlush || isAuto);
                     };
 
                     window.bravoSetMuted = function(muted) {
@@ -4462,10 +4724,14 @@ object NativeYouTubePlayerEngine {
                         postCaptionCommandToIframes({ __vidtubeResetCaptions: true });
                         clearFirstFrameWatcher();
                         clearQualityResumeTimers();
+                        window.__bravoAutoRangeUnlockedForVid = '';
                         if (nextQuality && nextQuality !== 'null') {
-                            window.__bravoPreferredQuality = nextQuality;
-                            window.__vidtubePreferredQuality = nextQuality;
-                            window.__vidtubeTargetQuality = nextQuality;
+                            var isNextAuto = (nextQuality === 'auto' || nextQuality === 'default');
+                            var storedNextQ = isNextAuto ? 'default' : nextQuality;
+                            window.__bravoQualityMode = isNextAuto ? 'auto' : 'manual';
+                            window.__bravoPreferredQuality = storedNextQ;
+                            window.__vidtubePreferredQuality = storedNextQ;
+                            window.__vidtubeTargetQuality = storedNextQ;
                         }
                         if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
                             window.__vidtubeSyncYtPlayerQualityStorage(window.__vidtubePreferredQuality);
@@ -4519,15 +4785,16 @@ object NativeYouTubePlayerEngine {
                             syncPauseFlagsToIframes(false, false);
                             if (p && typeof p.loadVideoById === 'function') {
                                 var pref = window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium';
-                                var initialSuggested = (pref === 'max_available') ? 'highres' : ((pref === 'default' || pref === 'auto') ? 'default' : pref);
+                                var isLoadAuto = (window.__bravoQualityMode === 'auto' || pref === 'default' || pref === 'auto');
+                                var initialSuggested = isLoadAuto ? 'default' : ((pref === 'max_available') ? 'highres' : pref);
                                 p.loadVideoById({
                                     videoId: nextVideoId,
                                     suggestedQuality: initialSuggested
                                 });
-                                if (pref !== 'auto' && pref !== 'default') {
+                                if (!isLoadAuto) {
                                     window.bravoSetQuality(pref, true);
                                 } else {
-                                    applyPreferredQualityToPlayer(p, pref, false, true);
+                                    applyPreferredQualityToPlayer(p, 'default', false, true);
                                 }
                                 window.__vidtubeSetCaptions(false);
                                 window.enforceBravoUnmute();
@@ -4591,10 +4858,13 @@ object NativeYouTubePlayerEngine {
                                         reportAvailableQualities(event.target);
                                         reportActiveVideoMetadata(event.target);
                                         detectAndReportLiveStatus(event.target);
-                                        if (window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
+                                        if (window.__bravoQualityMode !== 'auto' &&
+                                            window.__vidtubePreferredQuality !== 'auto' &&
+                                            window.__vidtubePreferredQuality !== 'default'
+                                        ) {
                                             window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                                         } else {
-                                            applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, true);
+                                            applyPreferredQualityToPlayer(event.target, 'default', false, true);
                                         }
                                         if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0 && !window.__vidtubeIsLive) {
                                             event.target.setPlaybackRate(window.__bravoPlaybackRate);
@@ -4629,9 +4899,13 @@ object NativeYouTubePlayerEngine {
                                         reportActiveVideoMetadata(event.target);
                                         detectAndReportLiveStatus(event.target);
                                         var availNow = getAvailableQualityLevelsList(event.target);
-                                        if (availNow.length > 0 && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
+                                        if (availNow.length > 0) {
                                             reportAvailableQualities(event.target);
-                                            if (event.data === 5 || event.data === 3) {
+                                            if (window.__bravoQualityMode !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'default' &&
+                                                (event.data === 5 || event.data === 3)
+                                            ) {
                                                 window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                                             }
                                         }
@@ -4685,11 +4959,12 @@ object NativeYouTubePlayerEngine {
                                                 window.__vidtubeQualityEnforceVid = activeVid;
                                                 window.__vidtubeQualityEnforceCount = 0;
                                             }
-                                            if (window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
+                                            if (window.__bravoQualityMode !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'default'
+                                            ) {
                                                 window.__vidtubeQualityEnforceCount += 1;
                                                 window.bravoSetQuality(window.__vidtubePreferredQuality, false);
-                                            } else {
-                                                applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, false);
                                             }
                                         }
                                         refreshWrapperCaptionTracks(event.target);
@@ -4721,7 +4996,11 @@ object NativeYouTubePlayerEngine {
                                     var targetP = (event && event.target) ? event.target : window.bravoPlayer;
                                     reportAvailableQualities(targetP);
                                     var reportedLevel = (event && event.data) ? String(event.data).trim() : '';
-                                    if (reportedLevel && window.__vidtubePreferredQuality !== 'auto' && window.__vidtubePreferredQuality !== 'default') {
+                                    if (window.__bravoQualityMode !== 'auto' &&
+                                        reportedLevel &&
+                                        window.__vidtubePreferredQuality !== 'auto' &&
+                                        window.__vidtubePreferredQuality !== 'default'
+                                    ) {
                                         var activeVid = String(window.__bravoCurrentVideoId || '');
                                         if (window.__vidtubeQualityEnforceVid !== activeVid) {
                                             window.__vidtubeQualityEnforceVid = activeVid;
@@ -4779,21 +5058,31 @@ object NativeYouTubePlayerEngine {
             """
             (function() {
                 var targetQ = $quotedLevel;
-                window.__vidtubePreferredQuality = targetQ;
-                window.__vidtubeTargetQuality = targetQ;
-                window.__bravoPreferredQuality = targetQ;
+                var isAuto = (targetQ === 'auto' || targetQ === 'default');
+                var storedQ = isAuto ? 'default' : targetQ;
+                var wasAlreadyAuto = (window.__bravoQualityMode === 'auto' && (window.__vidtubePreferredQuality === 'default' || window.__vidtubePreferredQuality === 'auto'));
+                window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
+                window.__vidtubePreferredQuality = storedQ;
+                window.__vidtubeTargetQuality = storedQ;
+                window.__bravoPreferredQuality = storedQ;
                 if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
-                    window.__vidtubeSyncYtPlayerQualityStorage(targetQ);
+                    window.__vidtubeSyncYtPlayerQualityStorage(storedQ);
                 }
                 if (typeof window.bravoSetQuality === 'function') {
-                    var p = window.bravoPlayer || document.getElementById('movie_player');
-                    var st = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
-                    var curQ = (p && typeof p.getPlaybackQuality === 'function') ? String(p.getPlaybackQuality() || '').trim() : '';
-                    var resolvedTarget = (typeof resolveEffectiveYtQualityLevel === 'function')
-                        ? resolveEffectiveYtQualityLevel(p, targetQ)
-                        : targetQ;
-                    var isPlayingMismatched = (st === 1) && (resolvedTarget !== 'default') && (!curQ || curQ === 'unknown' || curQ !== resolvedTarget);
-                    window.bravoSetQuality(targetQ, !isPlayingMismatched);
+                    if (isAuto) {
+                        if (!wasAlreadyAuto) {
+                            window.bravoSetQuality('default', true);
+                        }
+                    } else {
+                        var p = window.bravoPlayer || document.getElementById('movie_player');
+                        var st = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
+                        var curQ = (p && typeof p.getPlaybackQuality === 'function') ? String(p.getPlaybackQuality() || '').trim() : '';
+                        var resolvedTarget = (typeof resolveEffectiveYtQualityLevel === 'function')
+                            ? resolveEffectiveYtQualityLevel(p, storedQ)
+                            : storedQ;
+                        var isPlayingMismatched = (st === 1) && (resolvedTarget !== 'default') && (!curQ || curQ === 'unknown' || curQ !== resolvedTarget);
+                        window.bravoSetQuality(storedQ, !isPlayingMismatched);
+                    }
                 }
             })();
             """.trimIndent(),
