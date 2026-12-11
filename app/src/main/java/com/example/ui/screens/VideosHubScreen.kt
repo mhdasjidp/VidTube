@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Rect as AndroidRect
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -16,6 +18,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -35,6 +38,9 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -97,6 +103,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -122,6 +129,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -137,6 +145,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.roundToIntRect
@@ -163,6 +172,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
 import com.example.BuildConfig
+import com.example.MainActivity
 import com.example.browser.CommentSortOrder
 import com.example.browser.MusicMoodChip
 import com.example.browser.SubscribedChannel
@@ -207,6 +217,7 @@ import com.example.update.UpdateChecker
 import com.example.update.UpdatePopupState
 import com.example.update.UpdateUiState
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -265,6 +276,11 @@ fun VideosHubScreen(
     val isPlayerFullscreen by remember {
         NativeYouTubePlayerEngine.state.map { it.isFullscreen }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isFullscreen)
+    val isPlayerAudioOnly by remember {
+        NativeYouTubePlayerEngine.state.map { it.isAudioOnlyMode }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode)
+    val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
+    val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
     val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
@@ -1168,6 +1184,60 @@ fun VideosHubScreen(
     }
 
     LaunchedEffect(
+        activeWatchItem?.videoId,
+        isWatchSheetExpanded,
+        isPlayerFullscreen,
+        isPlayerAudioOnly
+    ) {
+        val isMinimized = activeWatchItem == null || (!isPlayerFullscreen && !isWatchSheetExpanded)
+        val activity = context as? MainActivity
+        if (activity != null) {
+            activity.updatePipPlaybackContext(
+                isMinimizedToMiniPlayer = isMinimized,
+                isAudioOnlyMusicSession = isPlayerAudioOnly
+            )
+        } else {
+            MainActivity.updatePipPlaybackContext(
+                isMinimizedToMiniPlayer = isMinimized,
+                isAudioOnlyMusicSession = isPlayerAudioOnly
+            )
+        }
+    }
+
+    val currentActiveWatchItemForPip by rememberUpdatedState(activeWatchItem)
+    val currentRelatedVideosForPip by rememberUpdatedState(relatedVideos)
+    val currentFeedItemsForPip by rememberUpdatedState(feedItems)
+    val currentIsMusicSessionForPip by rememberUpdatedState(isMusicSession)
+
+    DisposableEffect(Unit) {
+        MainActivity.onPipNextVideoRequested = {
+            val currentId = currentActiveWatchItemForPip?.videoId
+            val musicOnly = currentIsMusicSessionForPip
+            val nextCandidate = currentRelatedVideosForPip.firstOrNull { candidate ->
+                candidate.videoId != currentId &&
+                    (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(candidate))
+            } ?: currentFeedItemsForPip.firstOrNull { candidate ->
+                candidate.videoId != currentId &&
+                    (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(candidate))
+            }
+            if (nextCandidate != null) {
+                startNativeVideoPlayback(
+                    item = nextCandidate,
+                    audioOnly = false,
+                    preserveMusicSession = true
+                )
+            }
+        }
+        onDispose {
+            MainActivity.onPipNextVideoRequested = null
+            MainActivity.updatePipPlaybackContext(
+                isMinimizedToMiniPlayer = false,
+                isAudioOnlyMusicSession = false
+            )
+        }
+    }
+
+    LaunchedEffect(
         selectedCategory,
         activeSearchQuery,
         selectedSubscribedChannel?.channelId,
@@ -1241,13 +1311,21 @@ fun VideosHubScreen(
         }
     }
 
+    val isPipFullBleed = (isInPipMode || isTransitioningToPip) && activeWatchItem != null
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(if (isPipFullBleed) Color.Black else MaterialTheme.colorScheme.background)
             .testTag("videos_hub_screen")
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = if (isPipFullBleed) 0f else 1f
+                }
+        ) {
             // 1. Top Search & Navigation Bar
             VideosHubTopBar(
                 searchInput = searchInput,
@@ -1660,6 +1738,7 @@ fun VideosHubScreen(
             NativeVideoWatchOverlay(
                 item = currentVideo,
                 isExpanded = isWatchSheetExpanded,
+                isInPipMode = isPipFullBleed,
                 playerExpandFraction = playerExpandFraction,
                 miniDismissFraction = miniDismissFraction,
                 coolEcoMode = coolEcoMode,
@@ -1773,7 +1852,7 @@ fun VideosHubScreen(
 
         // 4b. In-Tree "All Subscribed Channels" Modal Overlay
         AnimatedVisibility(
-            visible = isAllChannelsOverlayOpen,
+            visible = !isPipFullBleed && isAllChannelsOverlayOpen,
             enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
                 scaleIn(
                     initialScale = 0.94f,
@@ -1804,7 +1883,7 @@ fun VideosHubScreen(
 
         // 5. In-Tree Optional Guest-First Account Card Overlay (GPU fadeIn + scaleIn spring animation)
         AnimatedVisibility(
-            visible = authState.isAccountCardVisible,
+            visible = !isPipFullBleed && authState.isAccountCardVisible,
             enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
                 scaleIn(
                     initialScale = 0.94f,
@@ -1855,7 +1934,7 @@ fun VideosHubScreen(
 
         // 6. Isolated Temporary In-Tree Google Sign-In WebView Overlay (separate from BackgroundAwareWebView)
         AnimatedVisibility(
-            visible = authState.isSignInWebViewVisible,
+            visible = !isPipFullBleed && authState.isSignInWebViewVisible,
             enter = fadeIn(tween(180)) + slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 6 },
             exit = fadeOut(tween(140)) + slideOutVertically(tween(160)) { it / 6 },
             modifier = Modifier.fillMaxSize()
@@ -1879,7 +1958,7 @@ fun VideosHubScreen(
 
         // 7. In-Tree Self-Update Modal Overlay Popup (GPU fadeIn + scaleIn spring animation)
         AnimatedVisibility(
-            visible = updateUiState.isPopupVisible,
+            visible = !isPipFullBleed && updateUiState.isPopupVisible,
             enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
                 scaleIn(
                     initialScale = 0.94f,
@@ -2793,6 +2872,7 @@ private fun ChannelAvatarBadge(
 private fun NativeVideoWatchOverlay(
     item: VideoFeedItem,
     isExpanded: Boolean,
+    isInPipMode: Boolean,
     playerExpandFraction: Animatable<Float, *>,
     miniDismissFraction: Animatable<Float, *>,
     coolEcoMode: Boolean,
@@ -2835,15 +2915,40 @@ private fun NativeVideoWatchOverlay(
     val coroutineScope = rememberCoroutineScope()
     val colorScheme = MaterialTheme.colorScheme
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
+    val isPipSupported = remember(context) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+    val lastReportedPipSourceRect = remember { AndroidRect() }
+    var pipOverlayControlsVisible by remember(item.videoId) { mutableStateOf(true) }
+    var pipOverlayInteractionTick by remember(item.videoId) { mutableLongStateOf(System.currentTimeMillis()) }
     var showGuestLikePrompt by remember(item.videoId, authState.isSignedIn) { mutableStateOf(false) }
 
-    BackHandler(enabled = playerState.isFullscreen) {
+    LaunchedEffect(
+        pipOverlayControlsVisible,
+        playerState.isPlaying,
+        playerState.isInTreeMenuOpen,
+        pipOverlayInteractionTick,
+        isInPipMode
+    ) {
+        if (!isInPipMode &&
+            pipOverlayControlsVisible &&
+            playerState.isPlaying &&
+            !playerState.isInTreeMenuOpen
+        ) {
+            delay(3500L)
+            pipOverlayControlsVisible = false
+        }
+    }
+
+    BackHandler(enabled = !isInPipMode && playerState.isFullscreen) {
         NativeYouTubePlayerEngine.setFullscreen(false)
     }
 
     val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
     val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
-    val isFullyMinimized = !playerState.isFullscreen && expandFraction <= 0.02f
+    val isFullyMinimized = !isInPipMode && !playerState.isFullscreen && expandFraction <= 0.02f
 
     BoxWithConstraints(
         modifier = Modifier
@@ -3278,7 +3383,7 @@ private fun NativeVideoWatchOverlay(
 
         // Layer 0 (Watch Backdrop + Watch Content Below / Beside Player):
         // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
-        if (!playerState.isFullscreen && expandFraction > 0.01f) {
+        if (!isInPipMode && !playerState.isFullscreen && expandFraction > 0.01f) {
             val contentAlpha = ((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f)
             val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
 
@@ -3691,12 +3796,13 @@ private fun NativeVideoWatchOverlay(
             (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
         }
 
-        val playerBoxModifier = if (playerState.isFullscreen) {
+        val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
+        val playerBoxModifier = if (isInPipMode || playerState.isFullscreen) {
             Modifier
                 .fillMaxSize()
                 .clip(RectangleShape)
                 .clipToBounds()
-                .background(Color(0xFF0B0E14))
+                .background(if (isInPipMode) Color.Black else Color(0xFF0B0E14))
         } else {
             val clipShape = if (miniProgress <= 0.001f) {
                 RectangleShape
@@ -3720,9 +3826,71 @@ private fun NativeVideoWatchOverlay(
                 .background(Color(0xFF0B0E14))
         }
 
+        val currentIsInPipMode by rememberUpdatedState(isInPipMode)
+        val currentIsFullyMinimizedForPip by rememberUpdatedState(isFullyMinimized)
+        val currentIsInTreeMenuOpenForPip by rememberUpdatedState(playerState.isInTreeMenuOpen)
+        val topControlBandPx = with(density) { 44.dp.toPx() }
+        val bottomControlBandPx = with(density) { 56.dp.toPx() }
+        val tapSlopPx = with(density) { 18.dp.toPx() }
+
+        val pipBoundsAndTapObserverModifier = Modifier
+            .onGloballyPositioned { coordinates ->
+                if (currentIsInPipMode || currentIsFullyMinimizedForPip || !coordinates.isAttached) return@onGloballyPositioned
+                val windowBounds = coordinates.boundsInWindow()
+                val left = windowBounds.left.roundToInt()
+                val top = windowBounds.top.roundToInt()
+                val right = windowBounds.right.roundToInt()
+                val bottom = windowBounds.bottom.roundToInt()
+                if (right > left && bottom > top &&
+                    (lastReportedPipSourceRect.left != left ||
+                        lastReportedPipSourceRect.top != top ||
+                        lastReportedPipSourceRect.right != right ||
+                        lastReportedPipSourceRect.bottom != bottom)
+                ) {
+                    lastReportedPipSourceRect.set(left, top, right, bottom)
+                    (context as? MainActivity)?.updatePipSourceRect(AndroidRect(lastReportedPipSourceRect))
+                }
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    var downX = 0f
+                    var downY = 0f
+                    var trackingDown = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val firstChange = event.changes.firstOrNull() ?: continue
+                        if (firstChange.changedToDownIgnoreConsumed()) {
+                            downX = firstChange.position.x
+                            downY = firstChange.position.y
+                            trackingDown = true
+                        } else if (trackingDown && firstChange.changedToUpIgnoreConsumed()) {
+                            trackingDown = false
+                            if (!currentIsInPipMode && !currentIsFullyMinimizedForPip) {
+                                val dx = kotlin.math.abs(firstChange.position.x - downX)
+                                val dy = kotlin.math.abs(firstChange.position.y - downY)
+                                if (dx <= tapSlopPx && dy <= tapSlopPx) {
+                                    val inMiddleBand = downY > topControlBandPx &&
+                                        downY < (size.height - bottomControlBandPx)
+                                    val inPipButtonHitZone = downX >= (size.width - with(density) { 52.dp.toPx() }) &&
+                                        downY in with(density) { 38.dp.toPx() }..with(density) { 86.dp.toPx() }
+                                    if (!inPipButtonHitZone) {
+                                        if (inMiddleBand && !currentIsInTreeMenuOpenForPip) {
+                                            pipOverlayControlsVisible = !pipOverlayControlsVisible
+                                        } else {
+                                            pipOverlayControlsVisible = true
+                                        }
+                                        pipOverlayInteractionTick = System.currentTimeMillis()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
         Box(
             contentAlignment = Alignment.Center,
-            modifier = playerBoxModifier
+            modifier = playerBoxModifier.then(pipBoundsAndTapObserverModifier)
         ) {
             BravoNativeYouTubePlayer(
                 tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
@@ -3733,18 +3901,75 @@ private fun NativeVideoWatchOverlay(
                 modifier = Modifier
                     .fillMaxSize()
                     .align(Alignment.Center),
-                isCompactMiniMode = !playerState.isFullscreen && expandFraction < 0.72f,
+                isCompactMiniMode = isCompactMiniModeForPlayer,
                 isFullyMinimized = isFullyMinimized,
                 onPortraitVerticalDragDelta = { deltaPx ->
-                    handleVerticalDragDelta(deltaPx)
+                    if (!isInPipMode) {
+                        handleVerticalDragDelta(deltaPx)
+                    }
                 },
                 onPortraitVerticalDragEnd = { velocityY ->
-                    handleVerticalDragEnd(velocityY)
+                    if (!isInPipMode) {
+                        handleVerticalDragEnd(velocityY)
+                    }
                 },
                 onCompactMiniPlayerTap = {
-                    onExpandFromMiniPlayer()
+                    if (!isInPipMode) {
+                        onExpandFromMiniPlayer()
+                    }
                 }
             )
+
+            val shouldShowManualPipButton = isPipSupported &&
+                pipEnabled &&
+                !isInPipMode &&
+                !isCompactMiniModeForPlayer &&
+                !isFullyMinimized &&
+                !playerState.isAudioOnlyMode &&
+                !playerState.isInTreeMenuOpen &&
+                playerState.isVideoReadyForDisplay &&
+                (pipOverlayControlsVisible || !playerState.isPlaying)
+            val manualPipButtonAlpha by animateFloatAsState(
+                targetValue = if (shouldShowManualPipButton) 1f else 0f,
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                label = "watch_manual_pip_button_alpha"
+            )
+
+            if (manualPipButtonAlpha > 0.005f) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 38.dp, end = 2.dp)
+                        .size(48.dp)
+                        .graphicsLayer { alpha = manualPipButtonAlpha }
+                        .clickable(
+                            enabled = shouldShowManualPipButton,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            pipOverlayInteractionTick = System.currentTimeMillis()
+                            (context as? MainActivity)?.enterVidTubePip()
+                        }
+                        .testTag("watch_pip_button")
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xCC11161F),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = "Picture-in-Picture",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Layer 2 (Thumbnail-Only Rounded Mini-Player Card — Zero Live Video Behind Mini-Player):
@@ -3752,7 +3977,7 @@ private fun NativeVideoWatchOverlay(
         // Inside the left slot (Modifier.padding(6.dp)), renders ONLY the current video's 16:9 thumbnail (96.dp x 54.dp)
         // clipped with Modifier.clip(RoundedCornerShape(11.dp)) over an obsidian #0B0E14 placeholder.
         // Includes an inset 2.dp playback progress bar strictly inside the bottom edge of the clipped card.
-        if (!playerState.isFullscreen && expandFraction < 0.98f) {
+        if (!isInPipMode && !playerState.isFullscreen && expandFraction < 0.98f) {
             val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
             val miniMetadataAlpha = (((miniProgress - 0.16f) / 0.84f) * (1f - dismissProgress)).coerceIn(0f, 1f)
             val currentCardX = lerp(expandedPlayerLeftX, miniBarLeftX, miniProgress)

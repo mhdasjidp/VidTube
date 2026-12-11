@@ -74,10 +74,12 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
 import androidx.compose.material.icons.rounded.Subscriptions
+import com.example.MainActivity
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
@@ -332,9 +334,11 @@ fun VidTubeOptionalAccountCardOverlay(
     val backdropInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
     val playerUiState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
 
     LaunchedEffect(context) {
         NativeYouTubePlayerEngine.ensurePreferencesInitialized(context)
+        MainActivity.isPipEnabled(context)
     }
 
     fun checkIsBatteryUnrestricted(ctx: Context): Boolean {
@@ -885,6 +889,80 @@ fun VidTubeOptionalAccountCardOverlay(
                                 checkedTrackColor = ShieldEmerald
                             ),
                             modifier = Modifier.testTag("vidtube_instant_update_alerts_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Picture-in-Picture toggle inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (pipEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            MainActivity.setPipEnabled(context, !pipEnabled)
+                        }
+                        .testTag("vidtube_pip_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = null,
+                                tint = if (pipEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Picture-in-Picture",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Float playing videos in a small window when switching apps",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = pipEnabled,
+                            onCheckedChange = { enabled ->
+                                MainActivity.setPipEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_pip_switch")
                         )
                     }
                 }

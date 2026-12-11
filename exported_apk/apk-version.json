@@ -1,8 +1,8 @@
 {
-  "versionCode": 140,
-  "versionName": "1.0.140",
-  "publishedAt": "2026-12-11T09:22:51Z",
+  "versionCode": 144,
+  "versionName": "1.0.144",
+  "publishedAt": "2026-12-11T10:47:02Z",
   "changelog": [
-    "Added a centered buffering spinner overlay when video playback stalls on slow or unstable internet"
+    "Added native Android Picture-in-Picture (PiP) mode with Play/Pause and Next controls so videos float over other apps"
   ]
 }

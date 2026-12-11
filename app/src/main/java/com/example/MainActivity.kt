@@ -1,19 +1,28 @@
 package com.example
 
 import android.Manifest
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.PictureInPictureUiState
+import android.app.RemoteAction
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -66,6 +75,7 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.example.ui.components.NativePlayerUiState
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.screens.VideosHubScreen
 import com.example.ui.screens.openUrlInBravoOrExternalBrowser
@@ -78,6 +88,9 @@ import com.example.update.VidTubeMessagingService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
@@ -91,6 +104,11 @@ class MainActivity : FragmentActivity() {
         }
 
         override fun onStop(owner: LifecycleOwner) {
+            val allowBackgroundAudio = isBackgroundAudioEnabled(applicationContext)
+            if (!allowBackgroundAudio) {
+                NativeYouTubePlayerEngine.pauseIfBackgroundPlaybackDisabled()
+                return
+            }
             NativeYouTubePlayerEngine.notifyAppBackgrounded(
                 inBackground = true,
                 allowBackgroundPlayback = true
@@ -124,10 +142,31 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val pipSourceRectHint = Rect()
+    private var isPipReceiverRegistered = false
+    private var wasInPipModeBeforeStop = false
+
+    private val pipActionsReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE_PLAY_PAUSE -> {
+                    if (NativeYouTubePlayerEngine.state.value.stream != null) {
+                        NativeYouTubePlayerEngine.togglePlayPause()
+                        syncPipParams()
+                    }
+                }
+                ACTION_PIP_NEXT -> {
+                    onPipNextVideoRequested?.invoke()
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureVidTubeCoilImageLoader(applicationContext)
         VidTubeMessagingService.syncTopicSubscriptionOnStartup(applicationContext)
+        _pipEnabledState.value = isPipEnabled(applicationContext)
         handleUpdateNotificationIntent(intent)
 
         enableEdgeToEdge(
@@ -171,10 +210,29 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val nativePlayerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+            val pipEnabled by pipEnabledState.collectAsStateWithLifecycle()
+            val isMinimizedToMiniPlayer by isMinimizedToMiniPlayerFlow.collectAsStateWithLifecycle()
+            val isAudioOnlyMusicSession by isAudioOnlyMusicSessionFlow.collectAsStateWithLifecycle()
             val coroutineScope = rememberCoroutineScope()
             var isDarkTheme by remember { mutableStateOf(initialDarkTheme) }
             var statusBanner by remember { mutableStateOf<String?>(null) }
             var bannerJob by remember { mutableStateOf<Job?>(null) }
+
+            LaunchedEffect(
+                nativePlayerState.stream?.videoId,
+                nativePlayerState.isPlaying,
+                nativePlayerState.isAudioOnlyMode,
+                pipEnabled,
+                isMinimizedToMiniPlayer,
+                isAudioOnlyMusicSession
+            ) {
+                syncPipParams(
+                    nativeState = nativePlayerState,
+                    pipEnabled = pipEnabled,
+                    isMinimizedToMiniPlayer = isMinimizedToMiniPlayer,
+                    isAudioOnlyMusicSession = isAudioOnlyMusicSession
+                )
+            }
 
             fun showTransientStatus(message: String) {
                 statusBanner = message
@@ -318,9 +376,246 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun supportsSystemPip(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    private fun shouldEnterPip(
+        nativeState: NativePlayerUiState = NativeYouTubePlayerEngine.state.value,
+        pipEnabled: Boolean = _pipEnabledState.value,
+        isMinimizedToMiniPlayer: Boolean = _isMinimizedToMiniPlayerFlow.value,
+        isAudioOnlyMusicSession: Boolean = _isAudioOnlyMusicSessionFlow.value
+    ): Boolean {
+        if (!supportsSystemPip()) return false
+        if (!pipEnabled) return false
+        if (isMinimizedToMiniPlayer) return false
+        if (nativeState.isAudioOnlyMode || isAudioOnlyMusicSession) return false
+        return nativeState.stream != null && nativeState.isPlaying
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(
+        nativeState: NativePlayerUiState = NativeYouTubePlayerEngine.state.value,
+        shouldAutoEnter: Boolean = shouldEnterPip(nativeState = nativeState)
+    ): PictureInPictureParams {
+        val isPlaying = nativeState.stream != null && nativeState.isPlaying
+        val playPauseIntent = Intent(ACTION_PIP_TOGGLE_PLAY_PAUSE).setPackage(packageName)
+        val playPausePendingIntent = PendingIntent.getBroadcast(
+            this,
+            REQUEST_CODE_PIP_PLAY_PAUSE,
+            playPauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val playPauseIcon = Icon.createWithResource(
+            this,
+            if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        )
+        val playPauseLabel = if (isPlaying) "Pause" else "Play"
+        val playPauseAction = RemoteAction(
+            playPauseIcon,
+            playPauseLabel,
+            playPauseLabel,
+            playPausePendingIntent
+        )
+
+        val nextIntent = Intent(ACTION_PIP_NEXT).setPackage(packageName)
+        val nextPendingIntent = PendingIntent.getBroadcast(
+            this,
+            REQUEST_CODE_PIP_NEXT,
+            nextIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val nextIcon = Icon.createWithResource(this, android.R.drawable.ic_media_next)
+        val nextAction = RemoteAction(
+            nextIcon,
+            "Next",
+            "Play next video",
+            nextPendingIntent
+        )
+
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(listOf(playPauseAction, nextAction))
+
+        if (!pipSourceRectHint.isEmpty) {
+            builder.setSourceRectHint(Rect(pipSourceRectHint))
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(shouldAutoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+
+        return builder.build()
+    }
+
+    private fun syncPipParams(
+        nativeState: NativePlayerUiState = NativeYouTubePlayerEngine.state.value,
+        pipEnabled: Boolean = _pipEnabledState.value,
+        isMinimizedToMiniPlayer: Boolean = _isMinimizedToMiniPlayerFlow.value,
+        isAudioOnlyMusicSession: Boolean = _isAudioOnlyMusicSessionFlow.value
+    ) {
+        if (!supportsSystemPip()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val autoEnter = shouldEnterPip(
+                nativeState = nativeState,
+                pipEnabled = pipEnabled,
+                isMinimizedToMiniPlayer = isMinimizedToMiniPlayer,
+                isAudioOnlyMusicSession = isAudioOnlyMusicSession
+            )
+            runCatching {
+                setPictureInPictureParams(
+                    buildPipParams(
+                        nativeState = nativeState,
+                        shouldAutoEnter = autoEnter
+                    )
+                )
+            }
+        }
+    }
+
+    fun updatePipSourceRect(rect: Rect) {
+        if (pipSourceRectHint == rect) return
+        pipSourceRectHint.set(rect)
+        syncPipParams()
+    }
+
+    fun updatePipPlaybackContext(
+        isMinimizedToMiniPlayer: Boolean,
+        isAudioOnlyMusicSession: Boolean
+    ) {
+        Companion.updatePipPlaybackContext(
+            isMinimizedToMiniPlayer = isMinimizedToMiniPlayer,
+            isAudioOnlyMusicSession = isAudioOnlyMusicSession
+        )
+        syncPipParams(
+            isMinimizedToMiniPlayer = isMinimizedToMiniPlayer,
+            isAudioOnlyMusicSession = isAudioOnlyMusicSession
+        )
+    }
+
+    fun enterVidTubePip(): Boolean {
+        if (!supportsSystemPip()) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (isInPictureInPictureMode) return true
+        val nativeState = NativeYouTubePlayerEngine.state.value
+        if (nativeState.stream == null) return false
+        if (_isMinimizedToMiniPlayerFlow.value) return false
+        if (nativeState.isAudioOnlyMode || _isAudioOnlyMusicSessionFlow.value) return false
+        return runCatching {
+            enterPictureInPictureMode(
+                buildPipParams(
+                    nativeState = nativeState,
+                    shouldAutoEnter = shouldEnterPip(nativeState = nativeState)
+                )
+            )
+        }.getOrDefault(false)
+    }
+
+    private fun registerPipActionsReceiver() {
+        if (isPipReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_TOGGLE_PLAY_PAUSE)
+            addAction(ACTION_PIP_NEXT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                pipActionsReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isPipReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterPipActionsReceiver() {
+        if (!isPipReceiverRegistered) return
+        runCatching { unregisterReceiver(pipActionsReceiver) }
+        isPipReceiverRegistered = false
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.R &&
+            !isInPictureInPictureMode &&
+            shouldEnterPip()
+        ) {
+            runCatching {
+                enterPictureInPictureMode(buildPipParams())
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        _isInPictureInPictureModeFlow.value = isInPictureInPictureMode
+        _isTransitioningToPipFlow.value = false
+        if (isInPictureInPictureMode) {
+            wasInPipModeBeforeStop = true
+            registerPipActionsReceiver()
+            syncPipParams()
+            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        } else {
+            unregisterPipActionsReceiver()
+            syncPipParams()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
+        super.onPictureInPictureUiStateChanged(pipState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            _isTransitioningToPipFlow.value = pipState.isTransitioningToPip
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        wasInPipModeBeforeStop = false
+        _isTransitioningToPipFlow.value = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isInPictureInPictureMode) {
+            _isInPictureInPictureModeFlow.value = false
+        }
+        syncPipParams()
         NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (wasInPipModeBeforeStop && !currentlyInPip) {
+            wasInPipModeBeforeStop = false
+            unregisterPipActionsReceiver()
+            val allowBackgroundAudio = isBackgroundAudioEnabled(applicationContext)
+            if (allowBackgroundAudio) {
+                NativeYouTubePlayerEngine.notifyAppBackgrounded(
+                    inBackground = true,
+                    allowBackgroundPlayback = true
+                )
+                val nativeState = NativeYouTubePlayerEngine.state.value
+                if (nativeState.stream != null) {
+                    val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying()
+                    MediaPlaybackService.startOrUpdate(
+                        context = applicationContext,
+                        tabId = nativeState.activeTabId.orEmpty(),
+                        title = nativeState.stream.title,
+                        isPlaying = activelyPlaying,
+                        author = nativeState.stream.author,
+                        thumbnailUrl = nativeState.stream.thumbnailUrl.ifBlank {
+                            "https://i.ytimg.com/vi/${nativeState.stream.videoId}/hqdefault.jpg"
+                        },
+                        isLive = nativeState.isLive || nativeState.stream.isLive
+                    )
+                }
+            } else {
+                NativeYouTubePlayerEngine.pauseIfBackgroundPlaybackDisabled()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -338,6 +633,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterPipActionsReceiver()
+        _isInPictureInPictureModeFlow.value = false
+        _isTransitioningToPipFlow.value = false
         runCatching { unregisterReceiver(screenUnlockReceiver) }
         ProcessLifecycleOwner.get().lifecycle.removeObserver(backgroundMediaObserver)
         super.onDestroy()
@@ -346,7 +644,59 @@ class MainActivity : FragmentActivity() {
     companion object {
         private const val PREFS_NAME = "vidtube_standalone_prefs"
         private const val KEY_IS_DARK_THEME = "is_dark_theme"
+        private const val KEY_PIP_ENABLED = "pip_enabled"
+        private const val KEY_BACKGROUND_AUDIO_ENABLED = "background_audio_enabled"
+
+        const val ACTION_PIP_TOGGLE_PLAY_PAUSE = "com.example.vidtube.action.PIP_TOGGLE_PLAY_PAUSE"
+        const val ACTION_PIP_NEXT = "com.example.vidtube.action.PIP_NEXT"
+        private const val REQUEST_CODE_PIP_PLAY_PAUSE = 4101
+        private const val REQUEST_CODE_PIP_NEXT = 4102
+
         private val coilInitialized = AtomicBoolean(false)
+
+        private val _pipEnabledState = MutableStateFlow(true)
+        val pipEnabledState: StateFlow<Boolean> = _pipEnabledState.asStateFlow()
+
+        private val _isInPictureInPictureModeFlow = MutableStateFlow(false)
+        val isInPictureInPictureModeFlow: StateFlow<Boolean> = _isInPictureInPictureModeFlow.asStateFlow()
+
+        private val _isTransitioningToPipFlow = MutableStateFlow(false)
+        val isTransitioningToPipFlow: StateFlow<Boolean> = _isTransitioningToPipFlow.asStateFlow()
+
+        private val _isMinimizedToMiniPlayerFlow = MutableStateFlow(false)
+        val isMinimizedToMiniPlayerFlow: StateFlow<Boolean> = _isMinimizedToMiniPlayerFlow.asStateFlow()
+
+        private val _isAudioOnlyMusicSessionFlow = MutableStateFlow(false)
+        val isAudioOnlyMusicSessionFlow: StateFlow<Boolean> = _isAudioOnlyMusicSessionFlow.asStateFlow()
+
+        @Volatile
+        var onPipNextVideoRequested: (() -> Unit)? = null
+
+        fun isPipEnabled(context: Context): Boolean {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_PIP_ENABLED, true)
+            _pipEnabledState.value = enabled
+            return enabled
+        }
+
+        fun setPipEnabled(context: Context, enabled: Boolean) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_PIP_ENABLED, enabled).apply()
+            _pipEnabledState.value = enabled
+        }
+
+        fun isBackgroundAudioEnabled(context: Context): Boolean {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getBoolean(KEY_BACKGROUND_AUDIO_ENABLED, true)
+        }
+
+        fun updatePipPlaybackContext(
+            isMinimizedToMiniPlayer: Boolean,
+            isAudioOnlyMusicSession: Boolean
+        ) {
+            _isMinimizedToMiniPlayerFlow.value = isMinimizedToMiniPlayer
+            _isAudioOnlyMusicSessionFlow.value = isAudioOnlyMusicSession
+        }
 
         private fun ensureVidTubeCoilImageLoader(appContext: Context) {
             if (!coilInitialized.compareAndSet(false, true)) return
