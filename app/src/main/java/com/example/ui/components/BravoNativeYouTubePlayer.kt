@@ -6,10 +6,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -66,11 +68,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
@@ -83,6 +87,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Button
@@ -117,11 +122,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -139,6 +146,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.example.MainActivity
 import com.example.MediaPlaybackService
 import com.example.browser.BackgroundAwareWebView
 import com.example.browser.ExtractedYouTubeStream
@@ -166,6 +174,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -231,6 +240,7 @@ data class NativePlayerUiState(
     val maxAudioQualityEnabled: Boolean = true,
     val audioFadeEnabled: Boolean = true,
     val backgroundDataSaverEnabled: Boolean = true,
+    val playerGesturesEnabled: Boolean = true,
     val isBackgroundDataSaverActive: Boolean = false,
     val isMusicSessionActive: Boolean = false,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
@@ -257,6 +267,7 @@ object NativeYouTubePlayerEngine {
     private const val KEY_MAX_AUDIO_QUALITY = "max_audio_quality_lock_enabled"
     private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
     private const val KEY_BACKGROUND_DATA_SAVER_ENABLED = "background_data_saver_enabled"
+    private const val KEY_PLAYER_GESTURES_ENABLED = "player_gestures_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
     private const val BUFFERING_DEBOUNCE_MS = 300L
@@ -277,6 +288,8 @@ object NativeYouTubePlayerEngine {
     private var savedForegroundMode: String? = null
     private var savedForegroundQuality: String? = null
     private var savedForegroundOption: YouTubeQualityOption? = null
+    private var isTempSpeedBoostActive: Boolean = false
+    private var savedRateBeforeTempBoost: Float? = null
     private var wasPlayingBeforePendingSwitch: Boolean = false
     private var pendingDirectSwitchRunnable: Runnable? = null
     private var activeSessionIsMusic: Boolean = false
@@ -415,6 +428,7 @@ object NativeYouTubePlayerEngine {
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
         val savedAudioFade = sp.getBoolean(KEY_AUDIO_FADE_ENABLED, true)
         val savedBackgroundDataSaver = sp.getBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, true)
+        val savedPlayerGestures = sp.getBoolean(KEY_PLAYER_GESTURES_ENABLED, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = restoredQuality,
@@ -425,6 +439,7 @@ object NativeYouTubePlayerEngine {
             maxAudioQualityEnabled = savedMaxAudio,
             audioFadeEnabled = savedAudioFade,
             backgroundDataSaverEnabled = savedBackgroundDataSaver,
+            playerGesturesEnabled = savedPlayerGestures,
             activeAudioTierBadge = initialAudioBadge
         )
     }
@@ -2675,6 +2690,7 @@ object NativeYouTubePlayerEngine {
                     _state.value = nextState
                 }
                 if (liveChanged && effectiveIsLive) {
+                    endTemporarySpeedBoost()
                     reconcileBackgroundDataSaver()
                     syncForegroundService(isPlaying = _state.value.isPlaying)
                 }
@@ -3506,6 +3522,7 @@ object NativeYouTubePlayerEngine {
 
         // Flush outgoing video's watch progress immediately BEFORE switching streams
         flushWatchProgress(force = true)
+        endTemporarySpeedBoost()
         activeSessionIsMusic = isMusicSession
         val effectiveStartSec = if (!isLiveStream && !isMusicSession && startSeconds >= 10) {
             startSeconds
@@ -5884,27 +5901,83 @@ object NativeYouTubePlayerEngine {
         )
     }
 
+    fun setPlayerGesturesEnabled(context: Context, enabled: Boolean) {
+        ensurePrefsLoaded(context)
+        prefs?.edit()?.putBoolean(KEY_PLAYER_GESTURES_ENABLED, enabled)?.apply()
+        val current = _state.value
+        if (current.playerGesturesEnabled != enabled) {
+            _state.value = current.copy(playerGesturesEnabled = enabled)
+        }
+        if (!enabled) {
+            endTemporarySpeedBoost()
+        }
+    }
+
+    private fun applyPlaybackRateInWebView(rate: Float) {
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    window.__bravoPlaybackRate = $rate;
+                    var applied = false;
+                    if (window.bravoPlayer && typeof window.bravoPlayer.setPlaybackRate === 'function') {
+                        window.bravoPlayer.setPlaybackRate($rate);
+                        applied = true;
+                    }
+                    var mp = document.getElementById('movie_player');
+                    if (mp && typeof mp.setPlaybackRate === 'function') {
+                        mp.setPlaybackRate($rate);
+                        applied = true;
+                    }
+                    if (!applied) {
+                        var v = document.querySelector('video');
+                        if (v) v.playbackRate = $rate;
+                    }
+                } catch (_) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    /**
+     * Temporarily overrides playback speed (e.g., Hold-for-2x) on non-Live videos without
+     * modifying the user's persisted Speed pill selection.
+     */
+    fun startTemporarySpeedBoost(boostRate: Float = 2.0f): Boolean {
+        val current = _state.value
+        if (current.stream == null || current.isLive || current.stream.isLive || !current.isPlaying) {
+            return false
+        }
+        if (!isTempSpeedBoostActive) {
+            savedRateBeforeTempBoost = current.playbackSpeed
+            isTempSpeedBoostActive = true
+        }
+        applyPlaybackRateInWebView(boostRate)
+        return true
+    }
+
+    /**
+     * Immediately restores the user's saved playback speed when Hold-for-2x ends or cancels.
+     */
+    fun endTemporarySpeedBoost() {
+        if (!isTempSpeedBoostActive) return
+        val restoreRate = savedRateBeforeTempBoost ?: _state.value.playbackSpeed
+        isTempSpeedBoostActive = false
+        savedRateBeforeTempBoost = null
+        applyPlaybackRateInWebView(restoreRate)
+    }
+
     fun cycleOrSelectPlaybackSpeed(speed: Float? = null) {
+        isTempSpeedBoostActive = false
+        savedRateBeforeTempBoost = null
         val currentSpeed = _state.value.playbackSpeed
         val nextSpeed = speed ?: run {
             val idx = playbackSpeeds.indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.05f }
             playbackSpeeds[(idx + 1) % playbackSpeeds.size]
         }
         _state.value = _state.value.copy(playbackSpeed = nextSpeed)
-        playerWebView?.evaluateJavascript(
-            """
-            (function() {
-                window.__bravoPlaybackRate = $nextSpeed;
-                if (window.bravoPlayer && typeof window.bravoPlayer.setPlaybackRate === 'function') {
-                    window.bravoPlayer.setPlaybackRate($nextSpeed);
-                } else {
-                    var v = document.querySelector('video');
-                    if (v) v.playbackRate = $nextSpeed;
-                }
-            })();
-            """.trimIndent(),
-            null
-        )
+        applyPlaybackRateInWebView(nextSpeed)
     }
 
     /**
@@ -6153,6 +6226,8 @@ object NativeYouTubePlayerEngine {
         savedForegroundMode = null
         savedForegroundQuality = null
         savedForegroundOption = null
+        isTempSpeedBoostActive = false
+        savedRateBeforeTempBoost = null
         lastProgressSaveAtMs = 0L
         lastSavedVideoId = ""
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
@@ -6207,6 +6282,7 @@ object NativeYouTubePlayerEngine {
             maxAudioQualityEnabled = current.maxAudioQualityEnabled,
             audioFadeEnabled = current.audioFadeEnabled,
             backgroundDataSaverEnabled = current.backgroundDataSaverEnabled,
+            playerGesturesEnabled = current.playerGesturesEnabled,
             isBackgroundDataSaverActive = false,
             isMusicSessionActive = false,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
@@ -6556,48 +6632,294 @@ fun BravoNativeYouTubePlayer(
             }
         }
 
-        // Portrait vertical drag gesture modifier (strictly disabled in fullscreen, when fully minimized, or while scrubbing the seekbar)
+        // Watch player gesture state (Brightness left 40%, Volume right 40%, Hold-for-2x temporary speed)
+        val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
+        val hapticFeedback = LocalHapticFeedback.current
+        val audioManager = remember(context) {
+            context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }
+        var hasOverriddenWindowBrightness by remember { mutableStateOf(false) }
+        var activeGestureHudType by remember { mutableIntStateOf(0) } // 0 = NONE, 1 = BRIGHTNESS, 2 = VOLUME
+        var gestureHudFraction by remember { mutableFloatStateOf(0f) }
+        var gestureHudPercent by remember { mutableIntStateOf(0) }
+        var isGestureHudDragging by remember { mutableStateOf(false) }
+        var gestureHudReleaseTick by remember { mutableLongStateOf(0L) }
+        var isHold2xActive by remember { mutableStateOf(false) }
+
+        // Keep Brightness/Volume HUD pill visible for 600ms after finger release
+        LaunchedEffect(gestureHudReleaseTick, isGestureHudDragging) {
+            if (!isGestureHudDragging && activeGestureHudType != 0) {
+                delay(600L)
+                if (!isGestureHudDragging) {
+                    activeGestureHudType = 0
+                }
+            }
+        }
+
+        // Immediately release temporary 2x boost if player minimizes, enters PiP, goes Live, pauses, or switches video
+        LaunchedEffect(
+            isFullyMinimized,
+            isCompactMiniMode,
+            isInPipMode,
+            playerState.isLive,
+            playerState.isPlaying,
+            playerState.videoId,
+            playerState.playerGesturesEnabled
+        ) {
+            if (isHold2xActive && (
+                    isFullyMinimized ||
+                    isCompactMiniMode ||
+                    isInPipMode ||
+                    playerState.isLive ||
+                    !playerState.isPlaying ||
+                    !playerState.playerGesturesEnabled
+                )
+            ) {
+                isHold2xActive = false
+                NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+            }
+        }
+
+        // Reset temporary speed boost and restore system screenBrightness when the Watch player is dismissed
+        DisposableEffect(Unit) {
+            onDispose {
+                NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+                if (hasOverriddenWindowBrightness) {
+                    (context as? Activity)?.window?.let { win ->
+                        val lp = win.attributes
+                        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                        win.attributes = lp
+                    }
+                }
+            }
+        }
+
         val currentIsFullscreen by rememberUpdatedState(playerState.isFullscreen)
         val currentIsDraggingSlider by rememberUpdatedState(isDraggingSlider)
         val currentIsCompactMiniMode by rememberUpdatedState(isCompactMiniMode)
         val currentIsFullyMinimized by rememberUpdatedState(isFullyMinimized)
+        val currentIsInPipMode by rememberUpdatedState(isInPipMode)
+        val currentGesturesEnabled by rememberUpdatedState(playerState.playerGesturesEnabled)
+        val currentIsLive by rememberUpdatedState(playerState.isLive)
+        val currentIsPlaying by rememberUpdatedState(playerState.isPlaying)
+        val currentIsVideoReady by rememberUpdatedState(playerState.isVideoReadyForDisplay)
+        val currentActiveInTreeMenu by rememberUpdatedState(activeInTreeMenu)
         val currentDragDeltaCallback by rememberUpdatedState(onPortraitVerticalDragDelta)
         val currentDragEndCallback by rememberUpdatedState(onPortraitVerticalDragEnd)
         val currentMiniTapCallback by rememberUpdatedState(onCompactMiniPlayerTap)
 
-        val portraitVerticalSwipeModifier = Modifier.pointerInput(Unit) {
+        fun buildPlayerGestureModifier(isControlsOverlayLayer: Boolean): Modifier = Modifier.pointerInput(isControlsOverlayLayer) {
             val velocityTracker = VelocityTracker()
-            var isDraggingNow = false
-            var lastVelocityY = 0f
-            try {
-                detectVerticalDragGestures(
-                    onDragStart = {
-                        if (currentIsFullscreen || currentIsFullyMinimized || currentIsDraggingSlider || currentDragDeltaCallback == null) {
-                            return@detectVerticalDragGestures
+            val edgeGuardPx = 24.dp.toPx()
+            val hold2xDelayMs = 300L
+
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                val downPos = down.position
+                val downStartMs = SystemClock.uptimeMillis()
+                val touchSlop = viewConfiguration.touchSlop
+                val widthF = size.width.toFloat().coerceAtLeast(1f)
+                val heightF = size.height.toFloat().coerceAtLeast(1f)
+
+                val inEdgeGuard = downPos.y < edgeGuardPx || downPos.y > (heightF - edgeGuardPx)
+                val gesturesActive = currentGesturesEnabled &&
+                    !currentIsCompactMiniMode &&
+                    !currentIsFullyMinimized &&
+                    !currentIsInPipMode &&
+                    !currentIsDraggingSlider &&
+                    currentActiveInTreeMenu == InTreePlayerMenu.NONE &&
+                    currentIsVideoReady
+
+                val zone = when {
+                    downPos.x < widthF * 0.40f -> 1 // Left 40%: Brightness
+                    downPos.x > widthF * 0.60f -> 2 // Right 40%: Volume
+                    else -> 0 // Center 20%: Portrait minimize / Hold-for-2x / Tap
+                }
+
+                val canSwipeBrightnessOrVolume = gesturesActive && !inEdgeGuard && (zone == 1 || zone == 2)
+                val canHoldFor2x = gesturesActive && !inEdgeGuard && !currentIsLive && currentIsPlaying
+                val canPortraitMinimize = !currentIsFullscreen &&
+                    !currentIsFullyMinimized &&
+                    !currentIsCompactMiniMode &&
+                    !currentIsInPipMode &&
+                    !currentIsDraggingSlider &&
+                    currentDragDeltaCallback != null &&
+                    !canSwipeBrightnessOrVolume
+
+                // mode: 0 = UNDECIDED, 1 = BRIGHTNESS, 2 = VOLUME, 3 = PORTRAIT_MINIMIZE, 4 = HOLD_2X, 5 = ABORTED
+                var mode = 0
+                var lastVelocityY = 0f
+                var lastY = downPos.y
+                var currentBrightness = 0.5f
+                var volumeAccumulator = 0.5f
+                var maxStreamVolume = 15
+                var lastAppliedVolumeIndex = -1
+
+                try {
+                    while (true) {
+                        val event = if (mode == 0 && canHoldFor2x) {
+                            val elapsed = SystemClock.uptimeMillis() - downStartMs
+                            val remaining = (hold2xDelayMs - elapsed).coerceAtLeast(1L)
+                            withTimeoutOrNull(remaining) { awaitPointerEvent() }
+                        } else {
+                            awaitPointerEvent()
                         }
-                        velocityTracker.resetTracking()
-                        isDraggingNow = true
-                        lastVelocityY = 0f
-                    },
-                    onVerticalDrag = { change, dragAmount ->
-                        val deltaCb = currentDragDeltaCallback
-                        if (currentIsFullscreen || currentIsFullyMinimized || currentIsDraggingSlider || deltaCb == null) {
-                            return@detectVerticalDragGestures
+
+                        if (event == null) {
+                            // 300ms held without dragging past touch slop -> activate Hold-for-2x
+                            if (mode == 0 && canHoldFor2x && !currentIsLive && currentIsPlaying) {
+                                if (NativeYouTubePlayerEngine.startTemporarySpeedBoost(2.0f)) {
+                                    mode = 4
+                                    isHold2xActive = true
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                            }
+                            continue
                         }
-                        isDraggingNow = true
-                        change.consume()
-                        velocityTracker.addPosition(change.uptimeMillis, change.position)
-                        val trackedVel = velocityTracker.calculateVelocity().y
-                        if (trackedVel.isFinite()) {
-                            lastVelocityY = trackedVel
+
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            break
                         }
-                        if (dragAmount.isFinite()) {
-                            deltaCb(dragAmount)
+
+                        if (!change.pressed) {
+                            if (mode == 0 && !change.isConsumed) {
+                                // Quick single tap
+                                if (currentIsCompactMiniMode) {
+                                    currentMiniTapCallback?.invoke()
+                                } else if (currentActiveInTreeMenu != InTreePlayerMenu.NONE) {
+                                    markControlInteraction()
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                } else if (isControlsOverlayLayer) {
+                                    controlsVisible = false
+                                } else {
+                                    controlsVisible = !controlsVisible
+                                }
+                                lastInteractionTick = System.currentTimeMillis()
+                            }
+                            break
                         }
-                    },
-                    onDragEnd = {
-                        if (isDraggingNow) {
-                            isDraggingNow = false
+
+                        if (change.isConsumed && mode == 0) {
+                            mode = 5
+                            break
+                        }
+
+                        if (mode == 4) {
+                            // Hold-for-2x active: keep consuming until finger lifts
+                            change.consume()
+                            continue
+                        }
+
+                        val pos = change.position
+                        val totalDx = pos.x - downPos.x
+                        val totalDy = pos.y - downPos.y
+                        val absDx = kotlin.math.abs(totalDx)
+                        val absDy = kotlin.math.abs(totalDy)
+                        val stepDy = pos.y - lastY
+                        lastY = pos.y
+
+                        if (mode == 0) {
+                            if (absDx > touchSlop || absDy > touchSlop) {
+                                val verticalDominates = absDy > absDx * 1.25f
+                                if (canSwipeBrightnessOrVolume && verticalDominates) {
+                                    if (zone == 1) {
+                                        mode = 1
+                                        val win = (context as? Activity)?.window
+                                        val attrBrightness = win?.attributes?.screenBrightness
+                                            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                        currentBrightness = if (attrBrightness >= 0f) {
+                                            attrBrightness.coerceIn(0.01f, 1.0f)
+                                        } else {
+                                            val sysRaw = runCatching {
+                                                Settings.System.getInt(
+                                                    context.contentResolver,
+                                                    Settings.System.SCREEN_BRIGHTNESS
+                                                )
+                                            }.getOrDefault(128)
+                                            (sysRaw / 255f).coerceIn(0.01f, 1.0f)
+                                        }
+                                        isGestureHudDragging = true
+                                        activeGestureHudType = 1
+                                        gestureHudFraction = currentBrightness
+                                        gestureHudPercent = (currentBrightness * 100f).roundToInt().coerceIn(0, 100)
+                                        change.consume()
+                                    } else {
+                                        mode = 2
+                                        val am = audioManager
+                                        maxStreamVolume = (am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15)
+                                            .coerceAtLeast(1)
+                                        val curVol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                        lastAppliedVolumeIndex = curVol
+                                        volumeAccumulator = (curVol.toFloat() / maxStreamVolume.toFloat()).coerceIn(0f, 1f)
+                                        isGestureHudDragging = true
+                                        activeGestureHudType = 2
+                                        gestureHudFraction = volumeAccumulator
+                                        gestureHudPercent = (volumeAccumulator * 100f).roundToInt().coerceIn(0, 100)
+                                        change.consume()
+                                    }
+                                } else if (canPortraitMinimize && verticalDominates) {
+                                    mode = 3
+                                    velocityTracker.resetTracking()
+                                    lastVelocityY = 0f
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, pos)
+                                    if (stepDy.isFinite()) {
+                                        currentDragDeltaCallback?.invoke(stepDy)
+                                    }
+                                } else {
+                                    mode = 5
+                                    break
+                                }
+                            }
+                        } else if (mode == 1) {
+                            change.consume()
+                            val deltaFraction = -stepDy / (heightF * 0.75f).coerceAtLeast(1f)
+                            currentBrightness = (currentBrightness + deltaFraction).coerceIn(0.01f, 1.0f)
+                            (context as? Activity)?.window?.let { win ->
+                                val lp = win.attributes
+                                lp.screenBrightness = currentBrightness
+                                win.attributes = lp
+                            }
+                            hasOverriddenWindowBrightness = true
+                            gestureHudFraction = currentBrightness
+                            gestureHudPercent = (currentBrightness * 100f).roundToInt().coerceIn(0, 100)
+                        } else if (mode == 2) {
+                            change.consume()
+                            val deltaFraction = -stepDy / (heightF * 0.75f).coerceAtLeast(1f)
+                            volumeAccumulator = (volumeAccumulator + deltaFraction).coerceIn(0f, 1f)
+                            val targetIdx = (volumeAccumulator * maxStreamVolume).roundToInt().coerceIn(0, maxStreamVolume)
+                            if (targetIdx != lastAppliedVolumeIndex) {
+                                lastAppliedVolumeIndex = targetIdx
+                                runCatching {
+                                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+                                }
+                            }
+                            gestureHudFraction = volumeAccumulator
+                            gestureHudPercent = (volumeAccumulator * 100f).roundToInt().coerceIn(0, 100)
+                        } else if (mode == 3) {
+                            val deltaCb = currentDragDeltaCallback
+                            if (currentIsFullscreen || currentIsFullyMinimized || currentIsDraggingSlider || deltaCb == null) {
+                                break
+                            }
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, pos)
+                            val trackedVel = velocityTracker.calculateVelocity().y
+                            if (trackedVel.isFinite()) {
+                                lastVelocityY = trackedVel
+                            }
+                            if (stepDy.isFinite()) {
+                                deltaCb(stepDy)
+                            }
+                        }
+                    }
+                } finally {
+                    when (mode) {
+                        1, 2 -> {
+                            isGestureHudDragging = false
+                            gestureHudReleaseTick = SystemClock.uptimeMillis()
+                        }
+                        3 -> {
                             val trackedVel = velocityTracker.calculateVelocity().y
                             val finalVel = if (trackedVel.isFinite() && kotlin.math.abs(trackedVel) > 1f) {
                                 trackedVel
@@ -6606,42 +6928,21 @@ fun BravoNativeYouTubePlayer(
                             }
                             currentDragEndCallback?.invoke(finalVel)
                         }
-                    },
-                    onDragCancel = {
-                        if (isDraggingNow) {
-                            isDraggingNow = false
-                            currentDragEndCallback?.invoke(lastVelocityY)
+                        4 -> {
+                            isHold2xActive = false
+                            NativeYouTubePlayerEngine.endTemporarySpeedBoost()
                         }
                     }
-                )
-            } finally {
-                if (isDraggingNow) {
-                    isDraggingNow = false
-                    currentDragEndCallback?.invoke(lastVelocityY)
                 }
             }
         }
 
-        // 3. Transparent Tap-Anywhere & Vertical Swipe Gesture Catcher over the video container
+        // 3. Transparent Tap-Anywhere, Brightness/Volume Swipe, Hold-for-2x & Portrait Minimize Gesture Catcher
         if (!isFullyMinimized) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(portraitVerticalSwipeModifier)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        if (currentIsCompactMiniMode) {
-                            currentMiniTapCallback?.invoke()
-                        } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
-                            markControlInteraction()
-                            activeInTreeMenu = InTreePlayerMenu.NONE
-                        } else {
-                            controlsVisible = !controlsVisible
-                        }
-                        lastInteractionTick = System.currentTimeMillis()
-                    }
+                    .then(buildPlayerGestureModifier(isControlsOverlayLayer = false))
                     .testTag("native_yt_tap_overlay")
             )
         }
@@ -6683,19 +6984,13 @@ fun BravoNativeYouTubePlayer(
                             )
                         )
                     )
-                    .then(portraitVerticalSwipeModifier)
-                    .clickable(
-                        enabled = shouldShowFullControls,
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        if (activeInTreeMenu != InTreePlayerMenu.NONE) {
-                            markControlInteraction()
-                            activeInTreeMenu = InTreePlayerMenu.NONE
+                    .then(
+                        if (shouldShowFullControls) {
+                            buildPlayerGestureModifier(isControlsOverlayLayer = true)
                         } else {
-                            controlsVisible = false
+                            Modifier
                         }
-                    }
+                    )
             ) {
                 // Top Control Row:
                 // Left: Compact AD-FREE pill + single-line ellipsized video title ONLY in Landscape Fullscreen
@@ -7907,6 +8202,113 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Centered Dark Frosted Brightness / Volume Gesture HUD Pill (visible while dragging + 600ms after release)
+        AnimatedVisibility(
+            visible = activeGestureHudType != 0 && !isCompactMiniMode && !isFullyMinimized && !isInPipMode,
+            enter = fadeIn(tween(110)) + scaleIn(tween(110), initialScale = 0.94f),
+            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.95f),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .zIndex(28f)
+        ) {
+            val isBrightnessHud = activeGestureHudType == 1
+            val hudIcon = when {
+                isBrightnessHud -> Icons.Rounded.Brightness6
+                gestureHudPercent <= 0 -> Icons.AutoMirrored.Rounded.VolumeOff
+                gestureHudPercent <= 50 -> Icons.AutoMirrored.Rounded.VolumeDown
+                else -> Icons.AutoMirrored.Rounded.VolumeUp
+            }
+            val clampedFraction = gestureHudFraction.coerceIn(0f, 1f)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = playerPillFill,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                shadowElevation = 8.dp,
+                modifier = Modifier.testTag("native_yt_gesture_hud_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = hudIcon,
+                        contentDescription = if (isBrightnessHud) "Brightness" else "Volume",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(108.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.24f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(clampedFraction)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "${gestureHudPercent}%",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Top-Center Dark Frosted Hold-for-2x Temporary Speed Pill
+        AnimatedVisibility(
+            visible = isHold2xActive && !isCompactMiniMode && !isFullyMinimized && !isInPipMode,
+            enter = fadeIn(tween(100)) + scaleIn(tween(100), initialScale = 0.92f),
+            exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.94f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 14.dp)
+                .zIndex(29f)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = playerPillFill,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("native_yt_hold_2x_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = "2x speed active",
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "2x >>",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1
+                    )
                 }
             }
         }

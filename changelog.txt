@@ -1,1 +1,1 @@
-- Added Background Data Saver (144p) toggle to cut data usage in background and Music mode while preserving full audio quality
+- Added left/right vertical swipe gestures for brightness and volume plus hold-anywhere for temporary 2x playback speed
