@@ -1,1 +1,1 @@
-- Added Shuffle, Repeat One / Repeat All toggles, and a "Play Next" queue option on song and Up Next cards
+- Added local Resume Playback so partially watched videos pick up right where you left off, with a watched progress bar on thumbnails

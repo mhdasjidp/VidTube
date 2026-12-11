@@ -143,6 +143,7 @@ import com.example.MediaPlaybackService
 import com.example.browser.BackgroundAwareWebView
 import com.example.browser.ExtractedYouTubeStream
 import com.example.browser.VideoFeedItem
+import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.privacy.AdBlockerEngine
@@ -269,6 +270,11 @@ object NativeYouTubePlayerEngine {
     private var isHostInBackground: Boolean = false
     private var wasPlayingBeforePendingSwitch: Boolean = false
     private var pendingDirectSwitchRunnable: Runnable? = null
+    private var activeSessionIsMusic: Boolean = false
+    private var pendingStartSecondsForRequest: Int = 0
+    private var pendingKioskSeekSeconds: Int = 0
+    private var lastProgressSaveAtMs: Long = 0L
+    private var lastSavedVideoId: String = ""
 
     @Volatile
     private var currentPlaybackRequestId: Long = 0L
@@ -2748,10 +2754,12 @@ object NativeYouTubePlayerEngine {
                                 updateMediaPlayingState(true)
                                 androidMediaBridge.onMediaStateChanged(true, streamTitle)
                             }
+                            applyPendingKioskResumeSeekIfNeeded()
                             syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
                         }
                     }
                     2 -> {
+                        flushWatchProgress(force = true)
                         webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                         syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                     }
@@ -2766,6 +2774,10 @@ object NativeYouTubePlayerEngine {
                             webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                             syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                         } else {
+                            val endedVid = current.videoId ?: currentLoadedVideoId
+                            if (endedVid.isNotBlank()) {
+                                WatchProgressStore.removeProgress(endedVid)
+                            }
                             val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
                             if (!didAdvance) {
                                 webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
@@ -2823,6 +2835,9 @@ object NativeYouTubePlayerEngine {
                     (liveEdge - positionSec) <= 15.0
                 if (current.isAtLiveEdge != atLiveEdge) {
                     _state.value = current.copy(isAtLiveEdge = atLiveEdge)
+                }
+                if (current.isPlaying) {
+                    flushWatchProgress(force = false)
                 }
             }
         }
@@ -2905,6 +2920,10 @@ object NativeYouTubePlayerEngine {
                         ?: "Bravo Video Player"
                     webView?.androidMediaBridge?.onMediaStateChanged(effectivePlaying, streamTitle)
                     syncForegroundService(isPlaying = effectivePlaying, overrideTitle = streamTitle)
+                }
+                if (isActuallyPlaying) {
+                    applyPendingKioskResumeSeekIfNeeded()
+                    flushWatchProgress(force = false)
                 }
             }
         }
@@ -3315,12 +3334,52 @@ object NativeYouTubePlayerEngine {
      * and `isVideoReadyForDisplay = false` so the opaque `#0A0C10` spinner curtain snaps to `alpha = 1f`
      * in 0ms on the very first UI frame BEFORE [commitPendingWebViewLoad] touches the WebView.
      */
+    fun flushWatchProgress(force: Boolean = false) {
+        val current = _state.value
+        val videoId = current.videoId ?: currentLoadedVideoId
+        if (videoId.isBlank() || current.isLive || activeSessionIsMusic) return
+        val progress = _progressState.value
+        val durationSec = (progress.durationMs / 1000L).toInt()
+        if (durationSec < 90) return
+        val positionSec = (progress.positionMs / 1000L).toInt()
+        val now = SystemClock.uptimeMillis()
+        if (!force && lastSavedVideoId == videoId && (now - lastProgressSaveAtMs) < 5_000L) {
+            return
+        }
+        lastProgressSaveAtMs = now
+        lastSavedVideoId = videoId
+        WatchProgressStore.saveProgress(
+            videoId = videoId,
+            positionSec = positionSec,
+            durationSec = durationSec,
+            isLive = false,
+            isMusicSession = false
+        )
+    }
+
+    private fun applyPendingKioskResumeSeekIfNeeded() {
+        val targetSec = pendingKioskSeekSeconds
+        if (!isDirectWatchFallbackActive || targetSec < 10) return
+        val current = _state.value
+        if (current.isLive || activeSessionIsMusic) {
+            pendingKioskSeekSeconds = 0
+            return
+        }
+        pendingKioskSeekSeconds = 0
+        val currentSec = (_progressState.value.positionMs / 1000L).toInt()
+        if (currentSec < targetSec - 3) {
+            seekToMs(targetSec * 1000L)
+        }
+    }
+
     fun playExtractedStream(
         context: Context,
         tabId: String,
         stream: ExtractedYouTubeStream,
         coolEcoMode: Boolean,
-        overrideQuality: YouTubeQualityOption? = null
+        overrideQuality: YouTubeQualityOption? = null,
+        startSeconds: Int = 0,
+        isMusicSession: Boolean = false
     ) {
         ensurePrefsLoaded(context)
         lastCoolEcoMode = coolEcoMode
@@ -3403,6 +3462,19 @@ object NativeYouTubePlayerEngine {
             }
             return
         }
+
+        // Flush outgoing video's watch progress immediately BEFORE switching streams
+        flushWatchProgress(force = true)
+        activeSessionIsMusic = isMusicSession
+        val effectiveStartSec = if (!isLiveStream && !isMusicSession && startSeconds >= 10) {
+            startSeconds
+        } else {
+            0
+        }
+        pendingStartSecondsForRequest = effectiveStartSec
+        pendingKioskSeekSeconds = effectiveStartSec
+        lastProgressSaveAtMs = 0L
+        lastSavedVideoId = ""
 
         // Synchronous 0ms state update BEFORE triggering any WebView command:
         // Increment monotonic playbackRequestId, set isVideoReadyForDisplay = false,
@@ -3488,6 +3560,12 @@ object NativeYouTubePlayerEngine {
         val maxAudioEnabled = current.maxAudioQualityEnabled
         val audioFadeEnabled = current.audioFadeEnabled
         val isLiveMode = current.isLive
+        val startSec = if (!isLiveMode && !activeSessionIsMusic && pendingStartSecondsForRequest >= 10) {
+            pendingStartSecondsForRequest
+        } else {
+            0
+        }
+        pendingStartSecondsForRequest = 0
         pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDirectSwitchRunnable = null
 
@@ -3517,9 +3595,9 @@ object NativeYouTubePlayerEngine {
                         window.bravoSetAudioFadeEnabled($audioFadeEnabled);
                     }
                     if (window.bravoLoadVideo) {
-                        window.bravoLoadVideo($safeVidJs, $requestId, $quotedYtQuality);
+                        window.bravoLoadVideo($safeVidJs, $requestId, $quotedYtQuality, $startSec);
                     } else if (window.bravoLoadVideoById) {
-                        window.bravoLoadVideoById($safeVidJs, $quotedYtQuality, $requestId);
+                        window.bravoLoadVideoById($safeVidJs, $quotedYtQuality, $requestId, $startSec);
                     }
                 })();
                 """.trimIndent(),
@@ -3535,7 +3613,8 @@ object NativeYouTubePlayerEngine {
                 initialCaptionsEnabled = captionsEnabled,
                 initialMaxAudioEnabled = maxAudioEnabled,
                 initialAudioFadeEnabled = audioFadeEnabled,
-                initialIsLiveMode = isLiveMode
+                initialIsLiveMode = isLiveMode,
+                initialStartSeconds = startSec
             )
             fun loadFreshWrapperNow() {
                 if (currentPlaybackRequestId != requestId) return
@@ -3586,10 +3665,16 @@ object NativeYouTubePlayerEngine {
         initialCaptionsEnabled: Boolean,
         initialMaxAudioEnabled: Boolean,
         initialAudioFadeEnabled: Boolean = true,
-        initialIsLiveMode: Boolean = false
+        initialIsLiveMode: Boolean = false,
+        initialStartSeconds: Int = 0
     ): String {
         val quotedVideoId = JSONObject.quote(initialVideoId)
         val quotedQuality = JSONObject.quote(preferredQuality)
+        val initialStartVarLine = if (!initialIsLiveMode && initialStartSeconds >= 10) {
+            "start: $initialStartSeconds,"
+        } else {
+            ""
+        }
         return """
             <!DOCTYPE html>
             <html dir="ltr" class="vidtube-cc-off">
@@ -4851,7 +4936,10 @@ object NativeYouTubePlayerEngine {
                         }
                     };
 
-                    window.bravoLoadVideo = function(nextVideoId, requestId, nextQuality) {
+                    window.bravoLoadVideo = function(nextVideoId, requestId, nextQuality, startSeconds) {
+                        var safeStartSec = (typeof startSeconds === 'number' && isFinite(startSeconds) && startSeconds >= 10)
+                            ? Math.floor(startSeconds)
+                            : 0;
                         var reqId = (typeof requestId === 'number') ? requestId : (window.__bravoActiveRequestId + 1);
                         window.__bravoActiveRequestId = reqId;
                         window.__bravoFirstFrameSentForId = -1;
@@ -4946,10 +5034,14 @@ object NativeYouTubePlayerEngine {
                                 var pref = window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium';
                                 var isLoadAuto = (window.__bravoQualityMode === 'auto' || pref === 'default' || pref === 'auto');
                                 var initialSuggested = isLoadAuto ? 'default' : ((pref === 'max_available') ? 'highres' : pref);
-                                p.loadVideoById({
+                                var loadOpts = {
                                     videoId: nextVideoId,
                                     suggestedQuality: initialSuggested
-                                });
+                                };
+                                if (safeStartSec >= 10) {
+                                    loadOpts.startSeconds = safeStartSec;
+                                }
+                                p.loadVideoById(loadOpts);
                                 if (!isLoadAuto) {
                                     window.bravoSetQuality(pref, true);
                                 } else {
@@ -4969,8 +5061,8 @@ object NativeYouTubePlayerEngine {
                         }
                     };
 
-                    window.bravoLoadVideoById = function(nextVideoId, nextQuality, requestId) {
-                        window.bravoLoadVideo(nextVideoId, requestId, nextQuality);
+                    window.bravoLoadVideoById = function(nextVideoId, nextQuality, requestId, startSeconds) {
+                        window.bravoLoadVideo(nextVideoId, requestId, nextQuality, startSeconds);
                     };
 
                     window.bravoRecoverVideoSurface = function() {
@@ -4986,6 +5078,7 @@ object NativeYouTubePlayerEngine {
                             videoId: window.__bravoCurrentVideoId,
                             host: 'https://www.youtube-nocookie.com',
                             playerVars: {
+                                $initialStartVarLine
                                 autoplay: 1,
                                 mute: 0,
                                 controls: 0,
@@ -5515,6 +5608,7 @@ object NativeYouTubePlayerEngine {
         val currentlyPlaying = _state.value.isPlaying
         val webView = playerWebView ?: return
         if (currentlyPlaying) {
+            flushWatchProgress(force = true)
             clearMidPlaybackBufferingOnMain()
             webView.userExplicitlyPaused = true
             qualitySwitchResumeGuardUntilMs = 0L
@@ -5584,6 +5678,8 @@ object NativeYouTubePlayerEngine {
         val current = _state.value
         val webView = playerWebView ?: return false
         if (current.stream == null || current.isLive) return false
+        pendingStartSecondsForRequest = 0
+        pendingKioskSeekSeconds = 0
         internalAllowPause = false
         webView.isPlayerSessionActive = true
         webView.userExplicitlyPaused = false
@@ -5740,6 +5836,12 @@ object NativeYouTubePlayerEngine {
         if (tabId != null && current.activeTabId != null && current.activeTabId != tabId) {
             return
         }
+        flushWatchProgress(force = true)
+        pendingStartSecondsForRequest = 0
+        pendingKioskSeekSeconds = 0
+        activeSessionIsMusic = false
+        lastProgressSaveAtMs = 0L
+        lastSavedVideoId = ""
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
         mainHandler.removeCallbacks(clearFullscreenGuardRunnable)
         mainHandler.removeCallbacks(postTransitionWakeRunnable)
@@ -5798,6 +5900,7 @@ object NativeYouTubePlayerEngine {
 
     fun pauseIfBackgroundPlaybackDisabled() {
         if (isTransitioningFullscreen) return
+        flushWatchProgress(force = true)
         clearMidPlaybackBufferingOnMain()
         playerWebView?.let { webView ->
             webView.userExplicitlyPaused = true

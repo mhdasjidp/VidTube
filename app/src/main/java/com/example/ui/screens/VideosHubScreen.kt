@@ -184,6 +184,7 @@ import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoFeedItem
 import com.example.browser.VideoFeedPage
 import com.example.browser.VideoLikeStatus
+import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
 import com.example.browser.YouTubeCommentItem
@@ -291,6 +292,7 @@ fun VideosHubScreen(
     }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode)
     val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
     val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
+    val watchedProgressMap by WatchProgressStore.progressFractions.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
     val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
@@ -427,6 +429,7 @@ fun VideosHubScreen(
     }
 
     LaunchedEffect(Unit) {
+        WatchProgressStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
     }
@@ -1153,6 +1156,12 @@ fun VideosHubScreen(
         isMusicSession = nextMusicSession
         playedVideoIdsInSession = playedVideoIdsInSession + item.videoId
 
+        val savedStartSeconds = if (!stream.isLive && !nextMusicSession && WatchProgressStore.isResumePlaybackEnabled(context)) {
+            WatchProgressStore.getPositionSec(item.videoId)
+        } else {
+            0
+        }
+
         // Synchronously update player state (increment playbackRequestId, set isVideoReadyForDisplay = false,
         // reset positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false) BEFORE any WebView load command
         NativeYouTubePlayerEngine.playExtractedStream(
@@ -1160,7 +1169,9 @@ fun VideosHubScreen(
             tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
             stream = stream,
             coolEcoMode = coolEcoMode,
-            overrideQuality = desiredOverrideQuality
+            overrideQuality = desiredOverrideQuality,
+            startSeconds = savedStartSeconds,
+            isMusicSession = nextMusicSession
         )
 
         activeWatchItem = item
@@ -1727,7 +1738,8 @@ fun VideosHubScreen(
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
                                             },
-                                            isGridCard = true
+                                            isGridCard = true,
+                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f
                                         )
                                     }
 
@@ -1825,7 +1837,8 @@ fun VideosHubScreen(
                                             },
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
-                                            }
+                                            },
+                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f
                                         )
                                     }
 
@@ -1879,6 +1892,7 @@ fun VideosHubScreen(
                 isExtractionFailedDrm = isExtractionFailedDrm,
                 extractionFailureReason = extractionFailureReason,
                 relatedVideos = relatedVideos,
+                watchedProgressMap = watchedProgressMap,
                 playNextQueue = playNextQueue,
                 repeatMode = repeatMode,
                 isShuffleEnabled = isShuffleEnabled,
@@ -2667,7 +2681,8 @@ fun VidMateVideoCard(
     modifier: Modifier = Modifier,
     thumbnailCornerRadius: Dp = 16.dp,
     isGridCard: Boolean = false,
-    onPlayNext: (() -> Unit)? = null
+    onPlayNext: (() -> Unit)? = null,
+    watchedProgress: Float = 0f
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -2802,6 +2817,25 @@ fun VidMateVideoCard(
                             softWrap = false
                         )
                     }
+                }
+            }
+
+            // Thin 3.dp crimson watched progress bar flush along the bottom edge of non-Live thumbnails
+            if (!isLiveCard && watchedProgress > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Color(0x66000000))
+                        .testTag("video_watched_progress_${item.videoId}")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(watchedProgress.coerceIn(0f, 1f))
+                            .fillMaxHeight()
+                            .background(Color(0xFFE60000))
+                    )
                 }
             }
         }
@@ -3043,6 +3077,7 @@ private fun NativeVideoWatchOverlay(
     isExtractionFailedDrm: Boolean,
     extractionFailureReason: String,
     relatedVideos: List<VideoFeedItem>,
+    watchedProgressMap: Map<String, Float>,
     playNextQueue: List<VideoFeedItem>,
     repeatMode: RepeatMode,
     isShuffleEnabled: Boolean,
@@ -3730,7 +3765,8 @@ private fun NativeVideoWatchOverlay(
                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                     onShareVideo = { onShareVideo(nextVideo) },
-                                    thumbnailCornerRadius = 12.dp
+                                    thumbnailCornerRadius = 12.dp,
+                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
                                 )
                             }
                         }
@@ -3864,7 +3900,8 @@ private fun NativeVideoWatchOverlay(
                                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                                     onShareVideo = { onShareVideo(nextVideo) },
                                                     thumbnailCornerRadius = 12.dp,
-                                                    isGridCard = true
+                                                    isGridCard = true,
+                                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
                                                 )
                                             }
                                         }
@@ -3886,7 +3923,8 @@ private fun NativeVideoWatchOverlay(
                                         onPlayNext = { onEnqueuePlayNext(nextVideo) },
                                         onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                         onCopyLink = { onCopyLink(nextVideo.videoId) },
-                                        onShareVideo = { onShareVideo(nextVideo) }
+                                        onShareVideo = { onShareVideo(nextVideo) },
+                                        watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
                                     )
                                 }
                             }

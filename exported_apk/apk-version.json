@@ -1,8 +1,8 @@
 {
-  "versionCode": 146,
-  "versionName": "1.0.146",
-  "publishedAt": "2026-12-11T11:07:24Z",
+  "versionCode": 148,
+  "versionName": "1.0.148",
+  "publishedAt": "2026-12-11T11:20:36Z",
   "changelog": [
-    "Added Shuffle, Repeat One / Repeat All toggles, and a \"Play Next\" queue option on song and Up Next cards"
+    "Added local Resume Playback so partially watched videos pick up right where you left off, with a watched progress bar on thumbnails"
   ]
 }
