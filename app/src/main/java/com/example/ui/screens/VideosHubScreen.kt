@@ -15,7 +15,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.RepeatMode as AnimationRepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -86,6 +86,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -106,8 +107,11 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.WifiOff
@@ -229,6 +233,12 @@ import kotlinx.coroutines.withContext
 
 const val VIDEOS_HUB_VIRTUAL_TAB_ID = "__bravo_videos_hub__"
 
+enum class RepeatMode {
+    OFF,
+    REPEAT_ALL,
+    REPEAT_ONE
+}
+
 /**
  * Computes responsive grid column count from live container width:
  * - `< 600.dp`: 1 column (phone)
@@ -312,8 +322,38 @@ fun VideosHubScreen(
     var relatedVideos by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var isLoadingRelated by remember { mutableStateOf(false) }
     var isMusicSession by remember { mutableStateOf(false) }
+    var repeatMode by remember { mutableStateOf(RepeatMode.OFF) }
+    var isShuffleEnabled by remember { mutableStateOf(false) }
+    var playNextQueue by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var playedVideoIdsInSession by remember { mutableStateOf<Set<String>>(emptySet()) }
     var relatedVideosJob by remember { mutableStateOf<Job?>(null) }
     var extractionJob by remember { mutableStateOf<Job?>(null) }
+
+    fun enqueuePlayNext(item: VideoFeedItem) {
+        if (item.videoId.isBlank()) return
+        playNextQueue = listOf(item) + playNextQueue.filterNot { it.videoId == item.videoId }
+        onShowStatusNotice("Playing next")
+    }
+
+    fun removeFromPlayNext(videoId: String) {
+        playNextQueue = playNextQueue.filterNot { it.videoId == videoId }
+    }
+
+    fun clearPlayNextQueue() {
+        playNextQueue = emptyList()
+    }
+
+    fun cycleRepeatMode() {
+        repeatMode = when (repeatMode) {
+            RepeatMode.OFF -> RepeatMode.REPEAT_ALL
+            RepeatMode.REPEAT_ALL -> RepeatMode.REPEAT_ONE
+            RepeatMode.REPEAT_ONE -> RepeatMode.OFF
+        }
+    }
+
+    fun toggleShuffleMode() {
+        isShuffleEnabled = !isShuffleEnabled
+    }
 
     // Native Video Comments state (works in both Guest Mode and Signed-In Mode)
     var commentsUiState by remember { mutableStateOf(VideoCommentsUiState()) }
@@ -366,6 +406,8 @@ fun VideosHubScreen(
         commentsPaginationJob?.cancel()
         isCommentsPanelOpen = false
         isMusicSession = false
+        playNextQueue = emptyList()
+        playedVideoIdsInSession = emptySet()
         coroutineScope.launch {
             if (!isWatchSheetExpanded) {
                 miniDismissFraction.animateTo(
@@ -1090,7 +1132,8 @@ fun VideosHubScreen(
     fun startNativeVideoPlayback(
         item: VideoFeedItem,
         audioOnly: Boolean = false,
-        preserveMusicSession: Boolean = false
+        preserveMusicSession: Boolean = false,
+        preserveMiniState: Boolean = false
     ) {
         val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
         val desiredOverrideQuality = when {
@@ -1108,6 +1151,7 @@ fun VideosHubScreen(
                 selectedSubscribedChannel == null
         }
         isMusicSession = nextMusicSession
+        playedVideoIdsInSession = playedVideoIdsInSession + item.videoId
 
         // Synchronously update player state (increment playbackRequestId, set isVideoReadyForDisplay = false,
         // reset positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false) BEFORE any WebView load command
@@ -1120,13 +1164,17 @@ fun VideosHubScreen(
         )
 
         activeWatchItem = item
-        isWatchSheetExpanded = !audioOnly
+        if (!preserveMiniState) {
+            isWatchSheetExpanded = !audioOnly
+        }
         isExtractionFailedDrm = false
         extractionFailureReason = ""
         extractionJob?.cancel()
-        coroutineScope.launch {
-            miniDismissFraction.snapTo(0f)
-            playerExpandFraction.snapTo(if (audioOnly) 0f else 1f)
+        if (!preserveMiniState) {
+            coroutineScope.launch {
+                miniDismissFraction.snapTo(0f)
+                playerExpandFraction.snapTo(if (audioOnly) 0f else 1f)
+            }
         }
 
         // Cancel stale comment coroutines and reset comments state when switching videos
@@ -1204,31 +1252,107 @@ fun VideosHubScreen(
         }
     }
 
-    val currentActiveWatchItemForPip by rememberUpdatedState(activeWatchItem)
-    val currentRelatedVideosForPip by rememberUpdatedState(relatedVideos)
-    val currentFeedItemsForPip by rememberUpdatedState(feedItems)
-    val currentIsMusicSessionForPip by rememberUpdatedState(isMusicSession)
+    val currentActiveWatchItemForQueue by rememberUpdatedState(activeWatchItem)
+    val currentRelatedVideosForQueue by rememberUpdatedState(relatedVideos)
+    val currentFeedItemsForQueue by rememberUpdatedState(feedItems)
+    val currentIsMusicSessionForQueue by rememberUpdatedState(isMusicSession)
+    val currentRepeatModeForQueue by rememberUpdatedState(repeatMode)
+    val currentIsShuffleEnabledForQueue by rememberUpdatedState(isShuffleEnabled)
+    val currentPlayNextQueue by rememberUpdatedState(playNextQueue)
+    val currentPlayedIdsForQueue by rememberUpdatedState(playedVideoIdsInSession)
+    val currentIsPlayerAudioOnlyForQueue by rememberUpdatedState(isPlayerAudioOnly)
+
+    fun advancePlaybackQueue(isManualNext: Boolean): Boolean {
+        val playerSnapshot = NativeYouTubePlayerEngine.state.value
+        if (!isManualNext && playerSnapshot.isLive) return false
+
+        val currentId = currentActiveWatchItemForQueue?.videoId ?: playerSnapshot.videoId
+        val activeRepeatMode = currentRepeatModeForQueue
+        val shuffleEnabled = currentIsShuffleEnabledForQueue
+        val musicOnly = currentIsMusicSessionForQueue
+        val preserveAudioOnly = if (isManualNext) false else currentIsPlayerAudioOnlyForQueue
+
+        // Step 1 (Auto-end only): REPEAT_ONE replays seamlessly from 0 without reloading or losing isMusicSession
+        if (!isManualNext && activeRepeatMode == RepeatMode.REPEAT_ONE) {
+            return NativeYouTubePlayerEngine.replayCurrentFromStart()
+        }
+
+        // Step 2: Pop the first item from Play Next queue if non-empty
+        val queuedList = currentPlayNextQueue
+        if (queuedList.isNotEmpty()) {
+            val nextQueued = queuedList.first()
+            playNextQueue = queuedList.drop(1)
+            startNativeVideoPlayback(
+                item = nextQueued,
+                audioOnly = preserveAudioOnly,
+                preserveMusicSession = true,
+                preserveMiniState = true
+            )
+            return true
+        }
+
+        val upNextPool = currentRelatedVideosForQueue
+            .filter { it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it)) }
+            .ifEmpty {
+                currentFeedItemsForQueue.filter {
+                    it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it))
+                }
+            }
+        if (upNextPool.isEmpty()) return false
+
+        // Step 3: Shuffle mode picks a random unplayed track from upNext (avoiding current videoId)
+        if (shuffleEnabled) {
+            val candidates = upNextPool.filter { it.videoId != currentId }
+            if (candidates.isEmpty()) {
+                if (activeRepeatMode == RepeatMode.REPEAT_ALL) {
+                    return NativeYouTubePlayerEngine.replayCurrentFromStart()
+                }
+                return false
+            }
+            val unplayed = candidates.filter { it.videoId !in currentPlayedIdsForQueue }
+            val picked = if (unplayed.isNotEmpty()) {
+                unplayed.random()
+            } else {
+                playedVideoIdsInSession = setOfNotNull(currentId)
+                candidates.random()
+            }
+            startNativeVideoPlayback(
+                item = picked,
+                audioOnly = preserveAudioOnly,
+                preserveMusicSession = true,
+                preserveMiniState = true
+            )
+            return true
+        }
+
+        // Step 4: Sequential next item in upNext; wrap to first item when at end and REPEAT_ALL is active
+        val currentIdx = upNextPool.indexOfFirst { it.videoId == currentId }
+        val nextSequential = when {
+            currentIdx >= 0 && currentIdx + 1 < upNextPool.size -> upNextPool[currentIdx + 1]
+            currentIdx >= 0 && activeRepeatMode == RepeatMode.REPEAT_ALL -> upNextPool.firstOrNull()
+            currentIdx >= 0 -> null
+            else -> upNextPool.firstOrNull { it.videoId != currentId }
+                ?: if (activeRepeatMode == RepeatMode.REPEAT_ALL) upNextPool.firstOrNull() else null
+        } ?: return false
+
+        startNativeVideoPlayback(
+            item = nextSequential,
+            audioOnly = preserveAudioOnly,
+            preserveMusicSession = true,
+            preserveMiniState = true
+        )
+        return true
+    }
 
     DisposableEffect(Unit) {
+        NativeYouTubePlayerEngine.onVideoEndedListener = {
+            advancePlaybackQueue(isManualNext = false)
+        }
         MainActivity.onPipNextVideoRequested = {
-            val currentId = currentActiveWatchItemForPip?.videoId
-            val musicOnly = currentIsMusicSessionForPip
-            val nextCandidate = currentRelatedVideosForPip.firstOrNull { candidate ->
-                candidate.videoId != currentId &&
-                    (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(candidate))
-            } ?: currentFeedItemsForPip.firstOrNull { candidate ->
-                candidate.videoId != currentId &&
-                    (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(candidate))
-            }
-            if (nextCandidate != null) {
-                startNativeVideoPlayback(
-                    item = nextCandidate,
-                    audioOnly = false,
-                    preserveMusicSession = true
-                )
-            }
+            advancePlaybackQueue(isManualNext = true)
         }
         onDispose {
+            NativeYouTubePlayerEngine.onVideoEndedListener = null
             MainActivity.onPipNextVideoRequested = null
             MainActivity.updatePipPlaybackContext(
                 isMinimizedToMiniPlayer = false,
@@ -1588,6 +1712,11 @@ fun VideosHubScreen(
                                             item = item,
                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
                                             onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
+                                                { enqueuePlayNext(item) }
+                                            } else {
+                                                null
+                                            },
                                             onOpenInBrowserTab = {
                                                 handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
                                             },
@@ -1682,6 +1811,11 @@ fun VideosHubScreen(
                                             item = item,
                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
                                             onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
+                                                { enqueuePlayNext(item) }
+                                            } else {
+                                                null
+                                            },
                                             onOpenInBrowserTab = {
                                                 handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
                                             },
@@ -1745,6 +1879,18 @@ fun VideosHubScreen(
                 isExtractionFailedDrm = isExtractionFailedDrm,
                 extractionFailureReason = extractionFailureReason,
                 relatedVideos = relatedVideos,
+                playNextQueue = playNextQueue,
+                repeatMode = repeatMode,
+                isShuffleEnabled = isShuffleEnabled,
+                onToggleShuffle = { toggleShuffleMode() },
+                onCycleRepeatMode = { cycleRepeatMode() },
+                onEnqueuePlayNext = { nextItem -> enqueuePlayNext(nextItem) },
+                onPlayQueuedNextNow = { queuedItem ->
+                    removeFromPlayNext(queuedItem.videoId)
+                    startNativeVideoPlayback(queuedItem, audioOnly = false, preserveMusicSession = true)
+                },
+                onRemoveFromPlayNext = { vid -> removeFromPlayNext(vid) },
+                onClearPlayNextQueue = { clearPlayNextQueue() },
                 isLoadingRelated = isLoadingRelated,
                 authState = authState,
                 commentsState = commentsUiState,
@@ -2520,7 +2666,8 @@ fun VidMateVideoCard(
     onShareVideo: () -> Unit,
     modifier: Modifier = Modifier,
     thumbnailCornerRadius: Dp = 16.dp,
-    isGridCard: Boolean = false
+    isGridCard: Boolean = false,
+    onPlayNext: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -2776,6 +2923,23 @@ fun VidMateVideoCard(
                             onPlayAudioBackground()
                         }
                     )
+                    if (onPlayNext != null) {
+                        DropdownMenuItem(
+                            text = { Text("Play Next", color = colorScheme.onSurface) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.PlaylistPlay,
+                                    contentDescription = null,
+                                    tint = Color(0xFFE60000)
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onPlayNext()
+                            },
+                            modifier = Modifier.testTag("video_play_next_menu_item_${item.videoId}")
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Open in Browser Tab", color = colorScheme.onSurface) },
                         leadingIcon = {
@@ -2879,6 +3043,15 @@ private fun NativeVideoWatchOverlay(
     isExtractionFailedDrm: Boolean,
     extractionFailureReason: String,
     relatedVideos: List<VideoFeedItem>,
+    playNextQueue: List<VideoFeedItem>,
+    repeatMode: RepeatMode,
+    isShuffleEnabled: Boolean,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeatMode: () -> Unit,
+    onEnqueuePlayNext: (VideoFeedItem) -> Unit,
+    onPlayQueuedNextNow: (VideoFeedItem) -> Unit,
+    onRemoveFromPlayNext: (videoId: String) -> Unit,
+    onClearPlayNextQueue: () -> Unit,
     isLoadingRelated: Boolean,
     authState: YouTubeAuthState,
     commentsState: VideoCommentsUiState,
@@ -3511,16 +3684,28 @@ private fun NativeVideoWatchOverlay(
                             key = "tablet_up_next_header",
                             contentType = "section_header"
                         ) {
-                            Text(
-                                text = "UP NEXT (AD-FREE)",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp
-                                ),
-                                color = colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp)
+                            WatchUpNextHeaderRow(
+                                isShuffleEnabled = isShuffleEnabled,
+                                repeatMode = repeatMode,
+                                queuedCount = playNextQueue.size,
+                                onToggleShuffle = onToggleShuffle,
+                                onCycleRepeatMode = onCycleRepeatMode,
+                                onClearPlayNextQueue = onClearPlayNextQueue
                             )
+                        }
+
+                        if (playNextQueue.isNotEmpty()) {
+                            items(
+                                items = playNextQueue,
+                                key = { "tablet_play_next_${it.videoId}" },
+                                contentType = { "play_next_queue_card" }
+                            ) { queuedItem ->
+                                QueuedPlayNextCardRow(
+                                    item = queuedItem,
+                                    onPlayNow = { onPlayQueuedNextNow(queuedItem) },
+                                    onRemove = { onRemoveFromPlayNext(queuedItem.videoId) }
+                                )
+                            }
                         }
 
                         if (isLoadingRelated && relatedVideos.isEmpty()) {
@@ -3541,6 +3726,7 @@ private fun NativeVideoWatchOverlay(
                                     item = nextVideo,
                                     onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                     onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
+                                    onPlayNext = { onEnqueuePlayNext(nextVideo) },
                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                     onShareVideo = { onShareVideo(nextVideo) },
@@ -3605,16 +3791,28 @@ private fun NativeVideoWatchOverlay(
 
                                 Spacer(modifier = Modifier.height(14.dp))
 
-                                Text(
-                                    text = "UP NEXT (AD-FREE)",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp
-                                    ),
-                                    color = colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 2.dp)
+                                WatchUpNextHeaderRow(
+                                    isShuffleEnabled = isShuffleEnabled,
+                                    repeatMode = repeatMode,
+                                    queuedCount = playNextQueue.size,
+                                    onToggleShuffle = onToggleShuffle,
+                                    onCycleRepeatMode = onCycleRepeatMode,
+                                    onClearPlayNextQueue = onClearPlayNextQueue
                                 )
+                            }
+
+                            if (playNextQueue.isNotEmpty()) {
+                                items(
+                                    items = playNextQueue,
+                                    key = { "portrait_play_next_${it.videoId}" },
+                                    contentType = { "play_next_queue_card" }
+                                ) { queuedItem ->
+                                    QueuedPlayNextCardRow(
+                                        item = queuedItem,
+                                        onPlayNow = { onPlayQueuedNextNow(queuedItem) },
+                                        onRemove = { onRemoveFromPlayNext(queuedItem.videoId) }
+                                    )
+                                }
                             }
 
                             if (isLoadingRelated && relatedVideos.isEmpty()) {
@@ -3661,6 +3859,7 @@ private fun NativeVideoWatchOverlay(
                                                     item = nextVideo,
                                                     onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                                     onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
+                                                    onPlayNext = { onEnqueuePlayNext(nextVideo) },
                                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                                     onShareVideo = { onShareVideo(nextVideo) },
@@ -3684,6 +3883,7 @@ private fun NativeVideoWatchOverlay(
                                         item = nextVideo,
                                         onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                         onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
+                                        onPlayNext = { onEnqueuePlayNext(nextVideo) },
                                         onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                         onCopyLink = { onCopyLink(nextVideo.videoId) },
                                         onShareVideo = { onShareVideo(nextVideo) }
@@ -4343,7 +4543,7 @@ private fun VideoCardShimmerItem() {
         targetValue = 0.78f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 850, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
+            repeatMode = AnimationRepeatMode.Reverse
         ),
         label = "shimmer_alpha"
     )
@@ -5095,6 +5295,252 @@ private fun VidTubeUpdatePopupOverlay(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchUpNextHeaderRow(
+    isShuffleEnabled: Boolean,
+    repeatMode: RepeatMode,
+    queuedCount: Int,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeatMode: () -> Unit,
+    onClearPlayNextQueue: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val vidTubeRed = Color(0xFFE60000)
+    val frostedOffBg = Color(0xCC11161F)
+    val frostedOffBorder = Color.White.copy(alpha = 0.16f)
+    val repeatActive = repeatMode != RepeatMode.OFF
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp)
+            .testTag("watch_up_next_header_row")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = "UP NEXT (AD-FREE)",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                ),
+                color = colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (queuedCount > 1) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = frostedOffBg,
+                    border = BorderStroke(1.dp, frostedOffBorder),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onClearPlayNextQueue)
+                        .testTag("watch_play_next_clear_button")
+                ) {
+                    Text(
+                        text = "Clear ($queuedCount)",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.sp
+                        ),
+                        color = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Shuffle toggle pill (highlights in VidTube red #E60000 when ON)
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (isShuffleEnabled) vidTubeRed else frostedOffBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (isShuffleEnabled) Color.White.copy(alpha = 0.28f) else frostedOffBorder
+                ),
+                modifier = Modifier
+                    .size(width = 36.dp, height = 32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleShuffle)
+                    .testTag("watch_up_next_shuffle_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shuffle,
+                        contentDescription = if (isShuffleEnabled) "Shuffle On" else "Shuffle Off",
+                        tint = if (isShuffleEnabled) Color.White else Color.White.copy(alpha = 0.82f),
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+
+            // Repeat 3-state cycle pill (OFF -> REPEAT_ALL -> REPEAT_ONE with 1 badge)
+            val repeatDescription = when (repeatMode) {
+                RepeatMode.OFF -> "Repeat Off"
+                RepeatMode.REPEAT_ALL -> "Repeat All"
+                RepeatMode.REPEAT_ONE -> "Repeat One"
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (repeatActive) vidTubeRed else frostedOffBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (repeatActive) Color.White.copy(alpha = 0.28f) else frostedOffBorder
+                ),
+                modifier = Modifier
+                    .size(width = 36.dp, height = 32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCycleRepeatMode)
+                    .testTag("watch_up_next_repeat_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (repeatMode == RepeatMode.REPEAT_ONE) {
+                            Icons.Rounded.RepeatOne
+                        } else {
+                            Icons.Rounded.Repeat
+                        },
+                        contentDescription = repeatDescription,
+                        tint = if (repeatActive) Color.White else Color.White.copy(alpha = 0.82f),
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuedPlayNextCardRow(
+    item: VideoFeedItem,
+    onPlayNow: () -> Unit,
+    onRemove: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val vidTubeRed = Color(0xFFE60000)
+    val thumbRequest = remember(item.thumbnailUrl) {
+        ImageRequest.Builder(context)
+            .data(item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" })
+            .size(320, 180)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, vidTubeRed.copy(alpha = 0.38f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onPlayNow)
+            .testTag("play_next_queued_card_${item.videoId}")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 84.dp, height = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0B0E14))
+            ) {
+                AsyncImage(
+                    model = thumbRequest,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = vidTubeRed,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                ) {
+                    Text(
+                        text = "NEXT",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 8.5.sp,
+                            letterSpacing = 0.4.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        lineHeight = 17.sp
+                    ),
+                    color = colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                val metaText = buildString {
+                    append(item.channelName)
+                    val dur = item.duration.trim()
+                    if (dur.isNotBlank() && !dur.equals("VIDEO", ignoreCase = true)) {
+                        if (isNotEmpty()) append(" • ")
+                        append(dur)
+                    }
+                }
+                if (metaText.isNotBlank()) {
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier
+                    .size(40.dp)
+                    .testTag("play_next_remove_${item.videoId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Remove from Play Next queue",
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }

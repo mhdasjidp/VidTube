@@ -1,1 +1,1 @@
-- Added native Android Picture-in-Picture (PiP) mode with Play/Pause and Next controls so videos float over other apps
+- Added Shuffle, Repeat One / Repeat All toggles, and a "Play Next" queue option on song and Up Next cards

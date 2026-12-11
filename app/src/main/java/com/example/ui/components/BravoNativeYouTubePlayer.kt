@@ -319,6 +319,7 @@ object NativeYouTubePlayerEngine {
     var onVideosHubPlaybackExhausted: ((videoId: String, reason: String) -> Unit)? = null
     var onActiveVideoChangedListener: ((item: VideoFeedItem, isNewVideo: Boolean) -> Unit)? = null
     var onInterceptedYouTubeUrlListener: ((videoId: String) -> Unit)? = null
+    var onVideoEndedListener: (() -> Boolean)? = null
 
     @Volatile
     private var upNextCandidates: List<VideoFeedItem> = emptyList()
@@ -2765,7 +2766,7 @@ object NativeYouTubePlayerEngine {
                             webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                             syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                         } else {
-                            val didAdvance = tryAutoPlayNextCandidateOnMain()
+                            val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
                             if (!didAdvance) {
                                 webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                                 syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
@@ -5573,6 +5574,41 @@ object NativeYouTubePlayerEngine {
             "if (window.bravoSeekTo) window.bravoSeekTo($targetSec);",
             null
         )
+    }
+
+    /**
+     * Seeks the currently loaded non-Live track back to 0 and resumes playback directly
+     * without reloading the WebView or resetting Watch/Music session state (Repeat One).
+     */
+    fun replayCurrentFromStart(): Boolean {
+        val current = _state.value
+        val webView = playerWebView ?: return false
+        if (current.stream == null || current.isLive) return false
+        internalAllowPause = false
+        webView.isPlayerSessionActive = true
+        webView.userExplicitlyPaused = false
+        webView.ensureAwakeAndVisible()
+        _progressState.value = _progressState.value.copy(positionMs = 0L)
+        _state.value = _state.value.copy(isPlaying = true)
+        webView.evaluateJavascript(
+            """
+            (function() {
+                window.__bravoUserPaused = false;
+                window.__vidtubeUserPaused = false;
+                window.__bravoInternalAllowPause = false;
+                window.__vidtubeInternalSwitch = false;
+                if (window.bravoSeekTo) window.bravoSeekTo(0);
+                if (window.bravoUserTapPlay) {
+                    window.bravoUserTapPlay();
+                } else if (window.bravoPlay) {
+                    window.bravoPlay(true);
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+        syncForegroundService(isPlaying = true, overrideTitle = current.stream.title)
+        return true
     }
 
     /**
