@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,13 +92,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -123,6 +128,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.browser.CommentSortOrder
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoFeedCategory
@@ -133,6 +139,7 @@ import com.example.browser.YouTubeCommentItem
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
 
+@Immutable
 data class CommentRepliesUiState(
     val isExpanded: Boolean = false,
     val isLoading: Boolean = false,
@@ -141,6 +148,7 @@ data class CommentRepliesUiState(
     val errorText: String? = null
 )
 
+@Immutable
 data class VideoCommentsUiState(
     val videoId: String = "",
     val isLoadingInitial: Boolean = false,
@@ -265,11 +273,16 @@ fun VidTubeTopBarAccountButton(
                     color = colorScheme.primary
                 )
                 if (!profile?.avatarUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
+                    val accountAvatarRequest = remember(profile.avatarUrl) {
+                        ImageRequest.Builder(context)
                             .data(profile.avatarUrl)
-                            .crossfade(true)
-                            .build(),
+                            .size(128, 128)
+                            .precision(Precision.INEXACT)
+                            .crossfade(false)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = accountAvatarRequest,
                         contentDescription = profile.displayName.ifBlank { "Signed in account" },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -559,11 +572,16 @@ fun VidTubeOptionalAccountCardOverlay(
                                     color = colorScheme.primary
                                 )
                                 if (!profile?.avatarUrl.isNullOrBlank()) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
+                                    val profileAvatarRequest = remember(profile.avatarUrl) {
+                                        ImageRequest.Builder(context)
                                             .data(profile.avatarUrl)
-                                            .crossfade(true)
-                                            .build(),
+                                            .size(128, 128)
+                                            .precision(Precision.INEXACT)
+                                            .crossfade(false)
+                                            .build()
+                                    }
+                                    AsyncImage(
+                                        model = profileAvatarRequest,
                                         contentDescription = profile.displayName,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
@@ -1915,7 +1933,31 @@ fun VidTubeInTreeCommentsPanel(
             }
 
             else -> {
+                val commentsListState = rememberLazyListState()
+                val currentCommentsState by rememberUpdatedState(commentsState)
+                val currentOnLoadMoreComments by rememberUpdatedState(onLoadMoreComments)
+                LaunchedEffect(commentsListState) {
+                    snapshotFlow {
+                        val layoutInfo = commentsListState.layoutInfo
+                        val totalItems = layoutInfo.totalItemsCount
+                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        val nearEnd = totalItems > 0 && lastVisibleIndex >= totalItems - 3
+                        nearEnd to totalItems
+                    }
+                        .distinctUntilChanged()
+                        .collect { (nearEnd, _) ->
+                            val state = currentCommentsState
+                            if (nearEnd &&
+                                !state.isLoadingInitial &&
+                                !state.isLoadingMore &&
+                                !state.nextContinuationToken.isNullOrBlank()
+                            ) {
+                                currentOnLoadMoreComments()
+                            }
+                        }
+                }
                 LazyColumn(
+                    state = commentsListState,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier
@@ -1925,7 +1967,8 @@ fun VidTubeInTreeCommentsPanel(
                 ) {
                     items(
                         items = commentsState.comments,
-                        key = { it.commentId }
+                        key = { "comment_${it.commentId}" },
+                        contentType = { "comment_thread" }
                     ) { comment ->
                         val repliesState = commentsState.repliesByCommentId[comment.commentId]
                             ?: CommentRepliesUiState()
@@ -1950,7 +1993,10 @@ fun VidTubeInTreeCommentsPanel(
                     }
 
                     if (!commentsState.nextContinuationToken.isNullOrBlank()) {
-                        item(key = "load_more_comments_footer") {
+                        item(
+                            key = "load_more_comments_footer",
+                            contentType = "loading_footer"
+                        ) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -2427,11 +2473,16 @@ private fun CommentAvatarBadge(
             color = colorScheme.primary
         )
         if (avatarUrl.isNotBlank()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val commentAvatarRequest = remember(avatarUrl) {
+                ImageRequest.Builder(context)
                     .data(avatarUrl)
-                    .crossfade(true)
-                    .build(),
+                    .size(128, 128)
+                    .precision(Precision.INEXACT)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = commentAvatarRequest,
                 contentDescription = authorName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -2466,7 +2517,7 @@ fun VidTubeSubscribedChannelsStrip(
 
     Surface(
         color = colorScheme.surface,
-        tonalElevation = 1.dp,
+        tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
             .testTag("subscriptions_channels_strip")
@@ -2485,7 +2536,10 @@ fun VidTubeSubscribedChannelsStrip(
                     modifier = Modifier.weight(1f)
                 ) {
                     // 1. "All" combined Subscriptions item
-                    item(key = "subscribed_channel_all_pill") {
+                    item(
+                        key = "subscribed_channel_all_pill",
+                        contentType = "channel_all_pill"
+                    ) {
                         val isAllSelected = selectedChannel == null
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2539,7 +2593,8 @@ fun VidTubeSubscribedChannelsStrip(
                     // 2. Subscribed channel avatars
                     items(
                         items = channels,
-                        key = { it.channelId }
+                        key = { "subscribed_channel_${it.channelId}" },
+                        contentType = { "subscribed_channel_pill" }
                     ) { channel ->
                         val isSelected = selectedChannel?.channelId == channel.channelId
                         val initial = channel.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "C"
@@ -2583,11 +2638,16 @@ fun VidTubeSubscribedChannelsStrip(
                                         color = colorScheme.primary
                                     )
                                     if (channel.avatarUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(context)
+                                        val channelAvatarRequest = remember(channel.avatarUrl) {
+                                            ImageRequest.Builder(context)
                                                 .data(channel.avatarUrl)
-                                                .crossfade(true)
-                                                .build(),
+                                                .size(128, 128)
+                                                .precision(Precision.INEXACT)
+                                                .crossfade(false)
+                                                .build()
+                                        }
+                                        AsyncImage(
+                                            model = channelAvatarRequest,
                                             contentDescription = channel.title,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier
@@ -2813,7 +2873,10 @@ fun VidTubeAllSubscribedChannelsOverlay(
                         .weight(1f, fill = false)
                         .fillMaxWidth()
                 ) {
-                    item(key = "all_channels_combined_row") {
+                    item(
+                        key = "all_channels_combined_row",
+                        contentType = "channel_all_row"
+                    ) {
                         val isAllSelected = selectedChannel == null
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -2860,7 +2923,8 @@ fun VidTubeAllSubscribedChannelsOverlay(
 
                     items(
                         items = sortedFilteredChannels,
-                        key = { it.channelId }
+                        key = { "all_channel_${it.channelId}" },
+                        contentType = { "subscribed_channel_row" }
                     ) { channel ->
                         val isSelected = selectedChannel?.channelId == channel.channelId
                         val initial = channel.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "C"
@@ -2903,11 +2967,16 @@ fun VidTubeAllSubscribedChannelsOverlay(
                                         color = colorScheme.primary
                                     )
                                     if (channel.avatarUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = ImageRequest.Builder(context)
+                                        val listChannelAvatarRequest = remember(channel.avatarUrl) {
+                                            ImageRequest.Builder(context)
                                                 .data(channel.avatarUrl)
-                                                .crossfade(true)
-                                                .build(),
+                                                .size(128, 128)
+                                                .precision(Precision.INEXACT)
+                                                .crossfade(false)
+                                                .build()
+                                        }
+                                        AsyncImage(
+                                            model = listChannelAvatarRequest,
                                             contentDescription = channel.title,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier

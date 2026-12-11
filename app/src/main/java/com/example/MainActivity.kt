@@ -62,6 +62,10 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.Coil
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.screens.VideosHubScreen
 import com.example.ui.screens.openUrlInBravoOrExternalBrowser
@@ -69,6 +73,7 @@ import com.example.ui.theme.BravoTheme
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -119,6 +124,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ensureVidTubeCoilImageLoader(applicationContext)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -323,6 +329,28 @@ class MainActivity : FragmentActivity() {
     companion object {
         private const val PREFS_NAME = "vidtube_standalone_prefs"
         private const val KEY_IS_DARK_THEME = "is_dark_theme"
+        private val coilInitialized = AtomicBoolean(false)
+
+        private fun ensureVidTubeCoilImageLoader(appContext: Context) {
+            if (!coilInitialized.compareAndSet(false, true)) return
+            val imageLoader = ImageLoader.Builder(appContext)
+                .allowRgb565(true)
+                .crossfade(false)
+                .memoryCache {
+                    MemoryCache.Builder(appContext)
+                        .maxSizePercent(0.25)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(appContext.cacheDir.resolve("vidtube_coil_disk_cache"))
+                        .maxSizeBytes(100L * 1024L * 1024L)
+                        .build()
+                }
+                .respectCacheHeaders(false)
+                .build()
+            Coil.setImageLoader(imageLoader)
+        }
     }
 }
 

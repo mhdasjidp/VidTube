@@ -2,6 +2,7 @@ package com.example.browser
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -111,6 +112,7 @@ enum class YouTubeQualityOption(
     }
 }
 
+@Immutable
 data class YouTubeVideoVariant(
     val height: Int,
     val qualityLabel: String,
@@ -121,6 +123,7 @@ data class YouTubeVideoVariant(
     val isAvc1: Boolean
 )
 
+@Immutable
 data class ResolvedPlaybackSource(
     val qualityOption: YouTubeQualityOption,
     val resolvedBadge: String,
@@ -130,6 +133,7 @@ data class ResolvedPlaybackSource(
     val isHlsManifest: Boolean = false
 )
 
+@Immutable
 data class ExtractedYouTubeStream(
     val videoId: String,
     val title: String,

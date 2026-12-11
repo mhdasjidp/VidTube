@@ -1,9 +1,9 @@
 {
-  "versionCode": 85,
-  "versionName": "1.0.85",
-  "publishedAt": "2026-12-10T20:44:10Z",
+  "versionCode": 96,
+  "versionName": "1.0.96",
+  "publishedAt": "2026-12-11T00:38:47Z",
   "changelog": [
-    "Removed the Shorts player to keep VidTube focused on smooth long-form videos and live streams",
-    "Filtered Shorts shelves and vertical clips out of Home, Search, Subscriptions, Channels, and Up Next feeds"
+    "Fixed scrolling flicker, jumping, and stutters across phones and tablets by clipping WebView bounds and isolating playback state",
+    "Stabilized infinite-scroll pagination, gesture handling, and downsampled thumbnail caching for smooth multi-column scrolling"
   ]
 }

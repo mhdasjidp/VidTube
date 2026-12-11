@@ -3,6 +3,7 @@ package com.example.browser
 import android.content.Context
 import android.content.SharedPreferences
 import android.webkit.CookieManager
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,12 +22,14 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+@Immutable
 data class YouTubeAccountProfile(
     val displayName: String,
     val handle: String,
     val avatarUrl: String
 )
 
+@Immutable
 data class YouTubeAuthState(
     val isSignedIn: Boolean = false,
     val profile: YouTubeAccountProfile? = null,

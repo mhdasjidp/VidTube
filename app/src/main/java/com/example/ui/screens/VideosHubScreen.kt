@@ -65,8 +65,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -123,11 +125,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -149,6 +158,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.BuildConfig
 import com.example.browser.CommentSortOrder
 import com.example.browser.SubscribedChannel
@@ -192,9 +202,11 @@ import com.example.update.UpdateChecker
 import com.example.update.UpdatePopupState
 import com.example.update.UpdateUiState
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -252,6 +264,7 @@ fun VideosHubScreen(
     var activeSearchQuery by remember { mutableStateOf("") }
 
     var feedItems by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var loadedFeedKey by remember { mutableStateOf("") }
     var continuationToken by remember { mutableStateOf<String?>(null) }
     var isLoadingInitial by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
@@ -391,9 +404,13 @@ fun VideosHubScreen(
             )
             if (activeWatchItem?.videoId != videoId) return@launch
             result.onSuccess { page ->
+                val dedupedComments = withContext(Dispatchers.Default) {
+                    page.comments.distinctBy { it.commentId }
+                }
+                if (activeWatchItem?.videoId != videoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(
                     isLoadingInitial = false,
-                    comments = page.comments,
+                    comments = dedupedComments,
                     totalCountText = page.totalCountText.ifBlank { commentsUiState.totalCountText },
                     topCommentsToken = page.topCommentsToken ?: commentsUiState.topCommentsToken,
                     newestCommentsToken = page.newestCommentsToken ?: commentsUiState.newestCommentsToken,
@@ -503,15 +520,26 @@ fun VideosHubScreen(
             null
         }
     ) {
+        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}"
+        val isSwitchingFeed = targetFeedKey != loadedFeedKey
         coroutineScope.launch {
-            isLoadingInitial = true
+            if (isSwitchingFeed) {
+                feedItems = emptyList()
+                continuationToken = null
+                isLoadingMore = false
+                isLoadingInitial = true
+            } else if (feedItems.isEmpty()) {
+                isLoadingInitial = true
+            }
             feedError = null
             if (forceRefresh && authState.isSignedIn && category == VideoFeedCategory.SUBSCRIPTIONS) {
                 launch {
                     isLoadingSubscribedChannels = true
                     YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
                         .onSuccess { channels ->
-                            subscribedChannels = channels
+                            subscribedChannels = withContext(Dispatchers.Default) {
+                                channels.distinctBy { it.channelId }
+                            }
                         }
                     isLoadingSubscribedChannels = false
                 }
@@ -532,12 +560,16 @@ fun VideosHubScreen(
                 )
             }
             result.onSuccess { page ->
-                feedItems = page.items
+                val dedupedItems = withContext(Dispatchers.Default) {
+                    page.items.distinctBy { it.videoId }
+                }
+                loadedFeedKey = targetFeedKey
+                feedItems = dedupedItems
                 continuationToken = page.continuationToken
                 if (relatedVideos.isEmpty()) {
-                    NativeYouTubePlayerEngine.updateUpNextCandidates(page.items)
+                    NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
                 }
-                if (page.items.isEmpty()) {
+                if (dedupedItems.isEmpty()) {
                     feedError = if (channelFilter != null) {
                         "No recent uploads found for ${channelFilter.title}."
                     } else {
@@ -545,7 +577,9 @@ fun VideosHubScreen(
                     }
                 }
             }.onFailure {
-                feedError = "Unable to load videos. Check your connection and try again."
+                if (feedItems.isEmpty()) {
+                    feedError = "Unable to load videos. Check your connection and try again."
+                }
             }
             isLoadingInitial = false
         }
@@ -559,6 +593,7 @@ fun VideosHubScreen(
         } else {
             null
         }
+        val expectedFeedKey = loadedFeedKey
         coroutineScope.launch {
             isLoadingMore = true
             val result = if (channelFilter != null) {
@@ -577,12 +612,18 @@ fun VideosHubScreen(
                 )
             }
             result.onSuccess { page ->
+                if (loadedFeedKey != expectedFeedKey) return@onSuccess
                 if (page.items.isNotEmpty()) {
-                    val existingIds = feedItems.map { it.videoId }.toHashSet()
-                    val appended = page.items.filter { it.videoId !in existingIds }
-                    feedItems = feedItems + appended
+                    val currentSnapshot = feedItems
+                    val mergedItems = withContext(Dispatchers.Default) {
+                        val existingIds = HashSet<String>(currentSnapshot.size + page.items.size)
+                        currentSnapshot.forEach { existingIds.add(it.videoId) }
+                        val appended = page.items.filter { existingIds.add(it.videoId) }
+                        if (appended.isEmpty()) currentSnapshot else currentSnapshot + appended
+                    }
+                    feedItems = mergedItems
                     if (relatedVideos.isEmpty()) {
-                        NativeYouTubePlayerEngine.updateUpNextCandidates(feedItems)
+                        NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
                     }
                 }
                 continuationToken = page.continuationToken
@@ -609,11 +650,17 @@ fun VideosHubScreen(
             )
             if (activeWatchItem?.videoId != targetVideoId) return@launch
             result.onSuccess { page ->
-                val existingIds = commentsUiState.comments.map { it.commentId }.toHashSet()
-                val appended = page.comments.filter { it.commentId !in existingIds }
+                val currentComments = commentsUiState.comments
+                val mergedComments = withContext(Dispatchers.Default) {
+                    val existingIds = HashSet<String>(currentComments.size + page.comments.size)
+                    currentComments.forEach { existingIds.add(it.commentId) }
+                    val appended = page.comments.filter { existingIds.add(it.commentId) }
+                    if (appended.isEmpty()) currentComments else currentComments + appended
+                }
+                if (activeWatchItem?.videoId != targetVideoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(
                     isLoadingMore = false,
-                    comments = commentsUiState.comments + appended,
+                    comments = mergedComments,
                     nextContinuationToken = page.nextContinuationToken,
                     totalCountText = page.totalCountText.ifBlank { commentsUiState.totalCountText },
                     createCommentParams = page.createCommentParams ?: commentsUiState.createCommentParams
@@ -643,10 +690,13 @@ fun VideosHubScreen(
             val result = YouTubeFeedRepository.fetchCommentReplies(token)
             if (activeWatchItem?.videoId != targetVideoId) return@launch
             result.onSuccess { page ->
+                val dedupedReplies = withContext(Dispatchers.Default) {
+                    page.replies.distinctBy { it.commentId }
+                }
                 val loadedState = CommentRepliesUiState(
                     isExpanded = true,
                     isLoading = false,
-                    replies = page.replies,
+                    replies = dedupedReplies,
                     nextContinuationToken = page.nextContinuationToken
                 )
                 commentsUiState = commentsUiState.copy(
@@ -677,11 +727,15 @@ fun VideosHubScreen(
             if (activeWatchItem?.videoId != targetVideoId) return@launch
             val latest = commentsUiState.repliesByCommentId[comment.commentId] ?: existing
             result.onSuccess { page ->
-                val existingIds = latest.replies.map { it.commentId }.toHashSet()
-                val appended = page.replies.filter { it.commentId !in existingIds }
+                val mergedReplies = withContext(Dispatchers.Default) {
+                    val existingIds = HashSet<String>(latest.replies.size + page.replies.size)
+                    latest.replies.forEach { existingIds.add(it.commentId) }
+                    val appended = page.replies.filter { existingIds.add(it.commentId) }
+                    if (appended.isEmpty()) latest.replies else latest.replies + appended
+                }
                 val updated = latest.copy(
                     isLoading = false,
-                    replies = latest.replies + appended,
+                    replies = mergedReplies,
                     nextContinuationToken = page.nextContinuationToken
                 )
                 commentsUiState = commentsUiState.copy(
@@ -1149,11 +1203,13 @@ fun VideosHubScreen(
             ) {
                 val gridColumns = resolveFeedGridColumns(maxWidth)
                 val isTabletGrid = gridColumns > 1
+                val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}"
+                val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
 
                 AnimatedContent(
                     targetState = Triple(
-                        "${selectedCategory.name}_${selectedSubscribedChannel?.channelId.orEmpty()}",
-                        isLoadingInitial,
+                        activeFeedKey,
+                        showFullScreenInitialLoading,
                         feedError != null && feedItems.isEmpty()
                     ),
                     transitionSpec = {
@@ -1176,8 +1232,35 @@ fun VideosHubScreen(
                         }
 
                         else -> {
+                            val currentIsLoadingInitial by rememberUpdatedState(isLoadingInitial)
+                            val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
+                            val currentContinuationToken by rememberUpdatedState(continuationToken)
+                            val currentLoadMorePage by rememberUpdatedState(::loadMorePage)
+
                             if (isTabletGrid) {
+                                val feedGridState = rememberLazyGridState()
+                                LaunchedEffect(feedGridState, gridColumns) {
+                                    snapshotFlow {
+                                        val layoutInfo = feedGridState.layoutInfo
+                                        val totalItems = layoutInfo.totalItemsCount
+                                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                        val nearEnd = totalItems > 0 &&
+                                            lastVisibleIndex >= totalItems - (gridColumns * 2 + 2)
+                                        nearEnd to totalItems
+                                    }
+                                        .distinctUntilChanged()
+                                        .collect { (nearEnd, _) ->
+                                            if (nearEnd &&
+                                                !currentIsLoadingInitial &&
+                                                !currentIsLoadingMore &&
+                                                !currentContinuationToken.isNullOrBlank()
+                                            ) {
+                                                currentLoadMorePage()
+                                            }
+                                        }
+                                }
                                 LazyVerticalGrid(
+                                    state = feedGridState,
                                     columns = GridCells.Fixed(gridColumns),
                                     contentPadding = PaddingValues(
                                         start = 16.dp,
@@ -1193,13 +1276,9 @@ fun VideosHubScreen(
                                 ) {
                                     itemsIndexed(
                                         items = feedItems,
-                                        key = { _, item -> item.videoId }
-                                    ) { index, item ->
-                                        if (index >= feedItems.size - (gridColumns * 2) && continuationToken != null && !isLoadingMore) {
-                                            LaunchedEffect(feedItems.size, continuationToken) {
-                                                loadMorePage()
-                                            }
-                                        }
+                                        key = { _, item -> "grid_video_${item.videoId}" },
+                                        contentType = { _, _ -> "video_card" }
+                                    ) { _, item ->
                                         VidMateVideoCard(
                                             item = item,
                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
@@ -1213,12 +1292,17 @@ fun VideosHubScreen(
                                             },
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
-                                            }
+                                            },
+                                            isGridCard = true
                                         )
                                     }
 
                                     if (isLoadingMore) {
-                                        item(span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "grid_loading_more_footer",
+                                            contentType = "loading_footer",
+                                            span = { GridItemSpan(maxLineSpan) }
+                                        ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
@@ -1234,12 +1318,37 @@ fun VideosHubScreen(
                                         }
                                     }
 
-                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                    item(
+                                        key = "grid_about_version_footer",
+                                        contentType = "about_footer",
+                                        span = { GridItemSpan(maxLineSpan) }
+                                    ) {
                                         VidTubeAboutVersionFooter()
                                     }
                                 }
                             } else {
+                                val feedListState = rememberLazyListState()
+                                LaunchedEffect(feedListState) {
+                                    snapshotFlow {
+                                        val layoutInfo = feedListState.layoutInfo
+                                        val totalItems = layoutInfo.totalItemsCount
+                                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                        val nearEnd = totalItems > 0 && lastVisibleIndex >= totalItems - 4
+                                        nearEnd to totalItems
+                                    }
+                                        .distinctUntilChanged()
+                                        .collect { (nearEnd, _) ->
+                                            if (nearEnd &&
+                                                !currentIsLoadingInitial &&
+                                                !currentIsLoadingMore &&
+                                                !currentContinuationToken.isNullOrBlank()
+                                            ) {
+                                                currentLoadMorePage()
+                                            }
+                                        }
+                                }
                                 LazyColumn(
+                                    state = feedListState,
                                     contentPadding = PaddingValues(
                                         start = 14.dp,
                                         end = 14.dp,
@@ -1253,13 +1362,9 @@ fun VideosHubScreen(
                                 ) {
                                     itemsIndexed(
                                         items = feedItems,
-                                        key = { _, item -> item.videoId }
-                                    ) { index, item ->
-                                        if (index >= feedItems.size - 3 && continuationToken != null && !isLoadingMore) {
-                                            LaunchedEffect(feedItems.size, continuationToken) {
-                                                loadMorePage()
-                                            }
-                                        }
+                                        key = { _, item -> "phone_video_${item.videoId}" },
+                                        contentType = { _, _ -> "video_card" }
+                                    ) { _, item ->
                                         VidMateVideoCard(
                                             item = item,
                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
@@ -1278,7 +1383,10 @@ fun VideosHubScreen(
                                     }
 
                                     if (isLoadingMore) {
-                                        item {
+                                        item(
+                                            key = "phone_loading_more_footer",
+                                            contentType = "loading_footer"
+                                        ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
@@ -1294,7 +1402,10 @@ fun VideosHubScreen(
                                         }
                                     }
 
-                                    item {
+                                    item(
+                                        key = "phone_about_version_footer",
+                                        contentType = "about_footer"
+                                    ) {
                                         VidTubeAboutVersionFooter()
                                     }
                                 }
@@ -1937,7 +2048,8 @@ private fun VideosCategoryChipsRow(
     ) {
         items(
             items = visibleCategories,
-            key = { it.name }
+            key = { "category_chip_${it.name}" },
+            contentType = { "category_chip" }
         ) { category ->
             val isSelected = !hasCustomSearch && category == selectedCategory
             val bgColor by animateColorAsState(
@@ -1963,7 +2075,7 @@ private fun VideosCategoryChipsRow(
                     width = 1.dp,
                     color = borderColor
                 ),
-                tonalElevation = if (isSelected) 3.dp else 0.dp,
+                tonalElevation = 0.dp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .clickable { onSelectCategory(category) }
@@ -2004,11 +2116,20 @@ fun VidMateVideoCard(
     onCopyLink: () -> Unit,
     onShareVideo: () -> Unit,
     modifier: Modifier = Modifier,
-    thumbnailCornerRadius: Dp = 16.dp
+    thumbnailCornerRadius: Dp = 16.dp,
+    isGridCard: Boolean = false
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     var showMoreMenu by remember { mutableStateOf(false) }
+    val thumbnailRequest = remember(item.thumbnailUrl) {
+        ImageRequest.Builder(context)
+            .data(item.thumbnailUrl)
+            .size(480, 270)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
 
     Column(
         modifier = modifier
@@ -2017,19 +2138,21 @@ fun VidMateVideoCard(
             .clickable(onClick = onPlayVideo)
             .testTag("video_feed_card_${item.videoId}")
     ) {
-        // 16:9 Rounded Thumbnail with Centered Play Overlay, Bottom-Left Views & Bottom-Right Duration
+        // 16:9 Rounded Thumbnail with flat surface + 1.dp hairline border, Centered Play Overlay, Views & Duration
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(thumbnailCornerRadius))
                 .background(colorScheme.surfaceVariant)
+                .border(
+                    width = 1.dp,
+                    color = colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(thumbnailCornerRadius)
+                )
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(item.thumbnailUrl)
-                    .crossfade(true)
-                    .build(),
+                model = thumbnailRequest,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -2160,6 +2283,7 @@ fun VidMateVideoCard(
                         lineHeight = 20.sp
                     ),
                     color = colorScheme.onSurface,
+                    minLines = if (isGridCard) 2 else 1,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -2303,11 +2427,16 @@ private fun ChannelAvatarBadge(
             color = colorScheme.primary
         )
         if (avatarUrl.isNotBlank()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val avatarRequest = remember(avatarUrl) {
+                ImageRequest.Builder(context)
                     .data(avatarUrl)
-                    .crossfade(true)
-                    .build(),
+                    .size(128, 128)
+                    .precision(Precision.INEXACT)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = avatarRequest,
                 contentDescription = channelName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -2471,7 +2600,25 @@ private fun NativeVideoWatchOverlay(
             }
         }
 
-        val headerSwipeModifier = Modifier.pointerInput(Unit) {
+        val tabletDetailsListState = rememberLazyListState()
+        val tabletUpNextListState = rememberLazyListState()
+        val singleColumnWatchListState = rememberLazyListState()
+        val playerTargetBoundsState = remember(isTabletTwoColumnWatch, containerWidth, containerHeight) {
+            mutableStateOf(IntRect.Zero)
+        }
+        val updatePlayerTargetBounds: (LayoutCoordinates) -> Unit = remember(playerTargetBoundsState) {
+            { coordinates ->
+                val roundedBounds = coordinates.boundsInParent().roundToIntRect()
+                if (roundedBounds.width > 0 &&
+                    roundedBounds.height > 0 &&
+                    roundedBounds != playerTargetBoundsState.value
+                ) {
+                    playerTargetBoundsState.value = roundedBounds
+                }
+            }
+        }
+
+        val miniPlayerSwipeModifier = Modifier.pointerInput(Unit) {
             val velocityTracker = VelocityTracker()
             var isDragging = false
             var lastVelocityY = 0f
@@ -2535,7 +2682,6 @@ private fun NativeVideoWatchOverlay(
                     .clip(RoundedCornerShape(16.dp))
                     .background(colorScheme.surface)
                     .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-                    .then(headerSwipeModifier)
                     .padding(12.dp)
             ) {
                 Row(
@@ -2839,26 +2985,36 @@ private fun NativeVideoWatchOverlay(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(expandedPlayerHeight)
+                                .onGloballyPositioned(updatePlayerTargetBounds)
                         )
 
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
+                                .clipToBounds()
                         ) {
                             LazyColumn(
+                                state = tabletDetailsListState,
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp),
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .clipToBounds()
                                     .graphicsLayer {
                                         alpha = if (isCommentsPanelOpen) 0f else 1f
                                     }
                             ) {
-                                item {
+                                item(
+                                    key = "tablet_watch_metadata_${item.videoId}",
+                                    contentType = "watch_metadata"
+                                ) {
                                     WatchMetadataAndActionsCard()
                                 }
-                                item {
+                                item(
+                                    key = "tablet_watch_comments_preview_${item.videoId}",
+                                    contentType = "comments_preview"
+                                ) {
                                     VidTubeCommentsPreviewCard(
                                         commentsState = commentsState,
                                         authState = authState,
@@ -2866,7 +3022,10 @@ private fun NativeVideoWatchOverlay(
                                         onOpenComposerInPanel = onOpenCommentsPanelWithComposer
                                     )
                                 }
-                                item {
+                                item(
+                                    key = "tablet_watch_about_footer",
+                                    contentType = "about_footer"
+                                ) {
                                     VidTubeAboutVersionFooter()
                                 }
                             }
@@ -2919,14 +3078,19 @@ private fun NativeVideoWatchOverlay(
 
                     // Right "Up Next" Column (weight 0.35f, ~35% width, independently scrollable LazyColumn)
                     LazyColumn(
+                        state = tabletUpNextListState,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier
                             .weight(0.35f)
                             .fillMaxHeight()
+                            .clipToBounds()
                             .testTag("videos_watch_tablet_up_next_column")
                     ) {
-                        item {
+                        item(
+                            key = "tablet_up_next_header",
+                            contentType = "section_header"
+                        ) {
                             Text(
                                 text = "UP NEXT (AD-FREE)",
                                 style = MaterialTheme.typography.labelMedium.copy(
@@ -2940,13 +3104,18 @@ private fun NativeVideoWatchOverlay(
                         }
 
                         if (isLoadingRelated && relatedVideos.isEmpty()) {
-                            items(4) {
+                            items(
+                                count = 4,
+                                key = { "tablet_up_next_shimmer_$it" },
+                                contentType = { "shimmer_card" }
+                            ) {
                                 VideoCardShimmerItem()
                             }
                         } else {
                             items(
                                 items = relatedVideos,
-                                key = { "tablet_related_${it.videoId}" }
+                                key = { "tablet_related_${it.videoId}" },
+                                contentType = { "video_card" }
                             ) { nextVideo ->
                                 VidMateVideoCard(
                                     item = nextVideo,
@@ -2976,24 +3145,32 @@ private fun NativeVideoWatchOverlay(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(expandedPlayerHeight)
+                            .onGloballyPositioned(updatePlayerTargetBounds)
                     )
 
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .clipToBounds()
                     ) {
                         // Scrollable Watch Metadata, Comments Preview & "Up Next" List (2-column grid on Tablet Portrait, 1-column on Phone)
+                        val relatedPairs = remember(relatedVideos) { relatedVideos.chunked(2) }
                         LazyColumn(
+                            state = singleColumnWatchListState,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                             modifier = Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .graphicsLayer {
                                     alpha = if (isCommentsPanelOpen) 0f else 1f
                                 }
                         ) {
-                            item {
+                            item(
+                                key = "portrait_watch_header_${item.videoId}",
+                                contentType = "watch_header"
+                            ) {
                                 WatchMetadataAndActionsCard()
 
                                 Spacer(modifier = Modifier.height(12.dp))
@@ -3022,7 +3199,11 @@ private fun NativeVideoWatchOverlay(
 
                             if (isLoadingRelated && relatedVideos.isEmpty()) {
                                 if (isTabletPortraitWatch) {
-                                    items(2) {
+                                    items(
+                                        count = 2,
+                                        key = { "portrait_tablet_shimmer_row_$it" },
+                                        contentType = { "shimmer_row" }
+                                    ) {
                                         Row(
                                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                                             modifier = Modifier.fillMaxWidth()
@@ -3036,15 +3217,19 @@ private fun NativeVideoWatchOverlay(
                                         }
                                     }
                                 } else {
-                                    items(3) {
+                                    items(
+                                        count = 3,
+                                        key = { "portrait_phone_shimmer_$it" },
+                                        contentType = { "shimmer_card" }
+                                    ) {
                                         VideoCardShimmerItem()
                                     }
                                 }
                             } else if (isTabletPortraitWatch) {
-                                val relatedPairs = relatedVideos.chunked(2)
                                 itemsIndexed(
                                     items = relatedPairs,
-                                    key = { idx, pair -> "tablet_portrait_related_row_${idx}_${pair.first().videoId}" }
+                                    key = { idx, pair -> "tablet_portrait_related_row_${idx}_${pair.first().videoId}" },
+                                    contentType = { _, _ -> "video_card_pair" }
                                 ) { _, pair ->
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -3059,7 +3244,8 @@ private fun NativeVideoWatchOverlay(
                                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                                     onShareVideo = { onShareVideo(nextVideo) },
-                                                    thumbnailCornerRadius = 12.dp
+                                                    thumbnailCornerRadius = 12.dp,
+                                                    isGridCard = true
                                                 )
                                             }
                                         }
@@ -3071,7 +3257,8 @@ private fun NativeVideoWatchOverlay(
                             } else {
                                 items(
                                     items = relatedVideos,
-                                    key = { "related_${it.videoId}" }
+                                    key = { "related_${it.videoId}" },
+                                    contentType = { "video_card" }
                                 ) { nextVideo ->
                                     VidMateVideoCard(
                                         item = nextVideo,
@@ -3084,7 +3271,10 @@ private fun NativeVideoWatchOverlay(
                                 }
                             }
 
-                            item {
+                            item(
+                                key = "portrait_watch_about_footer",
+                                contentType = "about_footer"
+                            ) {
                                 VidTubeAboutVersionFooter()
                             }
                         }
@@ -3136,14 +3326,41 @@ private fun NativeVideoWatchOverlay(
         // View.VISIBLE with webView.alpha = 0f), guaranteeing ZERO live video pixels bleed behind the mini-player's
         // rounded corners while Chromium continues decoding audio at 100% reliability.
         val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
-        val expandedPlayerWidthPx = with(density) { expandedPlayerWidth.toPx().coerceAtLeast(1f) }
-        val expandedPlayerHeightPx = with(density) { expandedPlayerHeight.toPx().coerceAtLeast(1f) }
+        val trackedPlayerBounds = playerTargetBoundsState.value
+        val resolvedExpandedWidth = if (trackedPlayerBounds.width > 0) {
+            with(density) { trackedPlayerBounds.width.toDp() }
+        } else {
+            expandedPlayerWidth
+        }
+        val resolvedExpandedHeight = if (trackedPlayerBounds.height > 0) {
+            with(density) { trackedPlayerBounds.height.toDp() }
+        } else {
+            expandedPlayerHeight
+        }
+        val expandedPlayerWidthPx = if (trackedPlayerBounds.width > 0) {
+            trackedPlayerBounds.width.toFloat().coerceAtLeast(1f)
+        } else {
+            with(density) { expandedPlayerWidth.toPx().coerceAtLeast(1f) }
+        }
+        val expandedPlayerHeightPx = if (trackedPlayerBounds.height > 0) {
+            trackedPlayerBounds.height.toFloat().coerceAtLeast(1f)
+        } else {
+            with(density) { expandedPlayerHeight.toPx().coerceAtLeast(1f) }
+        }
         val miniVideoWidthPx = with(density) { miniPlayerVideoWidth.toPx().coerceAtLeast(1f) }
         val miniVideoHeightPx = with(density) { miniPlayerVideoHeight.toPx().coerceAtLeast(1f) }
         val miniOffsetXPx = with(density) { (miniBarLeftX + 6.dp).toPx() }
         val miniOffsetYPx = with(density) { (miniBarTopY + 6.dp).toPx() }
-        val expandedLeftXPx = with(density) { expandedPlayerLeftX.toPx() }
-        val expandedTopYPx = with(density) { expandedPlayerTopY.toPx() }
+        val expandedLeftXPx = if (trackedPlayerBounds.width > 0) {
+            trackedPlayerBounds.left.toFloat()
+        } else {
+            with(density) { expandedPlayerLeftX.toPx() }
+        }
+        val expandedTopYPx = if (trackedPlayerBounds.height > 0) {
+            trackedPlayerBounds.top.toFloat()
+        } else {
+            with(density) { expandedPlayerTopY.toPx() }
+        }
 
         val targetScaleX = (miniVideoWidthPx / expandedPlayerWidthPx).coerceIn(0.05f, 1f)
         val targetScaleY = (miniVideoHeightPx / expandedPlayerHeightPx).coerceIn(0.05f, 1f)
@@ -3162,10 +3379,11 @@ private fun NativeVideoWatchOverlay(
         val playerBoxModifier = if (playerState.isFullscreen) {
             Modifier
                 .fillMaxSize()
+                .clipToBounds()
                 .background(Color(0xFF0B0E14))
         } else {
             Modifier
-                .size(width = expandedPlayerWidth, height = expandedPlayerHeight)
+                .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
                 .graphicsLayer {
                     transformOrigin = TransformOrigin(0f, 0f)
                     scaleX = currentScaleX
@@ -3176,6 +3394,7 @@ private fun NativeVideoWatchOverlay(
                     shape = RoundedCornerShape(playerCornerRadius)
                     clip = true
                 }
+                .clipToBounds()
                 .background(Color(0xFF0B0E14))
         }
 
@@ -3223,13 +3442,6 @@ private fun NativeVideoWatchOverlay(
                 item.thumbnailUrl
             }
             val isLiveInMiniPlayer = playerState.isLive || item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
-            val playbackProgressFraction = if (isLiveInMiniPlayer) {
-                1f
-            } else if (playerState.durationMs > 0L) {
-                (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
 
             Surface(
                 shape = RoundedCornerShape(currentCardCorner),
@@ -3244,7 +3456,7 @@ private fun NativeVideoWatchOverlay(
                         translationY = dismissProgress * dismissSlidePx
                     }
                     .clip(RoundedCornerShape(currentCardCorner))
-                    .then(headerSwipeModifier)
+                    .then(miniPlayerSwipeModifier)
                     .clickable(enabled = expandFraction < 0.5f) {
                         onExpandFromMiniPlayer()
                     }
@@ -3271,12 +3483,17 @@ private fun NativeVideoWatchOverlay(
                                 modifier = Modifier.size(width = 28.dp, height = 20.dp)
                             )
                             if (resolvedMiniThumbUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
+                                val miniThumbRequest = remember(resolvedMiniThumbUrl) {
+                                    ImageRequest.Builder(context)
                                         .data(resolvedMiniThumbUrl)
-                                        .crossfade(true)
+                                        .size(480, 270)
+                                        .precision(Precision.INEXACT)
+                                        .crossfade(false)
                                         .allowHardware(false)
-                                        .build(),
+                                        .build()
+                                }
+                                AsyncImage(
+                                    model = miniThumbRequest,
                                     contentDescription = item.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
@@ -3434,26 +3651,45 @@ private fun NativeVideoWatchOverlay(
                         }
                     }
 
-                    // Inset 2.dp playback progress bar strictly inside the bottom edge of the clipped mini-player card
-                    // (Solid subtle crimson indicator when playing a LIVE stream)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .background(colorScheme.outlineVariant.copy(alpha = 0.35f))
-                    ) {
-                        if (playbackProgressFraction > 0f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(playbackProgressFraction)
-                                    .background(if (isLiveInMiniPlayer) Color(0xFFE60000) else colorScheme.primary)
-                            )
-                        }
-                    }
+                    // Inset 2.dp playback progress bar isolated in a tiny leaf composable so 500ms playback ticks
+                    // NEVER recompose NativeVideoWatchOverlay, feed grids, tablet Up Next, or Comments.
+                    MiniPlayerProgressBar(
+                        isLive = isLiveInMiniPlayer,
+                        modifier = Modifier.align(Alignment.BottomStart)
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    isLive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
+    val playbackProgressFraction = if (isLive) {
+        1f
+    } else if (progressState.durationMs > 0L) {
+        (progressState.positionMs.toFloat() / progressState.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.dp)
+            .background(colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        if (playbackProgressFraction > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(playbackProgressFraction)
+                    .background(if (isLive) Color(0xFFE60000) else colorScheme.primary)
+            )
         }
     }
 }
@@ -3519,7 +3755,11 @@ private fun VideosShimmerSkeletonList(gridColumns: Int) {
             verticalArrangement = Arrangement.spacedBy(18.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            items(gridColumns * 3) {
+            items(
+                count = gridColumns * 3,
+                key = { "grid_shimmer_$it" },
+                contentType = { "shimmer_card" }
+            ) {
                 VideoCardShimmerItem()
             }
         }
@@ -3529,7 +3769,11 @@ private fun VideosShimmerSkeletonList(gridColumns: Int) {
             verticalArrangement = Arrangement.spacedBy(18.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            items(4) {
+            items(
+                count = 4,
+                key = { "phone_shimmer_$it" },
+                contentType = { "shimmer_card" }
+            ) {
                 VideoCardShimmerItem()
             }
         }
@@ -3558,6 +3802,11 @@ private fun VideoCardShimmerItem() {
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(16.dp))
                 .background(placeholderColor)
+                .border(
+                    width = 1.dp,
+                    color = colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(16.dp)
+                )
         )
         Spacer(modifier = Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {

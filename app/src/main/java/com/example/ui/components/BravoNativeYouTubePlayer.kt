@@ -96,6 +96,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -109,6 +110,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -166,6 +168,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+@Immutable
 data class YouTubeCaptionTrack(
     val languageCode: String,
     val languageName: String,
@@ -194,6 +197,15 @@ enum class InTreePlayerMenu {
     SPEED
 }
 
+@Immutable
+data class PlaybackProgressState(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val bufferedMs: Long = 0L,
+    val liveEdgeSeconds: Double = 0.0
+)
+
+@Immutable
 data class NativePlayerUiState(
     val activeTabId: String? = null,
     val videoId: String? = null,
@@ -217,12 +229,9 @@ data class NativePlayerUiState(
     val activeCaptionLanguageCode: String? = null,
     val maxAudioQualityEnabled: Boolean = true,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
-    val positionMs: Long = 0L,
-    val durationMs: Long = 0L,
     val isDirectWatchFallbackMode: Boolean = false,
     val isLive: Boolean = false,
     val isDvrEnabled: Boolean = false,
-    val liveEdgeSeconds: Double = 0.0,
     val isAtLiveEdge: Boolean = true,
     val isLiveStreamEnded: Boolean = false,
     val showReconnectLivePill: Boolean = false,
@@ -314,6 +323,9 @@ object NativeYouTubePlayerEngine {
 
     private val _state = MutableStateFlow(NativePlayerUiState())
     val state: StateFlow<NativePlayerUiState> = _state.asStateFlow()
+
+    private val _progressState = MutableStateFlow(PlaybackProgressState())
+    val progressState: StateFlow<PlaybackProgressState> = _progressState.asStateFlow()
 
     val playbackSpeeds = listOf(1.0f, 1.25f, 1.5f, 2.0f)
 
@@ -1117,6 +1129,7 @@ object NativeYouTubePlayerEngine {
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            clipToOutline = true
             backgroundPlaybackEnabled = true
 
             settings.apply {
@@ -1301,6 +1314,9 @@ object NativeYouTubePlayerEngine {
         }
         val frame = FrameLayout(context.applicationContext).apply {
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1408,31 +1424,46 @@ object NativeYouTubePlayerEngine {
         ) {
             mainHandler.post {
                 val current = _state.value
+                val currentProgress = _progressState.value
                 val effectiveIsLive = isLive || current.isLive
                 val effectiveEdgeSec = if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) {
                     liveEdgeSeconds
                 } else {
-                    current.liveEdgeSeconds
+                    currentProgress.liveEdgeSeconds
                 }
                 val effectiveDvr = isDvrEnabled || (effectiveIsLive && effectiveEdgeSec > 45.0)
-                val curSec = current.positionMs / 1000.0
+                val curSec = currentProgress.positionMs / 1000.0
                 val atLiveEdge = !effectiveDvr ||
                     effectiveEdgeSec <= 0.0 ||
                     (effectiveEdgeSec - curSec) <= 15.0
                 val effectiveDurationMs = if (effectiveEdgeSec > 0.0) {
                     (effectiveEdgeSec * 1000.0).toLong()
                 } else {
-                    current.durationMs
+                    currentProgress.durationMs
                 }
+                val effectiveBufferedMs = if (effectiveIsLive) {
+                    effectiveDurationMs
+                } else if (effectiveDurationMs > 0L) {
+                    (currentProgress.positionMs + (effectiveDurationMs * 0.14).toLong())
+                        .coerceIn(currentProgress.positionMs, effectiveDurationMs)
+                } else {
+                    0L
+                }
+                _progressState.value = currentProgress.copy(
+                    durationMs = effectiveDurationMs,
+                    bufferedMs = effectiveBufferedMs,
+                    liveEdgeSeconds = effectiveEdgeSec
+                )
                 val liveChanged = current.isLive != effectiveIsLive
-                _state.value = current.copy(
+                val nextState = current.copy(
                     isLive = effectiveIsLive,
                     isDvrEnabled = effectiveDvr,
-                    liveEdgeSeconds = effectiveEdgeSec,
                     isAtLiveEdge = atLiveEdge,
-                    durationMs = effectiveDurationMs,
                     playbackSpeed = if (effectiveIsLive && atLiveEdge) 1.0f else current.playbackSpeed
                 )
+                if (nextState != current) {
+                    _state.value = nextState
+                }
                 if (liveChanged && effectiveIsLive) {
                     syncForegroundService(isPlaying = _state.value.isPlaying)
                 }
@@ -1546,28 +1577,39 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onProgress(positionSec: Double, durationSec: Double) {
             mainHandler.post {
+                val current = _state.value
+                val currentProgress = _progressState.value
                 val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
                 val durMs = if (durationSec.isFinite() && durationSec > 0.0) {
                     (durationSec * 1000.0).toLong()
                 } else {
-                    _state.value.durationMs
+                    currentProgress.durationMs
                 }
-                val current = _state.value
                 val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
-                    kotlin.math.max(current.liveEdgeSeconds, durationSec)
+                    kotlin.math.max(currentProgress.liveEdgeSeconds, durationSec)
                 } else {
-                    current.liveEdgeSeconds
+                    currentProgress.liveEdgeSeconds
                 }
+                val bufferedMs = if (current.isLive) {
+                    durMs
+                } else if (durMs > 0L) {
+                    (posMs + (durMs * 0.14).toLong()).coerceIn(posMs, durMs)
+                } else {
+                    0L
+                }
+                _progressState.value = PlaybackProgressState(
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    bufferedMs = bufferedMs,
+                    liveEdgeSeconds = liveEdge
+                )
                 val atLiveEdge = !current.isLive ||
                     !current.isDvrEnabled ||
                     liveEdge <= 0.0 ||
                     (liveEdge - positionSec) <= 15.0
-                _state.value = current.copy(
-                    positionMs = posMs,
-                    durationMs = durMs,
-                    liveEdgeSeconds = liveEdge,
-                    isAtLiveEdge = atLiveEdge
-                )
+                if (current.isAtLiveEdge != atLiveEdge) {
+                    _state.value = current.copy(isAtLiveEdge = atLiveEdge)
+                }
             }
         }
 
@@ -1580,13 +1622,14 @@ object NativeYouTubePlayerEngine {
         ) {
             mainHandler.post {
                 if (requestId != currentPlaybackRequestId) return@post
+                val current = _state.value
+                val currentProgress = _progressState.value
                 val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
                 val durMs = if (durationSec.isFinite() && durationSec > 0.0) {
                     (durationSec * 1000.0).toLong()
                 } else {
-                    _state.value.durationMs
+                    currentProgress.durationMs
                 }
-                val current = _state.value
                 val webView = playerWebView
                 val readyNow = current.isVideoReadyForDisplay ||
                     (isActuallyPlaying && (positionSec > 0.05 || current.isLive))
@@ -1607,28 +1650,41 @@ object NativeYouTubePlayerEngine {
                     else -> current.isPlaying
                 }
                 val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
-                    kotlin.math.max(current.liveEdgeSeconds, durationSec)
+                    kotlin.math.max(currentProgress.liveEdgeSeconds, durationSec)
                 } else {
-                    current.liveEdgeSeconds
+                    currentProgress.liveEdgeSeconds
                 }
+                val bufferedMs = if (current.isLive) {
+                    durMs
+                } else if (durMs > 0L) {
+                    (posMs + (durMs * 0.14).toLong()).coerceIn(posMs, durMs)
+                } else {
+                    0L
+                }
+                _progressState.value = PlaybackProgressState(
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    bufferedMs = bufferedMs,
+                    liveEdgeSeconds = liveEdge
+                )
                 val effectiveDvr = current.isDvrEnabled || (current.isLive && liveEdge > 45.0)
                 val atLiveEdge = !current.isLive ||
                     !effectiveDvr ||
                     liveEdge <= 0.0 ||
                     (liveEdge - positionSec) <= 15.0
                 val stateChanged = current.isPlaying != effectivePlaying
-                _state.value = current.copy(
-                    positionMs = posMs,
-                    durationMs = durMs,
+                val nextState = current.copy(
                     isPlaying = effectivePlaying,
                     isBuffering = if (isActuallyPlaying) false else current.isBuffering,
                     isVideoReadyForDisplay = readyNow,
                     hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError,
                     isDvrEnabled = effectiveDvr,
-                    liveEdgeSeconds = liveEdge,
                     isAtLiveEdge = atLiveEdge,
                     showReconnectLivePill = if (isActuallyPlaying) false else current.showReconnectLivePill
                 )
+                if (nextState != current) {
+                    _state.value = nextState
+                }
                 if (stateChanged && !isTransitioningFullscreen) {
                     val streamTitle = current.stream?.let { "${it.title} • ${it.author}" }
                         ?: "Bravo Video Player"
@@ -1927,9 +1983,14 @@ object NativeYouTubePlayerEngine {
 
     fun seekToLiveEdge() {
         val current = _state.value
-        val edgeMs = (current.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(current.durationMs)
-        _state.value = current.copy(
+        val currentProgress = _progressState.value
+        val edgeMs = (currentProgress.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(currentProgress.durationMs)
+        _progressState.value = currentProgress.copy(
             positionMs = edgeMs,
+            durationMs = edgeMs,
+            bufferedMs = edgeMs
+        )
+        _state.value = current.copy(
             isAtLiveEdge = true,
             playbackSpeed = 1.0f,
             isPlaying = true
@@ -1999,6 +2060,7 @@ object NativeYouTubePlayerEngine {
             userExplicitlyPaused = false
             ensureAwakeAndVisible()
         }
+        _progressState.value = PlaybackProgressState()
         _state.value = prev.copy(
             activeTabId = tabId,
             videoId = videoId,
@@ -2011,11 +2073,8 @@ object NativeYouTubePlayerEngine {
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
-            positionMs = 0L,
-            durationMs = 0L,
             isLive = isLive,
             isDvrEnabled = false,
-            liveEdgeSeconds = 0.0,
             isAtLiveEdge = true,
             isLiveStreamEnded = false,
             showReconnectLivePill = false
@@ -2124,6 +2183,7 @@ object NativeYouTubePlayerEngine {
         val reqId = currentPlaybackRequestId
         internalAllowPause = true
 
+        _progressState.value = PlaybackProgressState()
         _state.value = _state.value.copy(
             activeTabId = tabId,
             videoId = stream.videoId,
@@ -2143,12 +2203,9 @@ object NativeYouTubePlayerEngine {
             isBuffering = true,
             isVideoReadyForDisplay = false,
             hasFatalPlaybackError = false,
-            positionMs = 0L,
-            durationMs = 0L,
             isDirectWatchFallbackMode = false,
             isLive = isLiveStream,
             isDvrEnabled = false,
-            liveEdgeSeconds = 0.0,
             isAtLiveEdge = true,
             isLiveStreamEnded = false,
             showReconnectLivePill = false,
@@ -3869,8 +3926,9 @@ object NativeYouTubePlayerEngine {
     }
 
     fun seekByDeltaMs(deltaMs: Long) {
-        val currentPos = _state.value.positionMs
-        val dur = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val currentProgress = _progressState.value
+        val currentPos = currentProgress.positionMs
+        val dur = currentProgress.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
         val targetMs = (currentPos + deltaMs).coerceIn(0L, dur)
         seekToMs(targetMs)
     }
@@ -3878,7 +3936,7 @@ object NativeYouTubePlayerEngine {
     fun seekToMs(positionMs: Long) {
         val clampedMs = positionMs.coerceAtLeast(0L)
         val targetSec = clampedMs / 1000.0
-        _state.value = _state.value.copy(positionMs = clampedMs)
+        _progressState.value = _progressState.value.copy(positionMs = clampedMs)
         playerWebView?.evaluateJavascript(
             "if (window.bravoSeekTo) window.bravoSeekTo($targetSec);",
             null
@@ -4047,6 +4105,7 @@ object NativeYouTubePlayerEngine {
             runCatching { webView.onPause() }
         }
 
+        _progressState.value = PlaybackProgressState()
         _state.value = NativePlayerUiState(
             selectedQuality = current.selectedQuality,
             resolvedQualityBadge = current.selectedQuality.shortBadge,
@@ -4162,7 +4221,6 @@ fun BravoNativeYouTubePlayer(
     var controlsVisible by remember { mutableStateOf(true) }
     var activeInTreeMenu by remember { mutableStateOf(InTreePlayerMenu.NONE) }
     var isDraggingSlider by remember { mutableStateOf(false) }
-    var sliderDragPosition by remember { mutableFloatStateOf(0f) }
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastControlInteractionMs by remember { mutableLongStateOf(0L) }
     var wasFullscreen by remember { mutableStateOf(playerState.isFullscreen) }
@@ -4310,11 +4368,13 @@ fun BravoNativeYouTubePlayer(
     val containerModifier = if (playerState.isFullscreen) {
         modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(Color.Black)
             .testTag("bravo_native_youtube_player_fullscreen")
     } else {
         modifier
             .fillMaxSize()
+            .clipToBounds()
             .background(Color.Black)
             .testTag("bravo_native_youtube_player_docked")
     }
@@ -4336,7 +4396,9 @@ fun BravoNativeYouTubePlayer(
                 // Keep persistentHolder mounted in-place without detaching or removing children
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
         )
 
         // 2. Audio-Only low-power visualization backdrop covering the player when Audio-Only mode is active
@@ -4946,401 +5008,34 @@ fun BravoNativeYouTubePlayer(
                     }
                 }
 
-                // Bottom Bar:
-                // 1) Info & Screen Row ABOVE the seekbar (Timestamp or LIVE indicator + 32.dp Mute pill on left, 32.dp Fullscreen pill on right)
-                // 2) 12.dp clear vertical buffer
-                // 3) Custom 24.dp Precision Seekbar pinned at the very bottom edge with floating scrub preview bubble
-                val effectiveLiveEdgeMs = if (playerState.isLive && playerState.liveEdgeSeconds > 0.0) {
-                    (playerState.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(1L)
-                } else {
-                    playerState.durationMs.coerceAtLeast(1L)
-                }
-                val durationMs = if (playerState.isLive) effectiveLiveEdgeMs else playerState.durationMs.coerceAtLeast(1L)
-                val currentPosMs = if (isDraggingSlider) {
-                    (sliderDragPosition * durationMs).toLong()
-                } else {
-                    playerState.positionMs.coerceIn(0L, durationMs)
-                }
-                val behindLiveMs = (durationMs - currentPosMs).coerceAtLeast(0L)
-                val isEffectivelyAtLiveEdge = !playerState.isDvrEnabled || (playerState.isAtLiveEdge && !isDraggingSlider) || behindLiveMs <= 15_000L
-                val sliderFraction = if (playerState.isLive && (!playerState.isDvrEnabled || isEffectivelyAtLiveEdge)) {
-                    1f
-                } else {
-                    (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                }
-                val bufferedFraction = if (playerState.isLive) {
-                    1f
-                } else if (playerState.durationMs > 0L) {
-                    (sliderFraction + 0.14f).coerceIn(sliderFraction, 1f)
-                } else {
-                    0f
-                }
-
-                val canScrubSeekbar = !playerState.isLive || playerState.isDvrEnabled
-                val currentDurationMsState by rememberUpdatedState(durationMs)
-                val currentCanScrubSeekbarState by rememberUpdatedState(canScrubSeekbar)
-                val currentIsLiveState by rememberUpdatedState(playerState.isLive)
-                val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
-                val density = LocalDensity.current
-                val animatedTrackHeightDp by animateDpAsState(
-                    targetValue = if (isDraggingSlider) 5.dp else 3.dp,
-                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-                    label = "precision_seekbar_track_height"
-                )
-                val animatedThumbDiameterDp by animateDpAsState(
-                    targetValue = if (isDraggingSlider) 14.dp else 10.dp,
-                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-                    label = "precision_seekbar_thumb_size"
-                )
-
-                var scrubberWidthPx by remember { mutableIntStateOf(0) }
-                var previewBubbleWidthPx by remember { mutableIntStateOf(0) }
-
-                Column(
+                // Bottom Bar isolated in a tiny leaf composable so playback progress ticks & scrub drag offsets
+                // NEVER recompose the outer player, Watch sheet, Up Next list, Comments, or feed grids.
+                BravoPlayerBottomSeekbarSection(
+                    isLive = playerState.isLive,
+                    isDvrEnabled = playerState.isDvrEnabled,
+                    isAtLiveEdge = playerState.isAtLiveEdge,
+                    isMuted = playerState.isMuted,
+                    isFullscreen = playerState.isFullscreen,
+                    isDraggingSlider = isDraggingSlider,
+                    lastControlInteractionMs = lastControlInteractionMs,
+                    playerPillFill = playerPillFill,
+                    playerPillBorder = playerPillBorder,
+                    playerPillActiveBlue = playerPillActiveBlue,
+                    playerLiveCrimson = playerLiveCrimson,
+                    playerTrackActive = playerTrackActive,
+                    playerTrackBuffered = playerTrackBuffered,
+                    playerTrackInactive = playerTrackInactive,
+                    onDraggingSliderChanged = { dragging ->
+                        isDraggingSlider = dragging
+                        lastInteractionTick = System.currentTimeMillis()
+                    },
+                    onMarkControlInteraction = markControlInteraction,
+                    onClearInTreeMenu = { activeInTreeMenu = InTreePlayerMenu.NONE },
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                         .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)
-                ) {
-                    // Info & Screen Row (sits ABOVE the seekbar with 12.dp clear vertical buffer)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (playerState.isLive) {
-                                // Crisp tappable LIVE indicator pill (replaces raw current / duration timestamps)
-                                Surface(
-                                    shape = RoundedCornerShape(7.dp),
-                                    color = playerPillFill,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isEffectivelyAtLiveEdge) playerLiveCrimson.copy(alpha = 0.70f) else playerPillBorder
-                                    ),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .clickable(enabled = !isEffectivelyAtLiveEdge) {
-                                            markControlInteraction()
-                                            NativeYouTubePlayerEngine.seekToLiveEdge()
-                                        }
-                                        .testTag("native_yt_live_badge_pill")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (isEffectivelyAtLiveEdge) playerLiveCrimson else Color(0xFF94A3B8)
-                                                )
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        if (isEffectivelyAtLiveEdge) {
-                                            Text(
-                                                text = "LIVE",
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 11.5.sp
-                                                ),
-                                                color = Color.White
-                                            )
-                                        } else {
-                                            Text(
-                                                text = "-${formatDurationMs(behindLiveMs)}",
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    fontSize = 11.sp
-                                                ),
-                                                color = Color(0xFFCBD5E1)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(4.dp),
-                                                color = playerLiveCrimson
-                                            ) {
-                                                Text(
-                                                    text = "LIVE",
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontFamily = JetBrainsMonoFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 9.5.sp
-                                                    ),
-                                                    color = Color.White,
-                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Surface(
-                                    shape = RoundedCornerShape(7.dp),
-                                    color = playerPillFill,
-                                    border = BorderStroke(1.dp, playerPillBorder)
-                                ) {
-                                    Text(
-                                        text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(playerState.durationMs)}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 11.5.sp
-                                        ),
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                    )
-                                }
-                            }
-
-                            // Compact 32.dp Mute / Audio Pill
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (playerState.isMuted) playerPillActiveBlue else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (playerState.isMuted) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        markControlInteraction()
-                                        NativeYouTubePlayerEngine.toggleMute()
-                                    }
-                                    .testTag("native_yt_mute_button")
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(horizontal = 10.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (playerState.isMuted) {
-                                            Icons.AutoMirrored.Rounded.VolumeOff
-                                        } else {
-                                            Icons.AutoMirrored.Rounded.VolumeUp
-                                        },
-                                        contentDescription = if (playerState.isMuted) "Unmute" else "Mute",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        // Compact 32.dp Fullscreen Toggle Pill
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = playerPillFill,
-                            border = BorderStroke(1.dp, playerPillBorder),
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    activeInTreeMenu = InTreePlayerMenu.NONE
-                                    NativeYouTubePlayerEngine.setFullscreen(!playerState.isFullscreen)
-                                }
-                                .testTag("native_yt_fullscreen_button")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (playerState.isFullscreen) {
-                                        Icons.Rounded.FullscreenExit
-                                    } else {
-                                        Icons.Rounded.Fullscreen
-                                    },
-                                    contentDescription = if (playerState.isFullscreen) "Exit Fullscreen" else "Enter Fullscreen",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    // 12.dp clear vertical buffer separating Info & Screen Row from the Precision Seekbar
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Bounded 24.dp Custom Precision Seekbar pinned at the very bottom edge
-                    Box(
-                        contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(24.dp)
-                            .onSizeChanged { scrubberWidthPx = it.width }
-                    ) {
-                        // Floating Scrub Preview Bubble directly above the thumb while actively scrubbing
-                        if (isDraggingSlider && scrubberWidthPx > 0) {
-                            val thumbX = sliderFraction * scrubberWidthPx.toFloat()
-                            val maxBubbleX = (scrubberWidthPx - previewBubbleWidthPx).coerceAtLeast(0)
-                            val clampedBubbleX = (thumbX - (previewBubbleWidthPx / 2f))
-                                .toInt()
-                                .coerceIn(0, maxBubbleX)
-                            val bubbleOffsetY = -with(density) { 28.dp.roundToPx() }
-                            val previewText = if (playerState.isLive) {
-                                if (behindLiveMs <= 15_000L) "LIVE" else "-${formatDurationMs(behindLiveMs)}"
-                            } else {
-                                formatDurationMs(currentPosMs)
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = Color(0xF211161F),
-                                border = BorderStroke(1.dp, playerTrackActive.copy(alpha = 0.75f)),
-                                modifier = Modifier
-                                    .onSizeChanged { previewBubbleWidthPx = it.width }
-                                    .offset { IntOffset(x = clampedBubbleX, y = bubbleOffsetY) }
-                                    .testTag("native_yt_scrub_preview_bubble")
-                            ) {
-                                Text(
-                                    text = previewText,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp
-                                    ),
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-
-                        Canvas(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        if (!currentCanScrubSeekbarState) {
-                                            return@awaitEachGesture
-                                        }
-                                        down.consume()
-                                        val trackWidth = size.width.toFloat().coerceAtLeast(1f)
-                                        val touchSlopPx = viewConfiguration.touchSlop
-                                        val downTimeMs = SystemClock.uptimeMillis()
-                                        val withinGraceWindow =
-                                            (downTimeMs - currentLastControlInteractionMsState) < 250L
-                                        val initialFraction = (down.position.x / trackWidth).coerceIn(0f, 1f)
-
-                                        var hasMovedPastSlop = false
-                                        var activeFraction = initialFraction
-                                        var didActivateScrub = false
-
-                                        if (!withinGraceWindow) {
-                                            didActivateScrub = true
-                                            isDraggingSlider = true
-                                            sliderDragPosition = initialFraction
-                                            lastInteractionTick = System.currentTimeMillis()
-                                        }
-
-                                        try {
-                                            var pointerId = down.id
-                                            while (true) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == pointerId }
-                                                    ?: event.changes.firstOrNull()
-                                                    ?: break
-                                                pointerId = change.id
-                                                change.consume()
-                                                if (!change.pressed) {
-                                                    break
-                                                }
-                                                val dx = kotlin.math.abs(change.position.x - down.position.x)
-                                                if (dx >= touchSlopPx) {
-                                                    hasMovedPastSlop = true
-                                                }
-                                                if (hasMovedPastSlop || !withinGraceWindow) {
-                                                    didActivateScrub = true
-                                                    isDraggingSlider = true
-                                                    activeFraction = (change.position.x / trackWidth).coerceIn(0f, 1f)
-                                                    sliderDragPosition = activeFraction
-                                                    lastInteractionTick = System.currentTimeMillis()
-                                                }
-                                            }
-                                        } finally {
-                                            if (didActivateScrub) {
-                                                val committedFraction = activeFraction.coerceIn(0f, 1f)
-                                                val targetMs =
-                                                    (committedFraction * currentDurationMsState).toLong()
-                                                isDraggingSlider = false
-                                                lastInteractionTick = System.currentTimeMillis()
-                                                if (currentIsLiveState && committedFraction >= 0.98f) {
-                                                    NativeYouTubePlayerEngine.seekToLiveEdge()
-                                                } else {
-                                                    NativeYouTubePlayerEngine.seekToMs(targetMs)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                .testTag("native_yt_seek_slider")
-                        ) {
-                            val trackHeightPx = animatedTrackHeightDp.toPx()
-                            val thumbRadiusPx = animatedThumbDiameterDp.toPx() / 2f
-                            val centerY = size.height / 2f
-                            val trackTop = centerY - (trackHeightPx / 2f)
-                            val cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
-                            val totalWidth = size.width.coerceAtLeast(1f)
-
-                            // 1. Subtle translucent white background rail
-                            drawRoundRect(
-                                color = playerTrackInactive,
-                                topLeft = Offset(0f, trackTop),
-                                size = Size(totalWidth, trackHeightPx),
-                                cornerRadius = cornerRadius
-                            )
-
-                            // 2. Faint buffered segment slightly ahead of active progress
-                            val bufferedWidth = (totalWidth * bufferedFraction).coerceIn(0f, totalWidth)
-                            if (bufferedWidth > 0f) {
-                                drawRoundRect(
-                                    color = playerTrackBuffered,
-                                    topLeft = Offset(0f, trackTop),
-                                    size = Size(bufferedWidth, trackHeightPx),
-                                    cornerRadius = cornerRadius
-                                )
-                            }
-
-                            // 3. Vibrant active progress fill (crimson red for LIVE, emerald for VOD)
-                            val activeWidth = (totalWidth * sliderFraction).coerceIn(0f, totalWidth)
-                            if (activeWidth > 0f) {
-                                drawRoundRect(
-                                    color = playerTrackActive,
-                                    topLeft = Offset(0f, trackTop),
-                                    size = Size(activeWidth, trackHeightPx),
-                                    cornerRadius = cornerRadius
-                                )
-                            }
-
-                            // 4. Crisp circular thumb (10.dp at rest, 14.dp while actively scrubbing; hidden when DVR disabled on live stream)
-                            if (canScrubSeekbar) {
-                                val thumbCenterX = activeWidth.coerceIn(thumbRadiusPx, (totalWidth - thumbRadiusPx).coerceAtLeast(thumbRadiusPx))
-                                if (isDraggingSlider) {
-                                    drawCircle(
-                                        color = playerTrackActive.copy(alpha = 0.28f),
-                                        radius = thumbRadiusPx * 1.45f,
-                                        center = Offset(thumbCenterX, centerY)
-                                    )
-                                }
-                                drawCircle(
-                                    color = playerTrackActive,
-                                    radius = thumbRadiusPx,
-                                    center = Offset(thumbCenterX, centerY)
-                                )
-                            }
-                        }
-                    }
-                }
+                )
             }
         }
 
@@ -6026,6 +5721,426 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BravoPlayerBottomSeekbarSection(
+    isLive: Boolean,
+    isDvrEnabled: Boolean,
+    isAtLiveEdge: Boolean,
+    isMuted: Boolean,
+    isFullscreen: Boolean,
+    isDraggingSlider: Boolean,
+    lastControlInteractionMs: Long,
+    playerPillFill: Color,
+    playerPillBorder: Color,
+    playerPillActiveBlue: Color,
+    playerLiveCrimson: Color,
+    playerTrackActive: Color,
+    playerTrackBuffered: Color,
+    playerTrackInactive: Color,
+    onDraggingSliderChanged: (Boolean) -> Unit,
+    onMarkControlInteraction: () -> Unit,
+    onClearInTreeMenu: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
+    var sliderDragPosition by remember { mutableFloatStateOf(0f) }
+
+    val effectiveLiveEdgeMs = if (isLive && progressState.liveEdgeSeconds > 0.0) {
+        (progressState.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(1L)
+    } else {
+        progressState.durationMs.coerceAtLeast(1L)
+    }
+    val durationMs = if (isLive) effectiveLiveEdgeMs else progressState.durationMs.coerceAtLeast(1L)
+    val currentPosMs = if (isDraggingSlider) {
+        (sliderDragPosition * durationMs).toLong()
+    } else {
+        progressState.positionMs.coerceIn(0L, durationMs)
+    }
+    val behindLiveMs = (durationMs - currentPosMs).coerceAtLeast(0L)
+    val isEffectivelyAtLiveEdge = !isDvrEnabled || (isAtLiveEdge && !isDraggingSlider) || behindLiveMs <= 15_000L
+    val sliderFraction = if (isLive && (!isDvrEnabled || isEffectivelyAtLiveEdge)) {
+        1f
+    } else {
+        (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+    val bufferedFraction = if (isLive) {
+        1f
+    } else if (progressState.durationMs > 0L) {
+        val rawBuffered = if (progressState.bufferedMs > 0L) {
+            progressState.bufferedMs.toFloat() / progressState.durationMs.toFloat()
+        } else {
+            sliderFraction + 0.14f
+        }
+        rawBuffered.coerceIn(sliderFraction, 1f)
+    } else {
+        0f
+    }
+
+    val canScrubSeekbar = !isLive || isDvrEnabled
+    val currentDurationMsState by rememberUpdatedState(durationMs)
+    val currentCanScrubSeekbarState by rememberUpdatedState(canScrubSeekbar)
+    val currentIsLiveState by rememberUpdatedState(isLive)
+    val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
+    val currentOnDraggingSliderChanged by rememberUpdatedState(onDraggingSliderChanged)
+    val density = LocalDensity.current
+    val animatedTrackHeightDp by animateDpAsState(
+        targetValue = if (isDraggingSlider) 5.dp else 3.dp,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "precision_seekbar_track_height"
+    )
+    val animatedThumbDiameterDp by animateDpAsState(
+        targetValue = if (isDraggingSlider) 14.dp else 10.dp,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "precision_seekbar_thumb_size"
+    )
+
+    var scrubberWidthPx by remember { mutableIntStateOf(0) }
+    var previewBubbleWidthPx by remember { mutableIntStateOf(0) }
+
+    Column(modifier = modifier) {
+        // Info & Screen Row (sits ABOVE the seekbar with 12.dp clear vertical buffer)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isLive) {
+                    // Crisp tappable LIVE indicator pill (replaces raw current / duration timestamps)
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = playerPillFill,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isEffectivelyAtLiveEdge) playerLiveCrimson.copy(alpha = 0.70f) else playerPillBorder
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .clickable(enabled = !isEffectivelyAtLiveEdge) {
+                                onMarkControlInteraction()
+                                NativeYouTubePlayerEngine.seekToLiveEdge()
+                            }
+                            .testTag("native_yt_live_badge_pill")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isEffectivelyAtLiveEdge) playerLiveCrimson else Color(0xFF94A3B8)
+                                    )
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            if (isEffectivelyAtLiveEdge) {
+                                Text(
+                                    text = "LIVE",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.5.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            } else {
+                                Text(
+                                    text = "-${formatDurationMs(behindLiveMs)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = Color(0xFFCBD5E1)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = playerLiveCrimson
+                                ) {
+                                    Text(
+                                        text = "LIVE",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 9.5.sp
+                                        ),
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = playerPillFill,
+                        border = BorderStroke(1.dp, playerPillBorder)
+                    ) {
+                        Text(
+                            text = "${formatDurationMs(currentPosMs)} / ${formatDurationMs(progressState.durationMs)}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                // Compact 32.dp Mute / Audio Pill
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isMuted) playerPillActiveBlue else playerPillFill,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isMuted) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                    ),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            onMarkControlInteraction()
+                            NativeYouTubePlayerEngine.toggleMute()
+                        }
+                        .testTag("native_yt_mute_button")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isMuted) {
+                                Icons.AutoMirrored.Rounded.VolumeOff
+                            } else {
+                                Icons.AutoMirrored.Rounded.VolumeUp
+                            },
+                            contentDescription = if (isMuted) "Unmute" else "Mute",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            // Compact 32.dp Fullscreen Toggle Pill
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = playerPillFill,
+                border = BorderStroke(1.dp, playerPillBorder),
+                modifier = Modifier
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        onMarkControlInteraction()
+                        onClearInTreeMenu()
+                        NativeYouTubePlayerEngine.setFullscreen(!isFullscreen)
+                    }
+                    .testTag("native_yt_fullscreen_button")
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isFullscreen) {
+                            Icons.Rounded.FullscreenExit
+                        } else {
+                            Icons.Rounded.Fullscreen
+                        },
+                        contentDescription = if (isFullscreen) "Exit Fullscreen" else "Enter Fullscreen",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+
+        // 12.dp clear vertical buffer separating Info & Screen Row from the Precision Seekbar
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Bounded 24.dp Custom Precision Seekbar pinned at the very bottom edge
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(24.dp)
+                .onSizeChanged { scrubberWidthPx = it.width }
+        ) {
+            // Floating Scrub Preview Bubble directly above the thumb while actively scrubbing
+            if (isDraggingSlider && scrubberWidthPx > 0) {
+                val thumbX = sliderFraction * scrubberWidthPx.toFloat()
+                val maxBubbleX = (scrubberWidthPx - previewBubbleWidthPx).coerceAtLeast(0)
+                val clampedBubbleX = (thumbX - (previewBubbleWidthPx / 2f))
+                    .toInt()
+                    .coerceIn(0, maxBubbleX)
+                val bubbleOffsetY = -with(density) { 28.dp.roundToPx() }
+                val previewText = if (isLive) {
+                    if (behindLiveMs <= 15_000L) "LIVE" else "-${formatDurationMs(behindLiveMs)}"
+                } else {
+                    formatDurationMs(currentPosMs)
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(7.dp),
+                    color = Color(0xF211161F),
+                    border = BorderStroke(1.dp, playerTrackActive.copy(alpha = 0.75f)),
+                    modifier = Modifier
+                        .onSizeChanged { previewBubbleWidthPx = it.width }
+                        .offset { IntOffset(x = clampedBubbleX, y = bubbleOffsetY) }
+                        .testTag("native_yt_scrub_preview_bubble")
+                ) {
+                    Text(
+                        text = previewText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!currentCanScrubSeekbarState) {
+                                return@awaitEachGesture
+                            }
+                            down.consume()
+                            val trackWidth = size.width.toFloat().coerceAtLeast(1f)
+                            val touchSlopPx = viewConfiguration.touchSlop
+                            val downTimeMs = SystemClock.uptimeMillis()
+                            val withinGraceWindow =
+                                (downTimeMs - currentLastControlInteractionMsState) < 250L
+                            val initialFraction = (down.position.x / trackWidth).coerceIn(0f, 1f)
+
+                            var hasMovedPastSlop = false
+                            var activeFraction = initialFraction
+                            var didActivateScrub = false
+
+                            if (!withinGraceWindow) {
+                                didActivateScrub = true
+                                sliderDragPosition = initialFraction
+                                currentOnDraggingSliderChanged(true)
+                            }
+
+                            try {
+                                var pointerId = down.id
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                        ?: event.changes.firstOrNull()
+                                        ?: break
+                                    pointerId = change.id
+                                    change.consume()
+                                    if (!change.pressed) {
+                                        break
+                                    }
+                                    val dx = kotlin.math.abs(change.position.x - down.position.x)
+                                    if (dx >= touchSlopPx) {
+                                        hasMovedPastSlop = true
+                                    }
+                                    if (hasMovedPastSlop || !withinGraceWindow) {
+                                        if (!didActivateScrub) {
+                                            didActivateScrub = true
+                                            currentOnDraggingSliderChanged(true)
+                                        }
+                                        activeFraction = (change.position.x / trackWidth).coerceIn(0f, 1f)
+                                        sliderDragPosition = activeFraction
+                                    }
+                                }
+                            } finally {
+                                if (didActivateScrub) {
+                                    val committedFraction = activeFraction.coerceIn(0f, 1f)
+                                    val targetMs =
+                                        (committedFraction * currentDurationMsState).toLong()
+                                    currentOnDraggingSliderChanged(false)
+                                    if (currentIsLiveState && committedFraction >= 0.98f) {
+                                        NativeYouTubePlayerEngine.seekToLiveEdge()
+                                    } else {
+                                        NativeYouTubePlayerEngine.seekToMs(targetMs)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .testTag("native_yt_seek_slider")
+            ) {
+                val trackHeightPx = animatedTrackHeightDp.toPx()
+                val thumbRadiusPx = animatedThumbDiameterDp.toPx() / 2f
+                val centerY = size.height / 2f
+                val trackTop = centerY - (trackHeightPx / 2f)
+                val cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
+                val totalWidth = size.width.coerceAtLeast(1f)
+
+                // 1. Subtle translucent white background rail
+                drawRoundRect(
+                    color = playerTrackInactive,
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(totalWidth, trackHeightPx),
+                    cornerRadius = cornerRadius
+                )
+
+                // 2. Faint buffered segment slightly ahead of active progress
+                val bufferedWidth = (totalWidth * bufferedFraction).coerceIn(0f, totalWidth)
+                if (bufferedWidth > 0f) {
+                    drawRoundRect(
+                        color = playerTrackBuffered,
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(bufferedWidth, trackHeightPx),
+                        cornerRadius = cornerRadius
+                    )
+                }
+
+                // 3. Vibrant active progress fill (crimson red for LIVE, emerald for VOD)
+                val activeWidth = (totalWidth * sliderFraction).coerceIn(0f, totalWidth)
+                if (activeWidth > 0f) {
+                    drawRoundRect(
+                        color = playerTrackActive,
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(activeWidth, trackHeightPx),
+                        cornerRadius = cornerRadius
+                    )
+                }
+
+                // 4. Crisp circular thumb (10.dp at rest, 14.dp while actively scrubbing; hidden when DVR disabled on live stream)
+                if (canScrubSeekbar) {
+                    val thumbCenterX = activeWidth.coerceIn(
+                        thumbRadiusPx,
+                        (totalWidth - thumbRadiusPx).coerceAtLeast(thumbRadiusPx)
+                    )
+                    if (isDraggingSlider) {
+                        drawCircle(
+                            color = playerTrackActive.copy(alpha = 0.28f),
+                            radius = thumbRadiusPx * 1.45f,
+                            center = Offset(thumbCenterX, centerY)
+                        )
+                    }
+                    drawCircle(
+                        color = playerTrackActive,
+                        radius = thumbRadiusPx,
+                        center = Offset(thumbCenterX, centerY)
+                    )
                 }
             }
         }

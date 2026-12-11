@@ -1,6 +1,7 @@
 package com.example.browser
 
 import android.webkit.CookieManager
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -110,6 +111,7 @@ enum class VideoFeedCategory(
     }
 }
 
+@Immutable
 data class VideoFeedItem(
     val videoId: String,
     val title: String,
@@ -124,6 +126,7 @@ data class VideoFeedItem(
 
 typealias VideoItem = VideoFeedItem
 
+@Immutable
 data class VideoFeedPage(
     val items: List<VideoFeedItem>,
     val continuationToken: String? = null
@@ -135,6 +138,7 @@ enum class VideoLikeStatus {
     INDIFFERENT
 }
 
+@Immutable
 data class SubscribedChannel(
     val channelId: String,
     val title: String,
@@ -148,6 +152,7 @@ enum class CommentSortOrder(val label: String) {
     NEWEST("Newest")
 }
 
+@Immutable
 data class YouTubeCommentItem(
     val commentId: String,
     val authorName: String,
@@ -163,6 +168,9 @@ data class YouTubeCommentItem(
     val hasCreatorHeart: Boolean = false
 )
 
+typealias CommentItem = YouTubeCommentItem
+
+@Immutable
 data class VideoCommentsPage(
     val comments: List<YouTubeCommentItem>,
     val nextContinuationToken: String? = null,
@@ -176,6 +184,7 @@ data class VideoCommentsPage(
     val videoLikeStatus: VideoLikeStatus = VideoLikeStatus.INDIFFERENT
 )
 
+@Immutable
 data class VideoCommentRepliesPage(
     val replies: List<YouTubeCommentItem>,
     val nextContinuationToken: String? = null
@@ -945,6 +954,7 @@ object YouTubeFeedRepository {
             executeNextRequest(cleanId)
         }.getOrDefault(emptyList())
             .filter { it.videoId != cleanId }
+            .distinctBy { it.videoId }
 
         if (fromNext.size >= 3) {
             relatedCache[cleanId] = fromNext
