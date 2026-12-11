@@ -416,3 +416,87 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Broadcast Instant FCM Update Notification
+        if: success()
+        env:
+          FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FCM_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "FCM_SERVICE_ACCOUNT_JSON secret is not configured; skipping instant FCM update broadcast."
+            exit 0
+          fi
+
+          python3 -m pip install --quiet google-auth requests
+
+          python3 - <<'EOF'
+          import json
+          import os
+          import sys
+          import requests
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import Request
+
+          raw_sa = os.environ.get("FCM_SERVICE_ACCOUNT_JSON", "").strip()
+          if not raw_sa:
+              print("FCM_SERVICE_ACCOUNT_JSON is empty; skipping broadcast.")
+              sys.exit(0)
+
+          sa_info = json.loads(raw_sa)
+          project_id = sa_info.get("project_id", "").strip()
+          if not project_id:
+              raise SystemExit("ERROR: project_id missing from FCM_SERVICE_ACCOUNT_JSON")
+
+          meta_path = "exported_apk/apk-version.json"
+          if not os.path.isfile(meta_path):
+              raise SystemExit(f"ERROR: Missing {meta_path}")
+
+          with open(meta_path, "r", encoding="utf-8") as f:
+              meta = json.load(f)
+
+          version_code = str(meta.get("versionCode", "")).strip()
+          version_name = str(meta.get("versionName", "")).strip()
+          changelog_items = meta.get("changelog") or []
+          if isinstance(changelog_items, list) and len(changelog_items) > 0:
+              first_changelog = str(changelog_items[0]).strip()
+          else:
+              first_changelog = f"VidTube v{version_name} is now available."
+
+          credentials = service_account.Credentials.from_service_account_info(
+              sa_info,
+              scopes=["https://www.googleapis.com/auth/firebase.messaging"],
+          )
+          credentials.refresh(Request())
+          access_token = credentials.token
+
+          url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+          payload = {
+              "message": {
+                  "topic": "vidtube_updates",
+                  "data": {
+                      "versionCode": version_code,
+                      "versionName": version_name,
+                      "changelog": first_changelog,
+                  },
+                  "android": {
+                      "priority": "high",
+                  },
+              }
+          }
+
+          resp = requests.post(
+              url,
+              headers={
+                  "Authorization": f"Bearer {access_token}",
+                  "Content-Type": "application/json; charset=UTF-8",
+              },
+              json=payload,
+              timeout=30,
+          )
+          if resp.status_code != 200:
+              raise SystemExit(f"ERROR: FCM broadcast failed with HTTP {resp.status_code}: {resp.text}")
+
+          print(f"Sent FCM update broadcast to topic 'vidtube_updates' for VidTube v{version_name} (Build {version_code}).")
+          EOF
+

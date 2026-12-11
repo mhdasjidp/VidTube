@@ -1,1 +1,1 @@
-- Added actual video and song duration badges to thumbnails across Home, Music, Search, Subscriptions, and Up Next
+- Added instant push notifications via Firebase Cloud Messaging so you are alerted the moment a new VidTube update goes live

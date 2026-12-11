@@ -73,6 +73,8 @@ import com.example.ui.theme.BravoTheme
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
+import com.example.update.UpdateChecker
+import com.example.update.VidTubeMessagingService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -125,6 +127,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureVidTubeCoilImageLoader(applicationContext)
+        VidTubeMessagingService.syncTopicSubscriptionOnStartup(applicationContext)
+        handleUpdateNotificationIntent(intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -298,6 +302,19 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateNotificationIntent(intent)
+    }
+
+    private fun handleUpdateNotificationIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(VidTubeMessagingService.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+            intent.removeExtra(VidTubeMessagingService.EXTRA_OPEN_UPDATE_DIALOG)
+            UpdateChecker.openUpdatePopup()
         }
     }
 

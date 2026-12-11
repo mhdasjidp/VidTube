@@ -1,8 +1,8 @@
 {
-  "versionCode": 130,
-  "versionName": "1.0.130",
-  "publishedAt": "2026-12-11T07:56:42Z",
+  "versionCode": 132,
+  "versionName": "1.0.132",
+  "publishedAt": "2026-12-11T08:37:34Z",
   "changelog": [
-    "Added actual video and song duration badges to thumbnails across Home, Music, Search, Subscriptions, and Up Next"
+    "Added instant push notifications via Firebase Cloud Messaging so you are alerted the moment a new VidTube update goes live"
   ]
 }

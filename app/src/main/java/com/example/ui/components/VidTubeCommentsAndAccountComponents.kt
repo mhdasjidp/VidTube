@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
@@ -144,6 +145,7 @@ import com.example.browser.YouTubeAuthState
 import com.example.browser.YouTubeCommentItem
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
+import com.example.update.VidTubeMessagingService
 
 @Immutable
 data class CommentRepliesUiState(
@@ -345,6 +347,9 @@ fun VidTubeOptionalAccountCardOverlay(
 
     var isBatteryUnrestricted by remember(context) {
         mutableStateOf(checkIsBatteryUnrestricted(context))
+    }
+    var instantUpdateAlertsEnabled by remember(context) {
+        mutableStateOf(VidTubeMessagingService.isInstantUpdateAlertsEnabled(context))
     }
 
     DisposableEffect(lifecycleOwner, context) {
@@ -803,6 +808,83 @@ fun VidTubeOptionalAccountCardOverlay(
                                 checkedTrackColor = ShieldEmerald
                             ),
                             modifier = Modifier.testTag("vidtube_smooth_audio_fade_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Instant Update Alerts (FCM topic subscription) toggle inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (instantUpdateAlertsEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            val nextEnabled = !instantUpdateAlertsEnabled
+                            instantUpdateAlertsEnabled = nextEnabled
+                            VidTubeMessagingService.setInstantUpdateAlertsEnabled(context, nextEnabled)
+                        }
+                        .testTag("vidtube_instant_update_alerts_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = if (instantUpdateAlertsEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Instant Update Alerts",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Get notified immediately when a new VidTube build is live",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = instantUpdateAlertsEnabled,
+                            onCheckedChange = { enabled ->
+                                instantUpdateAlertsEnabled = enabled
+                                VidTubeMessagingService.setInstantUpdateAlertsEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_instant_update_alerts_switch")
                         )
                     }
                 }
