@@ -548,6 +548,11 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
+    }
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration
@@ -559,6 +564,7 @@ class MainActivity : FragmentActivity() {
             wasInPipModeBeforeStop = true
             registerPipActionsReceiver()
             syncPipParams()
+            NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
             NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         } else {
             unregisterPipActionsReceiver()
@@ -582,12 +588,16 @@ class MainActivity : FragmentActivity() {
             _isInPictureInPictureModeFlow.value = false
         }
         syncPipParams()
+        NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
         NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
     }
 
     override fun onStop() {
         super.onStop()
         val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!currentlyInPip && !isChangingConfigurations) {
+            NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = true)
+        }
         if (wasInPipModeBeforeStop && !currentlyInPip) {
             wasInPipModeBeforeStop = false
             unregisterPipActionsReceiver()

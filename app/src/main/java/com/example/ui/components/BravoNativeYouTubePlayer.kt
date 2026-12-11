@@ -230,6 +230,9 @@ data class NativePlayerUiState(
     val activeCaptionLanguageCode: String? = null,
     val maxAudioQualityEnabled: Boolean = true,
     val audioFadeEnabled: Boolean = true,
+    val backgroundDataSaverEnabled: Boolean = true,
+    val isBackgroundDataSaverActive: Boolean = false,
+    val isMusicSessionActive: Boolean = false,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
     val isDirectWatchFallbackMode: Boolean = false,
     val isLive: Boolean = false,
@@ -253,6 +256,7 @@ object NativeYouTubePlayerEngine {
     private const val KEY_CAPTIONS_ENABLED = "captions_enabled_default_off"
     private const val KEY_MAX_AUDIO_QUALITY = "max_audio_quality_lock_enabled"
     private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
+    private const val KEY_BACKGROUND_DATA_SAVER_ENABLED = "background_data_saver_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
     private const val BUFFERING_DEBOUNCE_MS = 300L
@@ -268,6 +272,11 @@ object NativeYouTubePlayerEngine {
     private var currentLoadedVideoId: String = ""
     private var lastCoolEcoMode: Boolean = true
     private var isHostInBackground: Boolean = false
+    private var isTrueBackgroundForDataSaver: Boolean = false
+    private var isDataSaverStepDownActive: Boolean = false
+    private var savedForegroundMode: String? = null
+    private var savedForegroundQuality: String? = null
+    private var savedForegroundOption: YouTubeQualityOption? = null
     private var wasPlayingBeforePendingSwitch: Boolean = false
     private var pendingDirectSwitchRunnable: Runnable? = null
     private var activeSessionIsMusic: Boolean = false
@@ -405,6 +414,7 @@ object NativeYouTubePlayerEngine {
         lastNonAudioQuality = restoredQuality
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
         val savedAudioFade = sp.getBoolean(KEY_AUDIO_FADE_ENABLED, true)
+        val savedBackgroundDataSaver = sp.getBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = restoredQuality,
@@ -414,6 +424,7 @@ object NativeYouTubePlayerEngine {
             activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = savedMaxAudio,
             audioFadeEnabled = savedAudioFade,
+            backgroundDataSaverEnabled = savedBackgroundDataSaver,
             activeAudioTierBadge = initialAudioBadge
         )
     }
@@ -2549,6 +2560,7 @@ object NativeYouTubePlayerEngine {
 
         @JavascriptInterface
         fun getPreferredYtQuality(): String {
+            if (isDataSaverStepDownActive) return "tiny"
             return mapOptionToYtQuality(_state.value.selectedQuality)
         }
 
@@ -2663,6 +2675,7 @@ object NativeYouTubePlayerEngine {
                     _state.value = nextState
                 }
                 if (liveChanged && effectiveIsLive) {
+                    reconcileBackgroundDataSaver()
                     syncForegroundService(isPlaying = _state.value.isPlaying)
                 }
             }
@@ -2965,6 +2978,10 @@ object NativeYouTubePlayerEngine {
             mainHandler.post {
                 val current = _state.value
                 val normalized = qualityLabel.trim()
+                if (isDataSaverStepDownActive) {
+                    // Never overwrite the user's foreground quality badge (e.g. Auto / 720p) with 144p during data saver
+                    return@post
+                }
                 if (!current.isAudioOnlyMode && normalized.isNotBlank()) {
                     val isGenericAuto = normalized.equals("Auto", ignoreCase = true) ||
                         normalized.equals("default", ignoreCase = true) ||
@@ -3416,7 +3433,8 @@ object NativeYouTubePlayerEngine {
         val userMutedForVideo = if (isSameVideo) _state.value.isMuted else false
 
         if (isSameVideo) {
-            _state.value = _state.value.copy(
+            activeSessionIsMusic = isMusicSession
+            val nextSameState = _state.value.copy(
                 activeTabId = tabId,
                 videoId = stream.videoId,
                 isExtracting = false,
@@ -3424,12 +3442,35 @@ object NativeYouTubePlayerEngine {
                 selectedQuality = desiredQuality,
                 resolvedQualityBadge = qualityBadge,
                 isAudioOnlyMode = isAudioOnly,
+                isMusicSessionActive = isMusicSession,
                 isMuted = userMutedForVideo,
                 hasFatalPlaybackError = false,
                 isLive = isLiveStream || _state.value.isLive,
                 isInTreeMenuOpen = false
             )
-            val targetYtLevel = mapOptionToYtQuality(desiredQuality)
+            _state.value = nextSameState
+            val activateDataSaverNow = shouldActivateBackgroundDataSaver(nextSameState)
+            val targetYtLevel = if (activateDataSaverNow) {
+                if (!isDataSaverStepDownActive) {
+                    savedForegroundOption = desiredQuality
+                    savedForegroundMode = if (desiredQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
+                    savedForegroundQuality = mapOptionToYtQuality(desiredQuality)
+                }
+                isDataSaverStepDownActive = true
+                if (!nextSameState.isBackgroundDataSaverActive) {
+                    _state.value = nextSameState.copy(isBackgroundDataSaverActive = true)
+                }
+                "tiny"
+            } else {
+                isDataSaverStepDownActive = false
+                savedForegroundMode = null
+                savedForegroundQuality = null
+                savedForegroundOption = null
+                if (nextSameState.isBackgroundDataSaverActive) {
+                    _state.value = nextSameState.copy(isBackgroundDataSaverActive = false)
+                }
+                mapOptionToYtQuality(desiredQuality)
+            }
             val quotedYtQuality = JSONObject.quote(targetYtLevel)
             val captionsEnabled = _state.value.captionsEnabled
             val activeLangJs = _state.value.activeCaptionLanguageCode?.let { JSONObject.quote(it) } ?: "null"
@@ -3443,7 +3484,7 @@ object NativeYouTubePlayerEngine {
                     window.__bravoUserPaused = false;
                     window.__bravoInternalAllowPause = false;
                     if (window.bravoSetQuality) {
-                        window.bravoSetQuality($quotedYtQuality);
+                        window.bravoSetQuality($quotedYtQuality, $activateDataSaverNow);
                     }
                     if (window.bravoSetMuted) {
                         window.bravoSetMuted($userMutedForVideo);
@@ -3497,6 +3538,7 @@ object NativeYouTubePlayerEngine {
             resolvedQualityBadge = qualityBadge,
             availableYtQualityLevels = emptyList(),
             isAudioOnlyMode = isAudioOnly,
+            isMusicSessionActive = isMusicSession,
             isMuted = false,
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
@@ -3554,7 +3596,28 @@ object NativeYouTubePlayerEngine {
 
         currentLoadedVideoId = stream.videoId
         val safeVidJs = JSONObject.quote(stream.videoId)
-        val targetYtLevel = mapOptionToYtQuality(current.selectedQuality)
+        val activateDataSaverForLoad = shouldActivateBackgroundDataSaver(current)
+        val targetYtLevel = if (activateDataSaverForLoad) {
+            if (!isDataSaverStepDownActive) {
+                savedForegroundOption = current.selectedQuality
+                savedForegroundMode = if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
+                savedForegroundQuality = mapOptionToYtQuality(current.selectedQuality)
+            }
+            isDataSaverStepDownActive = true
+            if (!current.isBackgroundDataSaverActive) {
+                _state.value = _state.value.copy(isBackgroundDataSaverActive = true)
+            }
+            "tiny"
+        } else {
+            isDataSaverStepDownActive = false
+            savedForegroundMode = null
+            savedForegroundQuality = null
+            savedForegroundOption = null
+            if (current.isBackgroundDataSaverActive) {
+                _state.value = _state.value.copy(isBackgroundDataSaverActive = false)
+            }
+            mapOptionToYtQuality(current.selectedQuality)
+        }
         val quotedYtQuality = JSONObject.quote(targetYtLevel)
         val captionsEnabled = current.captionsEnabled
         val maxAudioEnabled = current.maxAudioQualityEnabled
@@ -5386,6 +5449,12 @@ object NativeYouTubePlayerEngine {
             prefs?.edit()?.putString(KEY_PREFERRED_QUALITY, option.name)?.apply()
         }
 
+        // Respect explicit user quality selection without letting a prior data-saver snapshot overwrite it
+        isDataSaverStepDownActive = false
+        savedForegroundMode = null
+        savedForegroundQuality = null
+        savedForegroundOption = null
+
         val webView = playerWebView
         val wasUserPaused = webView?.userExplicitlyPaused == true
         if (!wasUserPaused) {
@@ -5402,6 +5471,7 @@ object NativeYouTubePlayerEngine {
         _state.value = current.copy(
             selectedQuality = option,
             isAudioOnlyMode = isAudioOnly,
+            isBackgroundDataSaverActive = false,
             resolvedQualityBadge = qualityBadge,
             isPlaying = if (!wasUserPaused) true else current.isPlaying
         )
@@ -5573,6 +5643,245 @@ object NativeYouTubePlayerEngine {
     fun toggleAudioFade(context: Context) {
         ensurePrefsLoaded(context)
         setAudioFadeEnabled(context, !_state.value.audioFadeEnabled)
+    }
+
+    /**
+     * Immediately updates and persists the Background Data Saver (144p) preference
+     * (`background_data_saver_enabled`) and reconciles active playback without audio glitches.
+     */
+    fun setBackgroundDataSaverEnabled(context: Context, enabled: Boolean) {
+        ensurePrefsLoaded(context)
+        prefs?.edit()?.putBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, enabled)?.apply()
+        val current = _state.value
+        if (current.backgroundDataSaverEnabled != enabled) {
+            _state.value = current.copy(backgroundDataSaverEnabled = enabled)
+        }
+        reconcileBackgroundDataSaver()
+    }
+
+    /**
+     * Called by [com.example.MainActivity] on true background (`onStop()` when not in PiP and
+     * not changing configurations) and foreground return (`onStart()` / `onResume()` / PiP).
+     * Never triggers 144p step-down while watching in Picture-in-Picture mode.
+     */
+    fun notifyTrueBackgroundStateChanged(inTrueBackground: Boolean) {
+        if (isTrueBackgroundForDataSaver == inTrueBackground) return
+        isTrueBackgroundForDataSaver = inTrueBackground
+        reconcileBackgroundDataSaver()
+    }
+
+    private fun shouldActivateBackgroundDataSaver(
+        stateSnapshot: NativePlayerUiState = _state.value
+    ): Boolean {
+        if (!stateSnapshot.backgroundDataSaverEnabled) return false
+        val stream = stateSnapshot.stream ?: return false
+        if (stateSnapshot.isLive || stream.isLive) return false
+        if (stateSnapshot.isAudioOnlyMode) return false
+        return isTrueBackgroundForDataSaver || activeSessionIsMusic
+    }
+
+    private fun computeForegroundQualityBadge(stateSnapshot: NativePlayerUiState): String {
+        return when {
+            stateSnapshot.isAudioOnlyMode -> "Audio"
+            stateSnapshot.selectedQuality == YouTubeQualityOption.MAX_AVAILABLE -> {
+                val highest = YouTubeQualityOption.resolveHighestReportedOption(stateSnapshot.availableYtQualityLevels)
+                if (highest != null) "Max (${highest.shortBadge})" else "Max"
+            }
+            stateSnapshot.selectedQuality == YouTubeQualityOption.AUTO -> {
+                if (stateSnapshot.resolvedQualityBadge.startsWith("Auto") &&
+                    !stateSnapshot.resolvedQualityBadge.contains("144p")
+                ) {
+                    stateSnapshot.resolvedQualityBadge
+                } else {
+                    "Auto"
+                }
+            }
+            else -> stateSnapshot.selectedQuality.shortBadge
+        }
+    }
+
+    private fun reconcileBackgroundDataSaver() {
+        val current = _state.value
+        if (current.stream == null) {
+            if (isDataSaverStepDownActive || current.isBackgroundDataSaverActive) {
+                isDataSaverStepDownActive = false
+                savedForegroundMode = null
+                savedForegroundQuality = null
+                savedForegroundOption = null
+                if (current.isBackgroundDataSaverActive) {
+                    _state.value = current.copy(isBackgroundDataSaverActive = false)
+                }
+            }
+            return
+        }
+
+        val shouldStepDown = shouldActivateBackgroundDataSaver(current)
+        if (shouldStepDown) {
+            if (!isDataSaverStepDownActive) {
+                savedForegroundOption = current.selectedQuality
+                savedForegroundMode = if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
+                savedForegroundQuality = mapOptionToYtQuality(current.selectedQuality)
+                isDataSaverStepDownActive = true
+                if (!current.isBackgroundDataSaverActive) {
+                    _state.value = current.copy(isBackgroundDataSaverActive = true)
+                }
+                applySilentDataSaverStepDownInWebView()
+            } else if (!current.isBackgroundDataSaverActive) {
+                _state.value = current.copy(isBackgroundDataSaverActive = true)
+            }
+        } else if (isDataSaverStepDownActive || current.isBackgroundDataSaverActive) {
+            val restoreMode = savedForegroundMode
+                ?: if (current.selectedQuality == YouTubeQualityOption.AUTO) "auto" else "manual"
+            val restoreQuality = savedForegroundQuality
+                ?: mapOptionToYtQuality(savedForegroundOption ?: current.selectedQuality)
+            isDataSaverStepDownActive = false
+            savedForegroundMode = null
+            savedForegroundQuality = null
+            savedForegroundOption = null
+            _state.value = current.copy(
+                isBackgroundDataSaverActive = false,
+                resolvedQualityBadge = computeForegroundQualityBadge(current)
+            )
+            restoreForegroundQualityInWebView(restoreMode, restoreQuality)
+        }
+    }
+
+    /**
+     * Silently steps video quality down to `144p` (`tiny`) in both embed IFrame and `#movie_player`
+     * kiosk modes WITHOUT calling `seekTo(...)`, without clobbering user pause state, and without
+     * touching Max Audio Quality or overwriting the user's saved foreground preference.
+     */
+    private fun applySilentDataSaverStepDownInWebView() {
+        val webView = playerWebView ?: return
+        if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
+        if (currentLoadedVideoId.isBlank()) return
+        webView.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    window.__bravoQualityMode = 'manual';
+                    window.__vidtubePreferredQuality = 'tiny';
+                    window.__bravoPreferredQuality = 'tiny';
+                    window.__vidtubeTargetQuality = 'tiny';
+                    window.__bravoAutoRangeUnlockedForVid = '';
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({
+                            __vidtubeApplyQualityLock: true,
+                            level: 'tiny',
+                            allowSeekFlush: false,
+                            resetEnforceCount: false
+                        });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                            }
+                        }
+                    } catch (_) {}
+                    var p = window.bravoPlayer || document.getElementById('movie_player');
+                    if (p) {
+                        if (typeof p.setPlaybackQualityRange === 'function') {
+                            p.setPlaybackQualityRange('tiny', 'tiny');
+                        }
+                        if (typeof p.setPlaybackQuality === 'function') {
+                            p.setPlaybackQuality('tiny');
+                        }
+                    }
+                } catch (_) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    /**
+     * Restores the snapshotted foreground quality (`auto` full range unlock or `manual` target)
+     * in both embed IFrame and `#movie_player` kiosk modes without clobbering user pause state.
+     */
+    private fun restoreForegroundQualityInWebView(restoreMode: String?, restoreQuality: String) {
+        val webView = playerWebView ?: return
+        if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
+        if (currentLoadedVideoId.isBlank()) return
+        val isAuto = restoreMode == "auto" ||
+            restoreQuality.equals("default", ignoreCase = true) ||
+            restoreQuality.equals("auto", ignoreCase = true)
+        val targetLevel = if (isAuto) "default" else restoreQuality
+        val quotedTarget = JSONObject.quote(targetLevel)
+        webView.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    var isAuto = $isAuto;
+                    var targetQ = $quotedTarget;
+                    window.__bravoQualityMode = isAuto ? 'auto' : 'manual';
+                    window.__vidtubePreferredQuality = targetQ;
+                    window.__bravoPreferredQuality = targetQ;
+                    window.__vidtubeTargetQuality = targetQ;
+                    if (typeof window.__vidtubeSyncYtPlayerQualityStorage === 'function') {
+                        try { window.__vidtubeSyncYtPlayerQualityStorage(targetQ); } catch (_) {}
+                    }
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({
+                            __vidtubeApplyQualityLock: true,
+                            level: targetQ,
+                            allowSeekFlush: false,
+                            resetEnforceCount: true
+                        });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                            }
+                        }
+                    } catch (_) {}
+                    var p = window.bravoPlayer || document.getElementById('movie_player');
+                    if (!p) return;
+                    var avail = [];
+                    try {
+                        if (typeof p.getAvailableQualityLevels === 'function') {
+                            var raw = p.getAvailableQualityLevels();
+                            if (Array.isArray(raw)) {
+                                for (var i = 0; i < raw.length; i++) {
+                                    var lv = String(raw[i] || '').trim();
+                                    if (lv && lv !== 'auto' && lv !== 'default' && avail.indexOf(lv) === -1) {
+                                        avail.push(lv);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    var lowest = avail.length > 0 ? avail[avail.length - 1] : 'tiny';
+                    var highest = avail.length > 0 ? avail[0] : 'highres';
+                    if (isAuto) {
+                        window.__bravoAutoRangeUnlockedForVid = String(window.__bravoCurrentVideoId || '');
+                        if (typeof p.setPlaybackQualityRange === 'function') {
+                            p.setPlaybackQualityRange(lowest, highest);
+                        }
+                        if (typeof p.setPlaybackQuality === 'function') {
+                            p.setPlaybackQuality('default');
+                        }
+                    } else {
+                        window.__bravoAutoRangeUnlockedForVid = '';
+                        var resolved = targetQ;
+                        if (targetQ === 'max_available') {
+                            resolved = highest;
+                        } else if (typeof resolveEffectiveYtQualityLevel === 'function') {
+                            resolved = resolveEffectiveYtQualityLevel(p, targetQ);
+                        } else if (typeof resolveDirectWatchQualityLevel === 'function') {
+                            resolved = resolveDirectWatchQualityLevel(avail, targetQ);
+                        }
+                        if (typeof p.setPlaybackQualityRange === 'function') {
+                            p.setPlaybackQualityRange(resolved, resolved);
+                        }
+                        if (typeof p.setPlaybackQuality === 'function') {
+                            p.setPlaybackQuality(resolved);
+                        }
+                    }
+                } catch (_) {}
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 
     fun cycleOrSelectPlaybackSpeed(speed: Float? = null) {
@@ -5840,6 +6149,10 @@ object NativeYouTubePlayerEngine {
         pendingStartSecondsForRequest = 0
         pendingKioskSeekSeconds = 0
         activeSessionIsMusic = false
+        isDataSaverStepDownActive = false
+        savedForegroundMode = null
+        savedForegroundQuality = null
+        savedForegroundOption = null
         lastProgressSaveAtMs = 0L
         lastSavedVideoId = ""
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
@@ -5893,6 +6206,9 @@ object NativeYouTubePlayerEngine {
             activeCaptionLanguageCode = null,
             maxAudioQualityEnabled = current.maxAudioQualityEnabled,
             audioFadeEnabled = current.audioFadeEnabled,
+            backgroundDataSaverEnabled = current.backgroundDataSaverEnabled,
+            isBackgroundDataSaverActive = false,
+            isMusicSessionActive = false,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
         )
         appContext?.let { MediaPlaybackService.stop(it) }
@@ -6530,7 +6846,11 @@ fun BravoNativeYouTubePlayer(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = playerState.resolvedQualityBadge,
+                                    text = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
+                                        "144p (Data Saver)"
+                                    } else {
+                                        playerState.resolvedQualityBadge
+                                    },
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         fontWeight = FontWeight.SemiBold,

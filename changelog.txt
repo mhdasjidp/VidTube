@@ -1,1 +1,1 @@
-- Added local Resume Playback so partially watched videos pick up right where you left off, with a watched progress bar on thumbnails
+- Added Background Data Saver (144p) toggle to cut data usage in background and Music mode while preserving full audio quality

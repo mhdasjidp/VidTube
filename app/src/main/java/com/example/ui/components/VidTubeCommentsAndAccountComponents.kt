@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DataSaverOn
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
@@ -1041,6 +1042,83 @@ fun VidTubeOptionalAccountCardOverlay(
                                 checkedTrackColor = ShieldEmerald
                             ),
                             modifier = Modifier.testTag("vidtube_resume_playback_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Background Data Saver (144p) toggle inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (playerUiState.backgroundDataSaverEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            NativeYouTubePlayerEngine.setBackgroundDataSaverEnabled(
+                                context,
+                                !playerUiState.backgroundDataSaverEnabled
+                            )
+                        }
+                        .testTag("vidtube_background_data_saver_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DataSaverOn,
+                                contentDescription = null,
+                                tint = if (playerUiState.backgroundDataSaverEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Background Data Saver (144p)",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Drop video to 144p in background and Music mode while keeping full audio quality",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = playerUiState.backgroundDataSaverEnabled,
+                            onCheckedChange = { enabled ->
+                                NativeYouTubePlayerEngine.setBackgroundDataSaverEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_background_data_saver_switch")
                         )
                     }
                 }
