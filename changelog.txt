@@ -1,1 +1,1 @@
-- Fixed a ~0.5s audio stutter when reopening VidTube while background playback is active
+- Fixed random black screen issues where video audio played without rendering frames by adding a decoder watchdog and curtain/Data Saver guards
