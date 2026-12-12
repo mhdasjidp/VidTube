@@ -86,6 +86,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -178,6 +180,8 @@ import coil.size.Precision
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.browser.CommentSortOrder
+import com.example.browser.LocalPlaylist
+import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoFeedCategory
@@ -193,7 +197,10 @@ import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.ui.components.BravoNativeYouTubePlayer
 import com.example.ui.components.CommentRepliesUiState
+import com.example.ui.components.GuestWatchLaterNoticeView
+import com.example.ui.components.MyPlaylistsSectionView
 import com.example.ui.components.NativeYouTubePlayerEngine
+import com.example.ui.components.SaveToPlaylistOverlay
 import com.example.ui.components.VidTubeAllSubscribedChannelsOverlay
 import com.example.ui.components.VidTubeCommentsPreviewCard
 import com.example.ui.components.VidTubeInTreeCommentsPanel
@@ -203,6 +210,8 @@ import com.example.ui.components.VidTubeOptionalGoogleSignInOverlay
 import com.example.ui.components.VidTubeSubscribedChannelsStrip
 import com.example.ui.components.VidTubeTopBarAccountButton
 import com.example.ui.components.VideoCommentsUiState
+import com.example.ui.components.WatchLaterSegmentedHeader
+import com.example.ui.components.WatchLaterSubTab
 import com.example.ui.theme.GlassBorderSubtle
 import com.example.ui.theme.GlassPillBg
 import com.example.ui.theme.IceCyan
@@ -293,6 +302,7 @@ fun VideosHubScreen(
     val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
     val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
     val watchedProgressMap by WatchProgressStore.progressFractions.collectAsStateWithLifecycle()
+    val localPlaylists by LocalPlaylistStore.playlists.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
     val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
@@ -304,6 +314,9 @@ fun VideosHubScreen(
     }
 
     var selectedCategory by remember { mutableStateOf(VideoFeedCategory.ALL) }
+    var watchLaterSubTab by remember { mutableStateOf(WatchLaterSubTab.WATCH_LATER) }
+    var selectedLocalPlaylistId by remember { mutableStateOf<String?>(null) }
+    var saveToPlaylistTarget by remember { mutableStateOf<Pair<VideoFeedItem, Boolean>?>(null) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
 
@@ -322,6 +335,7 @@ fun VideosHubScreen(
     var isExtractionFailedDrm by remember { mutableStateOf(false) }
     var extractionFailureReason by remember { mutableStateOf("") }
     var relatedVideos by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+    var activePlaylistUpNextPool by remember { mutableStateOf<List<VideoFeedItem>?>(null) }
     var isLoadingRelated by remember { mutableStateOf(false) }
     var isMusicSession by remember { mutableStateOf(false) }
     var repeatMode by remember { mutableStateOf(RepeatMode.OFF) }
@@ -412,6 +426,7 @@ fun VideosHubScreen(
         commentsPaginationJob?.cancel()
         isCommentsPanelOpen = false
         isMusicSession = false
+        activePlaylistUpNextPool = null
         playNextQueue = emptyList()
         playedVideoIdsInSession = emptySet()
         sessionHistoryStack = emptyList()
@@ -435,6 +450,7 @@ fun VideosHubScreen(
 
     LaunchedEffect(Unit) {
         WatchProgressStore.initialize(context)
+        LocalPlaylistStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
     }
@@ -449,7 +465,7 @@ fun VideosHubScreen(
             subscribedChannels = emptyList()
             selectedSubscribedChannel = null
             isAllChannelsOverlayOpen = false
-            if (selectedCategory.isPersonalSection) {
+            if (selectedCategory.isPersonalSection && selectedCategory != VideoFeedCategory.WATCH_LATER) {
                 selectedCategory = VideoFeedCategory.ALL
             }
         }
@@ -756,6 +772,15 @@ fun VideosHubScreen(
     ) {
         val moodKey = musicMood?.params.orEmpty()
         val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey"
+        if (category == VideoFeedCategory.WATCH_LATER && query.isBlank() && !authState.isSignedIn) {
+            loadedFeedKey = targetFeedKey
+            feedItems = emptyList()
+            continuationToken = null
+            isLoadingMore = false
+            isLoadingInitial = false
+            feedError = null
+            return
+        }
         val isSwitchingFeed = targetFeedKey != loadedFeedKey
         coroutineScope.launch {
             if (isSwitchingFeed) {
@@ -1256,7 +1281,10 @@ fun VideosHubScreen(
         audioOnly: Boolean = false,
         preserveMusicSession: Boolean = false,
         preserveMiniState: Boolean = false,
-        recordPreviousInHistory: Boolean = true
+        recordPreviousInHistory: Boolean = true,
+        overridePlaylistPool: List<VideoFeedItem>? = null,
+        preserveActivePlaylistPool: Boolean = false,
+        overrideMusicSession: Boolean? = null
     ) {
         val outgoingWatchItem = activeWatchItem
         if (recordPreviousInHistory &&
@@ -1275,10 +1303,17 @@ fun VideosHubScreen(
             else -> null
         }
 
-        val nextMusicSession = if (preserveMusicSession) {
-            isMusicSession
-        } else {
-            selectedCategory == VideoFeedCategory.MUSIC &&
+        val resolvedPlaylistPool = when {
+            overridePlaylistPool != null -> overridePlaylistPool
+            preserveActivePlaylistPool -> activePlaylistUpNextPool
+            else -> null
+        }
+        activePlaylistUpNextPool = resolvedPlaylistPool
+
+        val nextMusicSession = when {
+            overrideMusicSession != null -> overrideMusicSession
+            preserveMusicSession -> isMusicSession
+            else -> selectedCategory == VideoFeedCategory.MUSIC &&
                 activeSearchQuery.isBlank() &&
                 selectedSubscribedChannel == null
         }
@@ -1325,22 +1360,65 @@ fun VideosHubScreen(
             onShowStatusNotice("Starting background audio: ${item.title}")
         }
 
-        // Keep auto-next candidates strictly song-only during Music sessions and fetch Up Next in parallel
-        val interimCandidates = if (nextMusicSession) {
-            relatedVideos
-                .filter { it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it) }
-                .ifEmpty {
-                    feedItems.filter {
-                        it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it)
-                    }
-                }
+        if (resolvedPlaylistPool != null && resolvedPlaylistPool.isNotEmpty()) {
+            relatedVideosJob?.cancel()
+            musicUpNextAvatarResolutionJob?.cancel()
+            val currentIdx = resolvedPlaylistPool.indexOfFirst { it.videoId == item.videoId }
+            val remainingPlaylistTracks = if (currentIdx >= 0) {
+                resolvedPlaylistPool.drop(currentIdx + 1) + resolvedPlaylistPool.take(currentIdx)
+            } else {
+                resolvedPlaylistPool.filterNot { it.videoId == item.videoId }
+            }
+            relatedVideos = remainingPlaylistTracks
+            isLoadingRelated = false
+            NativeYouTubePlayerEngine.updateUpNextCandidates(
+                remainingPlaylistTracks.ifEmpty { resolvedPlaylistPool }
+            )
         } else {
-            feedItems
+            // Keep auto-next candidates strictly song-only during Music sessions and fetch Up Next in parallel
+            val interimCandidates = if (nextMusicSession) {
+                relatedVideos
+                    .filter { it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it) }
+                    .ifEmpty {
+                        feedItems.filter {
+                            it.videoId != item.videoId && YouTubeFeedRepository.isStrictMusicSongItem(it)
+                        }
+                    }
+            } else {
+                feedItems
+            }
+            NativeYouTubePlayerEngine.updateUpNextCandidates(interimCandidates)
+            loadUpNextForActiveVideo(
+                item = item,
+                musicSession = nextMusicSession
+            )
         }
-        NativeYouTubePlayerEngine.updateUpNextCandidates(interimCandidates)
-        loadUpNextForActiveVideo(
-            item = item,
-            musicSession = nextMusicSession
+    }
+
+    fun playLocalPlaylist(
+        playlist: LocalPlaylist,
+        startIndex: Int = 0,
+        shuffle: Boolean = false
+    ) {
+        if (playlist.items.isEmpty()) return
+        val playlistIsMusic = LocalPlaylistStore.isPlaylistAllMusic(playlist)
+        val orderedPool = if (shuffle) {
+            playlist.items.shuffled()
+        } else {
+            val safeIdx = startIndex.coerceIn(0, playlist.items.lastIndex)
+            playlist.items.drop(safeIdx) + playlist.items.take(safeIdx)
+        }
+        isShuffleEnabled = shuffle
+        playedVideoIdsInSession = emptySet()
+        playNextQueue = emptyList()
+        startNativeVideoPlayback(
+            item = orderedPool.first(),
+            audioOnly = false,
+            overridePlaylistPool = orderedPool,
+            overrideMusicSession = playlistIsMusic
+        )
+        onShowStatusNotice(
+            if (shuffle) "Shuffling \"${playlist.name}\"" else "Playing \"${playlist.name}\""
         )
     }
 
@@ -1394,6 +1472,7 @@ fun VideosHubScreen(
 
     val currentActiveWatchItemForQueue by rememberUpdatedState(activeWatchItem)
     val currentRelatedVideosForQueue by rememberUpdatedState(relatedVideos)
+    val currentPlaylistPoolForQueue by rememberUpdatedState(activePlaylistUpNextPool)
     val currentFeedItemsForQueue by rememberUpdatedState(feedItems)
     val currentIsMusicSessionForQueue by rememberUpdatedState(isMusicSession)
     val currentRepeatModeForQueue by rememberUpdatedState(repeatMode)
@@ -1424,7 +1503,8 @@ fun VideosHubScreen(
                 audioOnly = currentIsPlayerAudioOnlyForQueue,
                 preserveMusicSession = true,
                 preserveMiniState = true,
-                recordPreviousInHistory = false
+                recordPreviousInHistory = false,
+                preserveActivePlaylistPool = true
             )
             return true
         }
@@ -1456,18 +1536,24 @@ fun VideosHubScreen(
                 item = nextQueued,
                 audioOnly = preserveAudioOnly,
                 preserveMusicSession = true,
-                preserveMiniState = true
+                preserveMiniState = true,
+                preserveActivePlaylistPool = true
             )
             return true
         }
 
-        val upNextPool = currentRelatedVideosForQueue
-            .filter { it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it)) }
-            .ifEmpty {
-                currentFeedItemsForQueue.filter {
-                    it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it))
+        val activePlaylistPool = currentPlaylistPoolForQueue
+        val upNextPool = if (!activePlaylistPool.isNullOrEmpty()) {
+            activePlaylistPool.filter { it.videoId.isNotBlank() }
+        } else {
+            currentRelatedVideosForQueue
+                .filter { it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it)) }
+                .ifEmpty {
+                    currentFeedItemsForQueue.filter {
+                        it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it))
+                    }
                 }
-            }
+        }
         if (upNextPool.isEmpty()) return false
 
         // Step 3: Shuffle mode picks a random unplayed track from upNext (avoiding current videoId)
@@ -1490,7 +1576,8 @@ fun VideosHubScreen(
                 item = picked,
                 audioOnly = preserveAudioOnly,
                 preserveMusicSession = true,
-                preserveMiniState = true
+                preserveMiniState = true,
+                preserveActivePlaylistPool = true
             )
             return true
         }
@@ -1509,7 +1596,8 @@ fun VideosHubScreen(
             item = nextSequential,
             audioOnly = preserveAudioOnly,
             preserveMusicSession = true,
-            preserveMiniState = true
+            preserveMiniState = true,
+            preserveActivePlaylistPool = true
         )
         return true
     }
@@ -1576,11 +1664,14 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || selectedSubscribedChannel != null || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
                 UpdateChecker.closeUpdatePopup()
+            }
+            saveToPlaylistTarget != null -> {
+                saveToPlaylistTarget = null
             }
             authState.isAccountCardVisible -> {
                 YouTubeAuthManager.closeAccountCard()
@@ -1600,6 +1691,11 @@ fun VideosHubScreen(
             }
             selectedCategory == VideoFeedCategory.SUBSCRIPTIONS && selectedSubscribedChannel != null -> {
                 selectedSubscribedChannel = null
+            }
+            selectedCategory == VideoFeedCategory.WATCH_LATER &&
+                watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS &&
+                selectedLocalPlaylistId != null -> {
+                selectedLocalPlaylistId = null
             }
             activeSearchQuery.isNotEmpty() -> {
                 searchInput = ""
@@ -1677,6 +1773,16 @@ fun VideosHubScreen(
                     }
                     if (category != VideoFeedCategory.MUSIC) {
                         selectedMusicMood = null
+                    }
+                    if (category == VideoFeedCategory.WATCH_LATER) {
+                        selectedLocalPlaylistId = null
+                        watchLaterSubTab = if (authState.isSignedIn) {
+                            WatchLaterSubTab.WATCH_LATER
+                        } else {
+                            WatchLaterSubTab.MY_PLAYLISTS
+                        }
+                    } else {
+                        selectedLocalPlaylistId = null
                     }
                     selectedCategory = category
                 }
@@ -1799,6 +1905,20 @@ fun VideosHubScreen(
                 }
             }
 
+            // 2c. Clean 2-pill segmented header at the top of the Watch Later tab (`Watch Later` | `My Playlists`)
+            if (selectedCategory == VideoFeedCategory.WATCH_LATER && activeSearchQuery.isEmpty()) {
+                WatchLaterSegmentedHeader(
+                    selectedTab = watchLaterSubTab,
+                    playlistsCount = localPlaylists.size,
+                    onSelectTab = { nextTab ->
+                        watchLaterSubTab = nextTab
+                        if (nextTab == WatchLaterSubTab.WATCH_LATER) {
+                            selectedLocalPlaylistId = null
+                        }
+                    }
+                )
+            }
+
             // 3. Main Adaptive Feed Content (1 Column on Phone, 2/3/4 Columns on Tablet)
             BoxWithConstraints(
                 modifier = Modifier
@@ -1809,6 +1929,57 @@ fun VideosHubScreen(
                 val gridColumns = remember(screenWidthDp) { resolveFeedGridColumns(screenWidthDp.dp) }
                 val gridCells = remember(gridColumns) { GridCells.Fixed(gridColumns) }
                 val isTabletGrid = gridColumns > 1
+                val isShowingMyPlaylists = selectedCategory == VideoFeedCategory.WATCH_LATER &&
+                    activeSearchQuery.isEmpty() &&
+                    watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS
+                val isShowingGuestWatchLaterNotice = selectedCategory == VideoFeedCategory.WATCH_LATER &&
+                    activeSearchQuery.isEmpty() &&
+                    watchLaterSubTab == WatchLaterSubTab.WATCH_LATER &&
+                    !authState.isSignedIn
+
+                if (isShowingMyPlaylists) {
+                    MyPlaylistsSectionView(
+                        playlists = localPlaylists,
+                        selectedPlaylistId = selectedLocalPlaylistId,
+                        gridColumns = gridColumns,
+                        bottomPaddingDp = if (activeWatchItem != null && !isWatchSheetExpanded) 96 else 24,
+                        watchedProgressMap = watchedProgressMap,
+                        onSelectPlaylist = { plId -> selectedLocalPlaylistId = plId },
+                        onCreatePlaylist = { name ->
+                            val created = LocalPlaylistStore.createPlaylist(name)
+                            if (created != null) {
+                                onShowStatusNotice("Created playlist \"${created.name}\"")
+                            }
+                        },
+                        onRenamePlaylist = { plId, newName ->
+                            if (LocalPlaylistStore.renamePlaylist(plId, newName)) {
+                                onShowStatusNotice("Renamed playlist to \"$newName\"")
+                            }
+                        },
+                        onDeletePlaylist = { plId ->
+                            if (LocalPlaylistStore.deletePlaylist(plId)) {
+                                if (selectedLocalPlaylistId == plId) {
+                                    selectedLocalPlaylistId = null
+                                }
+                                onShowStatusNotice("Deleted playlist")
+                            }
+                        },
+                        onRemoveVideoFromPlaylist = { plId, vid ->
+                            if (LocalPlaylistStore.removeVideoFromPlaylist(plId, vid)) {
+                                onShowStatusNotice("Removed from playlist")
+                            }
+                        },
+                        onPlayPlaylist = { playlist, startIdx, shuffle ->
+                            playLocalPlaylist(playlist = playlist, startIndex = startIdx, shuffle = shuffle)
+                        },
+                        onEnqueuePlayNext = { nextVideo -> enqueuePlayNext(nextVideo) }
+                    )
+                } else if (isShowingGuestWatchLaterNotice) {
+                    GuestWatchLaterNoticeView(
+                        onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
+                        onOpenMyPlaylists = { watchLaterSubTab = WatchLaterSubTab.MY_PLAYLISTS }
+                    )
+                } else {
                 val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}"
                 val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
 
@@ -1894,6 +2065,9 @@ fun VideosHubScreen(
                                                 { enqueuePlayNext(item) }
                                             } else {
                                                 null
+                                            },
+                                            onSaveToPlaylist = {
+                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
                                             },
                                             onOpenInBrowserTab = {
                                                 handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
@@ -1996,6 +2170,9 @@ fun VideosHubScreen(
                                             } else {
                                                 null
                                             },
+                                            onSaveToPlaylist = {
+                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
+                                            },
                                             onOpenInBrowserTab = {
                                                 handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
                                             },
@@ -2042,6 +2219,7 @@ fun VideosHubScreen(
                         }
                     }
                 }
+                }
             }
 
             // Persistent Settings / About Version Footer Bar using semantic BravoTheme colors
@@ -2070,10 +2248,21 @@ fun VideosHubScreen(
                 onEnqueuePlayNext = { nextItem -> enqueuePlayNext(nextItem) },
                 onPlayQueuedNextNow = { queuedItem ->
                     removeFromPlayNext(queuedItem.videoId)
-                    startNativeVideoPlayback(queuedItem, audioOnly = false, preserveMusicSession = true)
+                    startNativeVideoPlayback(
+                        queuedItem,
+                        audioOnly = false,
+                        preserveMusicSession = true,
+                        preserveActivePlaylistPool = true
+                    )
                 },
                 onRemoveFromPlayNext = { vid -> removeFromPlayNext(vid) },
                 onClearPlayNextQueue = { clearPlayNextQueue() },
+                isSavedInLocalPlaylist = remember(localPlaylists, currentVideo.videoId) {
+                    localPlaylists.any { pl -> pl.items.any { it.videoId == currentVideo.videoId } }
+                },
+                onSaveToPlaylist = { targetVideo ->
+                    saveToPlaylistTarget = targetVideo to isMusicSession
+                },
                 isLoadingRelated = isLoadingRelated,
                 authState = authState,
                 commentsState = commentsUiState,
@@ -2159,10 +2348,22 @@ fun VideosHubScreen(
                     dismissActivePlayerAnimated()
                 },
                 onSelectRelatedVideo = { nextItem ->
-                    startNativeVideoPlayback(nextItem, audioOnly = false, preserveMusicSession = true)
+                    val inActivePlaylist = activePlaylistUpNextPool?.any { it.videoId == nextItem.videoId } == true
+                    startNativeVideoPlayback(
+                        nextItem,
+                        audioOnly = false,
+                        preserveMusicSession = true,
+                        preserveActivePlaylistPool = inActivePlaylist
+                    )
                 },
                 onPlayRelatedAudioOnly = { nextItem ->
-                    startNativeVideoPlayback(nextItem, audioOnly = true, preserveMusicSession = true)
+                    val inActivePlaylist = activePlaylistUpNextPool?.any { it.videoId == nextItem.videoId } == true
+                    startNativeVideoPlayback(
+                        nextItem,
+                        audioOnly = true,
+                        preserveMusicSession = true,
+                        preserveActivePlaylistPool = inActivePlaylist
+                    )
                 },
                 onOpenInBrowserTab = { vid ->
                     dismissActivePlayerAnimated {
@@ -2177,6 +2378,56 @@ fun VideosHubScreen(
                     shareYouTubeVideo(context, videoItem)
                 }
             )
+        }
+
+        // 4a. In-Tree Dark Frosted "Save to Playlist" Overlay (floats cleanly over Feed & Watch Screen)
+        AnimatedVisibility(
+            visible = !isPipFullBleed && saveToPlaylistTarget != null,
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+            exit = fadeOut(tween(140)) +
+                scaleOut(
+                    targetScale = 0.95f,
+                    animationSpec = tween(140)
+                ),
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(50f)
+        ) {
+            saveToPlaylistTarget?.let { (targetVideo, targetIsMusic) ->
+                SaveToPlaylistOverlay(
+                    targetVideo = targetVideo,
+                    playlists = localPlaylists,
+                    onTogglePlaylist = { playlist ->
+                        val added = LocalPlaylistStore.toggleVideoInPlaylist(
+                            playlistId = playlist.id,
+                            video = targetVideo,
+                            isMusic = targetIsMusic
+                        )
+                        onShowStatusNotice(
+                            if (added) "Saved to \"${playlist.name}\""
+                            else "Removed from \"${playlist.name}\""
+                        )
+                    },
+                    onCreatePlaylistAndAdd = { name ->
+                        val created = LocalPlaylistStore.createPlaylistWithVideo(
+                            name = name,
+                            video = targetVideo,
+                            isMusic = targetIsMusic
+                        )
+                        if (created != null) {
+                            onShowStatusNotice("Saved to \"${created.name}\"")
+                        }
+                    },
+                    onDismiss = { saveToPlaylistTarget = null }
+                )
+            }
         }
 
         // 4b. In-Tree "All Subscribed Channels" Modal Overlay
@@ -2243,6 +2494,10 @@ fun VideosHubScreen(
                     }
                     if (category != VideoFeedCategory.SUBSCRIPTIONS) {
                         selectedSubscribedChannel = null
+                    }
+                    selectedLocalPlaylistId = null
+                    if (category == VideoFeedCategory.WATCH_LATER) {
+                        watchLaterSubTab = WatchLaterSubTab.WATCH_LATER
                     }
                     selectedCategory = category
                     loadFeed(category = category, query = "", forceRefresh = true)
@@ -2679,7 +2934,17 @@ private fun VideosCategoryChipsRow(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val visibleCategories = remember(isSignedIn) {
-        VideoFeedCategory.visibleCategories(isSignedIn = isSignedIn)
+        val base = VideoFeedCategory.visibleCategories(isSignedIn = isSignedIn)
+        if (isSignedIn || base.contains(VideoFeedCategory.WATCH_LATER)) {
+            base
+        } else {
+            val musicIdx = base.indexOf(VideoFeedCategory.MUSIC)
+            if (musicIdx >= 0) {
+                base.toMutableList().apply { add(musicIdx + 1, VideoFeedCategory.WATCH_LATER) }
+            } else {
+                base + VideoFeedCategory.WATCH_LATER
+            }
+        }
     }
     LazyRow(
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
@@ -2852,6 +3117,7 @@ fun VidMateVideoCard(
     isGridCard: Boolean = false,
     avatarSizeDp: Int = 38,
     onPlayNext: (() -> Unit)? = null,
+    onSaveToPlaylist: (() -> Unit)? = null,
     watchedProgress: Float = 0f
 ) {
     val context = LocalContext.current
@@ -3144,6 +3410,23 @@ fun VidMateVideoCard(
                             modifier = Modifier.testTag("video_play_next_menu_item_${item.videoId}")
                         )
                     }
+                    if (onSaveToPlaylist != null) {
+                        DropdownMenuItem(
+                            text = { Text("Save to Playlist", color = colorScheme.onSurface) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                    contentDescription = null,
+                                    tint = colorScheme.primary
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onSaveToPlaylist()
+                            },
+                            modifier = Modifier.testTag("video_save_to_playlist_menu_item_${item.videoId}")
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Open in Browser Tab", color = colorScheme.onSurface) },
                         leadingIcon = {
@@ -3262,6 +3545,8 @@ private fun NativeVideoWatchOverlay(
     onPlayQueuedNextNow: (VideoFeedItem) -> Unit,
     onRemoveFromPlayNext: (videoId: String) -> Unit,
     onClearPlayNextQueue: () -> Unit,
+    isSavedInLocalPlaylist: Boolean,
+    onSaveToPlaylist: (VideoFeedItem) -> Unit,
     isLoadingRelated: Boolean,
     authState: YouTubeAuthState,
     commentsState: VideoCommentsUiState,
@@ -3672,6 +3957,19 @@ private fun NativeVideoWatchOverlay(
                         }
                     )
 
+                    // 3b. Save to Local Playlist Pill
+                    WatchActionPill(
+                        icon = if (isSavedInLocalPlaylist) {
+                            Icons.AutoMirrored.Rounded.PlaylistAddCheck
+                        } else {
+                            Icons.AutoMirrored.Rounded.PlaylistAdd
+                        },
+                        label = if (isSavedInLocalPlaylist) "Saved" else "Save",
+                        active = isSavedInLocalPlaylist,
+                        testTag = "watch_save_to_playlist_pill",
+                        onClick = { onSaveToPlaylist(item) }
+                    )
+
                     // 4. Share Pill
                     WatchActionPill(
                         icon = Icons.Rounded.Share,
@@ -3937,6 +4235,7 @@ private fun NativeVideoWatchOverlay(
                                     onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                     onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
                                     onPlayNext = { onEnqueuePlayNext(nextVideo) },
+                                    onSaveToPlaylist = { onSaveToPlaylist(nextVideo) },
                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                     onShareVideo = { onShareVideo(nextVideo) },
@@ -4071,6 +4370,7 @@ private fun NativeVideoWatchOverlay(
                                                     onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                                     onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
                                                     onPlayNext = { onEnqueuePlayNext(nextVideo) },
+                                                    onSaveToPlaylist = { onSaveToPlaylist(nextVideo) },
                                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                                     onShareVideo = { onShareVideo(nextVideo) },
@@ -4096,6 +4396,7 @@ private fun NativeVideoWatchOverlay(
                                         onPlayVideo = { onSelectRelatedVideo(nextVideo) },
                                         onPlayAudioBackground = { onPlayRelatedAudioOnly(nextVideo) },
                                         onPlayNext = { onEnqueuePlayNext(nextVideo) },
+                                        onSaveToPlaylist = { onSaveToPlaylist(nextVideo) },
                                         onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                         onCopyLink = { onCopyLink(nextVideo.videoId) },
                                         onShareVideo = { onShareVideo(nextVideo) },

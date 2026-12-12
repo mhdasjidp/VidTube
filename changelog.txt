@@ -1,1 +1,1 @@
-- Fixed random black screen issues where video audio played without rendering frames by adding a decoder watchdog and curtain/Data Saver guards
+- Added Local Custom Playlists with "Save to Playlist", Play All, and Shuffle support in Guest and Signed-In modes

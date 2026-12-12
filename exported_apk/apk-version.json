@@ -1,8 +1,8 @@
 {
-  "versionCode": 167,
-  "versionName": "1.0.167",
-  "publishedAt": "2026-12-12T11:20:48Z",
+  "versionCode": 168,
+  "versionName": "1.0.168",
+  "publishedAt": "2026-12-12T11:31:23Z",
   "changelog": [
-    "Fixed random black screen issues where video audio played without rendering frames by adding a decoder watchdog and curtain/Data Saver guards"
+    "Added Local Custom Playlists with \"Save to Playlist\", Play All, and Shuffle support in Guest and Signed-In modes"
   ]
 }
