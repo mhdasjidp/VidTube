@@ -1,1 +1,1 @@
-- Added Local Custom Playlists with "Save to Playlist", Play All, and Shuffle support in Guest and Signed-In modes
+- Made all video quality changes silent and seamless like official YouTube with zero audio cuts, distortion, or voice quality drops

@@ -115,7 +115,9 @@ class MainActivity : FragmentActivity() {
             )
             val nativeState = NativeYouTubePlayerEngine.state.value
             if (nativeState.stream != null) {
-                val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying()
+                val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying() ||
+                    (NativeYouTubePlayerEngine.isInPipExitResumeGuard() &&
+                        !NativeYouTubePlayerEngine.isUserExplicitlyPaused())
                 MediaPlaybackService.startOrUpdate(
                     context = applicationContext,
                     tabId = nativeState.activeTabId.orEmpty(),
@@ -143,7 +145,10 @@ class MainActivity : FragmentActivity() {
 
     private val pipSourceRectHint = Rect()
     private var isPipReceiverRegistered = false
+    private var isCurrentlyInPipMode = false
     private var wasInPipModeBeforeStop = false
+    private var exitingFromPip = false
+    private var wasPlayingBeforePipExit = false
 
     private val pipActionsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -561,23 +566,37 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
+        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        if (!pipExitQualityLocked) {
+            exitingFromPip = false
+            NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
+        }
     }
 
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration
     ) {
+        val wasInPip = isCurrentlyInPipMode
+        isCurrentlyInPipMode = isInPictureInPictureMode
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         _isInPictureInPictureModeFlow.value = isInPictureInPictureMode
         _isTransitioningToPipFlow.value = false
         if (isInPictureInPictureMode) {
             wasInPipModeBeforeStop = true
+            exitingFromPip = false
+            wasPlayingBeforePipExit = false
             registerPipActionsReceiver()
             syncPipParams()
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
             NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         } else {
+            if (wasInPip || wasInPipModeBeforeStop) {
+                exitingFromPip = true
+                wasPlayingBeforePipExit = NativeYouTubePlayerEngine.isActivelyPlaying() &&
+                    !NativeYouTubePlayerEngine.isUserExplicitlyPaused()
+                NativeYouTubePlayerEngine.onPipExited(wasPlayingBeforeExit = wasPlayingBeforePipExit)
+            }
             unregisterPipActionsReceiver()
             syncPipParams()
         }
@@ -594,25 +613,36 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         wasInPipModeBeforeStop = false
+        wasPlayingBeforePipExit = false
         _isTransitioningToPipFlow.value = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isInPictureInPictureMode) {
+            isCurrentlyInPipMode = false
             _isInPictureInPictureModeFlow.value = false
         }
         syncPipParams()
-        NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
-        if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
-            NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        if (!pipExitQualityLocked) {
+            exitingFromPip = false
+            NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
+            if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
+                NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
+            }
         }
     }
 
     override fun onStop() {
         super.onStop()
         val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-        if (!currentlyInPip && !isChangingConfigurations) {
+        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        if (!currentlyInPip && !isChangingConfigurations && !pipExitQualityLocked) {
+            exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = true)
         }
         if (wasInPipModeBeforeStop && !currentlyInPip) {
             wasInPipModeBeforeStop = false
+            val shouldKeepPlayingFromPip = wasPlayingBeforePipExit &&
+                !NativeYouTubePlayerEngine.isUserExplicitlyPaused()
+            wasPlayingBeforePipExit = false
             unregisterPipActionsReceiver()
             val allowBackgroundAudio = isBackgroundAudioEnabled(applicationContext)
             if (allowBackgroundAudio) {
@@ -620,9 +650,13 @@ class MainActivity : FragmentActivity() {
                     inBackground = true,
                     allowBackgroundPlayback = true
                 )
+                if (shouldKeepPlayingFromPip) {
+                    NativeYouTubePlayerEngine.ensurePipExitPlaybackContinuity("[150, 450, 900]")
+                }
                 val nativeState = NativeYouTubePlayerEngine.state.value
                 if (nativeState.stream != null) {
-                    val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying()
+                    val activelyPlaying = NativeYouTubePlayerEngine.isActivelyPlaying() ||
+                        shouldKeepPlayingFromPip
                     MediaPlaybackService.startOrUpdate(
                         context = applicationContext,
                         tabId = nativeState.activeTabId.orEmpty(),
@@ -644,7 +678,9 @@ class MainActivity : FragmentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
+            if (!NativeYouTubePlayerEngine.isActivelyPlaying() &&
+                !NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+            ) {
                 NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
             }
             if (NativeYouTubePlayerEngine.state.value.isFullscreen) {
