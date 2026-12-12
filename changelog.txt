@@ -1,1 +1,1 @@
-- Fixed persistent black screen during video playback by cleaning up hardware video-layer transforms and unobstructed Watch player overlays
+- Fixed black screen on video playback by switching WebView to native LAYER_TYPE_NONE hardware compositing and verifying player surface bounds

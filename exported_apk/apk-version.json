@@ -1,8 +1,8 @@
 {
-  "versionCode": 175,
-  "versionName": "1.0.175",
-  "publishedAt": "2026-12-12T12:17:56Z",
+  "versionCode": 177,
+  "versionName": "1.0.177",
+  "publishedAt": "2026-12-12T12:30:11Z",
   "changelog": [
-    "Fixed persistent black screen during video playback by cleaning up hardware video-layer transforms and unobstructed Watch player overlays"
+    "Fixed black screen on video playback by switching WebView to native LAYER_TYPE_NONE hardware compositing and verifying player surface bounds"
   ]
 }

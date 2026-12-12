@@ -2444,8 +2444,8 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setLayerType(View.LAYER_TYPE_NONE, null)
+            setBackgroundColor(android.graphics.Color.BLACK)
             visibility = View.VISIBLE
             alpha = 1f
             layoutDirection = View.LAYOUT_DIRECTION_LTR
@@ -2717,21 +2717,12 @@ object NativeYouTubePlayerEngine {
         val webView = getOrCreatePlayerWebView(context)
         val existing = persistentHolderFrame
         if (existing != null) {
-            if (webView.parent !== existing) {
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                existing.addView(
-                    webView,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.Gravity.CENTER
-                    )
-                )
-            }
+            ensureWebViewAttachedToHolder(existing, webView)
             return existing
         }
         val frame = FrameLayout(context.applicationContext).apply {
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setLayerType(View.LAYER_TYPE_NONE, null)
+            setBackgroundColor(android.graphics.Color.BLACK)
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             clipChildren = true
             clipToPadding = true
@@ -2740,18 +2731,57 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            addView(
-                webView,
+            ensureWebViewAttachedToHolder(this, webView)
+        }
+        persistentHolderFrame = frame
+        return frame
+    }
+
+    /**
+     * Ensures [playerWebView] is attached directly to [holder] with [ViewGroup.LayoutParams.MATCH_PARENT]
+     * width/height, detaching from any stale parent ONLY if its parent is not already [holder].
+     */
+    fun ensureWebViewAttachedToHolder(
+        holder: FrameLayout,
+        webView: BackgroundAwareWebView? = playerWebView
+    ) {
+        val wv = webView ?: return
+        val holderLp = holder.layoutParams
+        if (holderLp == null ||
+            holderLp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+            holderLp.height != ViewGroup.LayoutParams.MATCH_PARENT
+        ) {
+            holder.layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        if (wv.parent !== holder) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            holder.addView(
+                wv,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.Gravity.CENTER
                 )
             )
+        } else {
+            val wvLp = wv.layoutParams
+            if (wvLp == null ||
+                wvLp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                wvLp.height != ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                wv.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.Gravity.CENTER
+                )
+            }
         }
-        persistentHolderFrame = frame
-        return frame
+        if (wv.layerType != View.LAYER_TYPE_NONE) {
+            wv.setLayerType(View.LAYER_TYPE_NONE, null)
+        }
     }
 
     private class BravoPlayerBridge {
@@ -2772,7 +2802,11 @@ object NativeYouTubePlayerEngine {
 
         @JavascriptInterface
         fun getPreferredYtQuality(): String {
-            if (isDataSaverStepDownActive && (isTrueBackgroundForDataSaver || activeSessionIsMusic)) {
+            if (isDataSaverStepDownActive &&
+                pendingInitialDataSaverRequestId != currentPlaybackRequestId &&
+                _state.value.isVideoReadyForDisplay &&
+                (isTrueBackgroundForDataSaver || activeSessionIsMusic)
+            ) {
                 return "tiny"
             }
             return mapOptionToYtQuality(_state.value.selectedQuality)
@@ -3826,7 +3860,13 @@ object NativeYouTubePlayerEngine {
                 if (!nextSameState.isBackgroundDataSaverActive) {
                     _state.value = nextSameState.copy(isBackgroundDataSaverActive = true)
                 }
-                "tiny"
+                if (nextSameState.isVideoReadyForDisplay) {
+                    pendingInitialDataSaverRequestId = -1L
+                    "tiny"
+                } else {
+                    pendingInitialDataSaverRequestId = currentPlaybackRequestId
+                    mapOptionToYtQuality(desiredQuality)
+                }
             } else if (allowQualityUpdate) {
                 isDataSaverStepDownActive = false
                 savedForegroundMode = null
@@ -6806,8 +6846,8 @@ object NativeYouTubePlayerEngine {
         isSurfaceMinimized = isMinimized
         val targetAlpha = if (isMinimized) 0f else 1f
         playerWebView?.let { wv ->
-            if (!isMinimized && wv.layerType != View.LAYER_TYPE_HARDWARE) {
-                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            if (wv.layerType != View.LAYER_TYPE_NONE) {
+                wv.setLayerType(View.LAYER_TYPE_NONE, null)
             }
             if (wv.visibility != View.VISIBLE) {
                 wv.visibility = View.VISIBLE
@@ -6817,6 +6857,9 @@ object NativeYouTubePlayerEngine {
             }
         }
         persistentHolderFrame?.let { frame ->
+            if (frame.layerType != View.LAYER_TYPE_NONE) {
+                frame.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
             if (frame.visibility != View.VISIBLE) {
                 frame.visibility = View.VISIBLE
             }
@@ -6827,15 +6870,15 @@ object NativeYouTubePlayerEngine {
     }
 
     /**
-     * Explicitly enforces `View.VISIBLE` and `alpha = 1f` on the player WebView and its
-     * persistent holder whenever expanded (not docked in mini-player and not Audio-Only),
-     * preventing stale transparency or hidden-surface states on video loads and playback start.
+     * Explicitly enforces `View.VISIBLE`, `alpha = 1f`, and native [View.LAYER_TYPE_NONE]
+     * on the player WebView and its persistent holder whenever expanded (not docked in
+     * mini-player and not Audio-Only), preventing stale transparency or offscreen FBO states.
      */
     private fun enforceExpandedWebViewVisibleAndOpaque() {
         if (isSurfaceMinimized || _state.value.isAudioOnlyMode) return
         playerWebView?.let { wv ->
-            if (wv.layerType != View.LAYER_TYPE_HARDWARE) {
-                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            if (wv.layerType != View.LAYER_TYPE_NONE) {
+                wv.setLayerType(View.LAYER_TYPE_NONE, null)
             }
             if (wv.visibility != View.VISIBLE) {
                 wv.visibility = View.VISIBLE
@@ -6845,6 +6888,9 @@ object NativeYouTubePlayerEngine {
             }
         }
         persistentHolderFrame?.let { frame ->
+            if (frame.layerType != View.LAYER_TYPE_NONE) {
+                frame.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
             if (frame.visibility != View.VISIBLE) {
                 frame.visibility = View.VISIBLE
             }
@@ -7060,28 +7106,34 @@ fun BravoNativeYouTubePlayer(
         contentAlignment = Alignment.Center,
         modifier = containerModifier
     ) {
-        // 1. Single never-detached AndroidView hosting the hardware-accelerated transparent BackgroundAwareWebView
+        // 1. Single never-detached AndroidView hosting BackgroundAwareWebView with native LAYER_TYPE_NONE compositing
         AndroidView(
             factory = {
                 (persistentHolder.parent as? ViewGroup)?.removeView(persistentHolder)
+                NativeYouTubePlayerEngine.ensureWebViewAttachedToHolder(persistentHolder)
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
                 persistentHolder
             },
             update = { holder ->
-                // Keep persistentHolder mounted in-place without detaching or removing children.
+                // Keep persistentHolder mounted in-place without detaching or removing children,
+                // verifying WebView attachment, MATCH_PARENT bounds, and LAYER_TYPE_NONE.
                 // webView.alpha = 0f is strictly scoped to isMinimized == true; immediately restore
                 // alpha = 1f and View.VISIBLE whenever expanded (!isMinimized && !isAudioOnly).
+                NativeYouTubePlayerEngine.ensureWebViewAttachedToHolder(holder)
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
                 if (!isFullyMinimized && !playerState.isAudioOnlyMode) {
+                    if (holder.layerType != View.LAYER_TYPE_NONE) {
+                        holder.setLayerType(View.LAYER_TYPE_NONE, null)
+                    }
                     if (holder.visibility != View.VISIBLE) holder.visibility = View.VISIBLE
                     if (holder.alpha != 1f) holder.alpha = 1f
                     for (i in 0 until holder.childCount) {
                         val child = holder.getChildAt(i)
+                        if (child.layerType != View.LAYER_TYPE_NONE) {
+                            child.setLayerType(View.LAYER_TYPE_NONE, null)
+                        }
                         if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
                         if (child.alpha != 1f) child.alpha = 1f
-                        if (child.layerType != View.LAYER_TYPE_HARDWARE) {
-                            child.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        }
                     }
                 }
             },

@@ -16,7 +16,8 @@ import android.webkit.WebView
  *
  * - Pins Chromium renderer priority to [WebView.RENDERER_PRIORITY_IMPORTANT] with `waivedWhenNotVisible = false`
  *   on API 26+ so Android never demotes the audio decoding renderer process when VidTube moves behind another app.
- * - Enforces a stable [View.LAYER_TYPE_HARDWARE] without switching layer types at runtime.
+ * - Uses [View.LAYER_TYPE_NONE] with window hardware acceleration so Chromium renders `<video>`
+ *   through Android's native hardware video compositor instead of an offscreen FBO texture.
  * - Tracks [isPlayerSessionActive] and [userExplicitlyPaused] for the dedicated Videos player WebView:
  *   while [isPlayerSessionActive] is true, [onPause] is blocked and [onWindowVisibilityChanged] keeps
  *   Chromium in [View.VISIBLE] state unless [userExplicitlyPaused] is true.
@@ -69,7 +70,7 @@ class BackgroundAwareWebView(
     val androidMediaBridge = AndroidMediaBridge()
 
     init {
-        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        setLayerType(View.LAYER_TYPE_NONE, null)
         settings.mediaPlaybackRequiresUserGesture = false
         pinImportantRendererPriority()
     }
@@ -242,31 +243,24 @@ class BackgroundAwareWebView(
     override fun onVisibilityAggregated(isVisible: Boolean) {
         val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
             (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
-        if (keepVisible) {
-            val wasSpoofedVisible = isSpoofedVisibleAndFocused
+        if (keepVisible || isVisible) {
             isSpoofedVisibleAndFocused = true
-            if (!wasSpoofedVisible || isVisible) {
-                super.onVisibilityAggregated(true)
-            }
+            super.onVisibilityAggregated(true)
         } else {
-            isSpoofedVisibleAndFocused = isVisible
-            super.onVisibilityAggregated(isVisible)
+            isSpoofedVisibleAndFocused = false
+            super.onVisibilityAggregated(false)
         }
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
-        val previousActual = actualWindowVisibility
         actualWindowVisibility = visibility
         val keepVisible = (isPlayerSessionActive && !userExplicitlyPaused) ||
             (isAppInBackground && isMediaPlaying && backgroundPlaybackEnabled)
-        if (keepVisible) {
-            val wasSpoofedVisible = isSpoofedVisibleAndFocused
+        if (keepVisible || visibility == View.VISIBLE) {
             isSpoofedVisibleAndFocused = true
-            if (!wasSpoofedVisible || (visibility == View.VISIBLE && previousActual != View.VISIBLE)) {
-                super.onWindowVisibilityChanged(View.VISIBLE)
-            }
+            super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
-            isSpoofedVisibleAndFocused = (visibility == View.VISIBLE)
+            isSpoofedVisibleAndFocused = false
             super.onWindowVisibilityChanged(visibility)
         }
     }
