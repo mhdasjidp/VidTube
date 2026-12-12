@@ -142,6 +142,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -454,6 +455,8 @@ fun VideosHubScreen(
         LocalPlaylistStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
+        withFrameNanos { }
+        NativeYouTubePlayerEngine.preWarmIframeShellLazily(context)
     }
 
     LaunchedEffect(authState.isSignedIn) {

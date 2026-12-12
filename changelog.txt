@@ -1,1 +1,1 @@
-- Fixed black screen on video playback by switching WebView to native LAYER_TYPE_NONE hardware compositing and verifying player surface bounds
+- Eliminated the 1-second gap after the starting video animation and sped up video startup with instant IFrame reuse

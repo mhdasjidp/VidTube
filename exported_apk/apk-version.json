@@ -1,8 +1,8 @@
 {
-  "versionCode": 177,
-  "versionName": "1.0.177",
-  "publishedAt": "2026-12-12T12:30:11Z",
+  "versionCode": 179,
+  "versionName": "1.0.179",
+  "publishedAt": "2026-12-12T15:07:40Z",
   "changelog": [
-    "Fixed black screen on video playback by switching WebView to native LAYER_TYPE_NONE hardware compositing and verifying player surface bounds"
+    "Eliminated the 1-second gap after the starting video animation and sped up video startup with instant IFrame reuse"
   ]
 }

@@ -269,10 +269,24 @@ object NativeYouTubePlayerEngine {
     private const val KEY_BACKGROUND_DATA_SAVER_ENABLED = "background_data_saver_enabled"
     private const val KEY_PLAYER_GESTURES_ENABLED = "player_gestures_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
+    private const val FIRST_FRAME_SAFETY_TIMEOUT_MS = 2_500L
+    private const val WARM_SHELL_READY_FALLBACK_MS = 900L
     private const val FULLSCREEN_TRANSITION_GUARD_MS = 1_000L
     private const val BUFFERING_DEBOUNCE_MS = 300L
     private const val FOREGROUND_QUALITY_RESTORE_DELAY_MS = 600L
     private const val RESUME_SURFACE_RESIZE_DELAY_MS = 350L
+
+    private data class PendingWarmStartLoad(
+        val requestId: Long,
+        val videoId: String,
+        val targetYtLevel: String,
+        val startSeconds: Int,
+        val captionsEnabled: Boolean,
+        val maxAudioEnabled: Boolean,
+        val audioFadeEnabled: Boolean,
+        val isLiveMode: Boolean,
+        val playbackSpeed: Float
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var playerWebView: BackgroundAwareWebView? = null
@@ -281,7 +295,11 @@ object NativeYouTubePlayerEngine {
     private var prefs: SharedPreferences? = null
 
     private var isIframeShellLoaded: Boolean = false
+    private var isIframeShellWarming: Boolean = false
     private var isDirectWatchFallbackActive: Boolean = false
+    private var pendingWarmStartLoad: PendingWarmStartLoad? = null
+    private var pendingWarmStartFallbackRunnable: Runnable? = null
+    private var firstFrameSafetyArmedForRequestId: Long = -1L
     private var currentLoadedVideoId: String = ""
     private var lastCoolEcoMode: Boolean = true
     private var isHostInBackground: Boolean = false
@@ -345,6 +363,7 @@ object NativeYouTubePlayerEngine {
 
     private val fatalPlaybackTimeoutRunnable = Runnable {
         clearMidPlaybackBufferingOnMain()
+        cancelFirstFrameSafetyTimeout()
         val current = _state.value
         if (!current.isVideoReadyForDisplay && current.stream != null) {
             _state.value = current.copy(
@@ -353,6 +372,44 @@ object NativeYouTubePlayerEngine {
                 hasFatalPlaybackError = true
             )
         }
+    }
+
+    private val firstFrameSafetyTimeoutRunnable = Runnable {
+        val current = _state.value
+        if (!current.isVideoReadyForDisplay &&
+            current.stream != null &&
+            current.isPlaying &&
+            firstFrameSafetyArmedForRequestId == currentPlaybackRequestId
+        ) {
+            firstFrameSafetyArmedForRequestId = -1L
+            mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+            _state.value = current.copy(
+                isVideoReadyForDisplay = true,
+                isBuffering = false,
+                hasFatalPlaybackError = false
+            )
+            enforceExpandedWebViewVisibleAndOpaque()
+        }
+    }
+
+    private fun scheduleFirstFrameSafetyTimeout(requestId: Long) {
+        if (requestId <= 0L || requestId != currentPlaybackRequestId) return
+        if (_state.value.isVideoReadyForDisplay) return
+        if (firstFrameSafetyArmedForRequestId == requestId) return
+        firstFrameSafetyArmedForRequestId = requestId
+        mainHandler.removeCallbacks(firstFrameSafetyTimeoutRunnable)
+        mainHandler.postDelayed(firstFrameSafetyTimeoutRunnable, FIRST_FRAME_SAFETY_TIMEOUT_MS)
+    }
+
+    private fun cancelFirstFrameSafetyTimeout() {
+        firstFrameSafetyArmedForRequestId = -1L
+        mainHandler.removeCallbacks(firstFrameSafetyTimeoutRunnable)
+    }
+
+    private fun cancelPendingWarmStartLoad() {
+        pendingWarmStartFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingWarmStartFallbackRunnable = null
+        pendingWarmStartLoad = null
     }
 
     var onPlaybackFailureFallbackToWeb: ((tabId: String, videoId: String) -> Unit)? = null
@@ -458,6 +515,42 @@ object NativeYouTubePlayerEngine {
 
     fun ensurePreferencesInitialized(context: Context) {
         ensurePrefsLoaded(context)
+    }
+
+    /**
+     * Lazily pre-warms the empty YouTube IFrame API shell on cold app start after the first UI frame settles,
+     * so the very first video tap starts immediately via `player.loadVideoById(...)` without full-page reload delay.
+     */
+    fun preWarmIframeShellLazily(context: Context) {
+        val app = context.applicationContext
+        ensurePrefsLoaded(app)
+        if (isIframeShellLoaded || isIframeShellWarming || isDirectWatchFallbackActive) return
+        if (_state.value.stream != null || currentPlaybackRequestId > 0L) return
+        isIframeShellWarming = true
+        val webView = getOrCreatePlayerWebView(app).apply {
+            isPlayerSessionActive = false
+            userExplicitlyPaused = false
+        }
+        val current = _state.value
+        val preferredYt = mapOptionToYtQuality(current.selectedQuality)
+        val html = buildIframeWrapperHtml(
+            initialVideoId = "",
+            initialRequestId = 0L,
+            preferredQuality = preferredYt,
+            initialPlaybackRate = current.playbackSpeed,
+            initialCaptionsEnabled = false,
+            initialMaxAudioEnabled = current.maxAudioQualityEnabled,
+            initialAudioFadeEnabled = current.audioFadeEnabled,
+            initialIsLiveMode = false,
+            initialStartSeconds = 0
+        )
+        webView.loadDataWithBaseURL(
+            "https://www.youtube.com",
+            html,
+            "text/html",
+            "UTF-8",
+            null
+        )
     }
 
     fun getLastNonAudioQuality(): YouTubeQualityOption = lastNonAudioQuality
@@ -1683,11 +1776,15 @@ object NativeYouTubePlayerEngine {
                 if (!isExpectedFallbackVideoLoaded()) return;
                 var mp = document.getElementById('movie_player');
                 var isAd = mp && (mp.classList.contains('ad-showing') || mp.classList.contains('ad-interrupting'));
-                if (!isAd && !v.paused && v.readyState >= 2 && (v.currentTime > 0.05 || window.__vidtubeIsLive)) {
+                if (!isAd && !v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.02) {
                     window.__bravoFirstFrameFired = true;
                     window.__bravoFirstFrameSentForId = activeReqId;
                     if (window.BravoPlayerBridge) {
-                        window.BravoPlayerBridge.onFirstFramePlaying(activeReqId);
+                        if (typeof window.BravoPlayerBridge.onFirstFrameRendered === 'function') {
+                            window.BravoPlayerBridge.onFirstFrameRendered(activeReqId);
+                        } else {
+                            window.BravoPlayerBridge.onFirstFramePlaying(activeReqId);
+                        }
                     }
                 }
             }
@@ -2250,6 +2347,7 @@ object NativeYouTubePlayerEngine {
             var completedWatchdogKey = '';
             var seekRecoveryRetriedKey = '';
             var firstFrameReportedKey = '';
+            var expectedVideoId = '';
             var watchdogTimerId = null;
 
             function getActiveVideo() {
@@ -2299,12 +2397,26 @@ object NativeYouTubePlayerEngine {
                 try {
                     var target = v || getActiveVideo();
                     if (!target) return;
-                    if (target.videoWidth > 0 && target.readyState >= 2) {
+                    if (target.videoWidth > 0 && target.readyState >= 2 && !target.paused && target.currentTime > 0.02) {
                         var key = extractVideoKey(target, explicitVid);
+                        if (expectedVideoId && key && key !== expectedVideoId) {
+                            return;
+                        }
                         if (firstFrameReportedKey !== key) {
                             firstFrameReportedKey = key;
-                            if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onFirstVideoFrameDecoded === 'function') {
-                                window.BravoPlayerBridge.onFirstVideoFrameDecoded(target.videoWidth | 0, target.videoHeight | 0);
+                            if (window.BravoPlayerBridge) {
+                                if (typeof window.BravoPlayerBridge.onFirstVideoFrameDecodedForVideo === 'function') {
+                                    window.BravoPlayerBridge.onFirstVideoFrameDecodedForVideo(
+                                        target.videoWidth | 0,
+                                        target.videoHeight | 0,
+                                        String(key || '')
+                                    );
+                                } else if (typeof window.BravoPlayerBridge.onFirstVideoFrameDecoded === 'function') {
+                                    window.BravoPlayerBridge.onFirstVideoFrameDecoded(
+                                        target.videoWidth | 0,
+                                        target.videoHeight | 0
+                                    );
+                                }
                             }
                         }
                     }
@@ -2399,9 +2511,6 @@ object NativeYouTubePlayerEngine {
             }
 
             document.addEventListener('playing', onVideoPlaying, true);
-            document.addEventListener('loadeddata', onVideoFrameCandidate, true);
-            document.addEventListener('canplay', onVideoFrameCandidate, true);
-            document.addEventListener('resize', onVideoFrameCandidate, true);
             document.addEventListener('timeupdate', onVideoFrameCandidate, true);
 
             window.addEventListener('message', function(ev) {
@@ -2410,6 +2519,11 @@ object NativeYouTubePlayerEngine {
                     var data = (typeof ev.data === 'string' && ev.data.charAt(0) === '{')
                         ? JSON.parse(ev.data)
                         : ev.data;
+                    if (data && data.__vidtubeResetFirstFrameKey === true) {
+                        expectedVideoId = data.videoId ? String(data.videoId).trim() : '';
+                        firstFrameReportedKey = '';
+                        return;
+                    }
                     if (data && data.__vidtubeTriggerDecoderWatchdog === true) {
                         var v = getActiveVideo();
                         checkAndReportFirstDecodedFrame(v, data.videoId);
@@ -2837,67 +2951,65 @@ object NativeYouTubePlayerEngine {
         fun onPlayerReady() {
             mainHandler.post {
                 isIframeShellLoaded = true
+                isIframeShellWarming = false
                 internalAllowPause = false
-                _state.value = _state.value.copy(
-                    isExtracting = false,
-                    isPlayerReady = true
-                )
-                syncSelectedQualityToActivePlayer()
+                val pendingWarm = pendingWarmStartLoad
+                if (pendingWarm != null && pendingWarm.requestId == currentPlaybackRequestId) {
+                    cancelPendingWarmStartLoad()
+                    _state.value = _state.value.copy(
+                        isExtracting = false,
+                        isPlayerReady = true
+                    )
+                    dispatchIframeLoadVideoById(
+                        videoId = pendingWarm.videoId,
+                        requestId = pendingWarm.requestId,
+                        targetYtLevel = pendingWarm.targetYtLevel,
+                        startSeconds = pendingWarm.startSeconds,
+                        maxAudioEnabled = pendingWarm.maxAudioEnabled,
+                        audioFadeEnabled = pendingWarm.audioFadeEnabled,
+                        isLiveMode = pendingWarm.isLiveMode
+                    )
+                    return@post
+                }
+                if (_state.value.stream != null) {
+                    _state.value = _state.value.copy(
+                        isExtracting = false,
+                        isPlayerReady = true
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onFirstFrameRendered(requestId: Long) {
+            mainHandler.post {
+                commitFirstFrameRenderedOnMain(requestId)
             }
         }
 
         @JavascriptInterface
         fun onFirstFramePlaying(requestId: Long) {
             mainHandler.post {
-                if (requestId != currentPlaybackRequestId) return@post
-                mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                clearMidPlaybackBufferingOnMain()
-                internalAllowPause = false
-                val current = _state.value
-                _state.value = current.copy(
-                    isExtracting = false,
-                    isPlayerReady = true,
-                    isBuffering = false,
-                    isPlaying = true,
-                    isVideoReadyForDisplay = true,
-                    hasFatalPlaybackError = false
-                )
-                enforceExpandedWebViewVisibleAndOpaque()
-                val streamTitle = current.stream?.let { "${it.title} • ${it.author}" }
-                    ?: "Bravo Video Player"
-                playerWebView?.apply {
-                    isPlayerSessionActive = true
-                    userExplicitlyPaused = false
-                    updateMediaPlayingState(true)
-                    androidMediaBridge.onMediaStateChanged(true, streamTitle)
-                }
-                syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
+                commitFirstFrameRenderedOnMain(requestId)
             }
         }
 
         @JavascriptInterface
         fun onFirstVideoFrameDecoded(videoWidth: Int, videoHeight: Int) {
+            onFirstVideoFrameDecodedForVideo(videoWidth, videoHeight, "")
+        }
+
+        @JavascriptInterface
+        fun onFirstVideoFrameDecodedForVideo(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
             mainHandler.post {
                 if (videoWidth <= 0) return@post
                 val current = _state.value
                 if (current.stream == null) return@post
-                if (!current.isVideoReadyForDisplay) {
-                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                    _state.value = current.copy(
-                        isVideoReadyForDisplay = true,
-                        hasFatalPlaybackError = false
-                    )
+                val cleanReported = reportedVideoId.trim()
+                if (cleanReported.isNotEmpty() && current.videoId != null && cleanReported != current.videoId) {
+                    return@post
                 }
-                enforceExpandedWebViewVisibleAndOpaque()
-                // Apply deferred 144p (Data Saver) step-down ONLY after hardware decoder decoded frame 1
-                if (pendingInitialDataSaverRequestId == currentPlaybackRequestId &&
-                    pendingInitialDataSaverRequestId > 0L
-                ) {
-                    pendingInitialDataSaverRequestId = -1L
-                    if (shouldActivateBackgroundDataSaver(_state.value)) {
-                        applySilentDataSaverStepDownInWebView()
-                    }
-                }
+                commitFirstFrameRenderedOnMain(currentPlaybackRequestId)
             }
         }
 
@@ -3029,7 +3141,7 @@ object NativeYouTubePlayerEngine {
                 }
                 val playing = when (ytState) {
                     1 -> true
-                    3 -> !userPaused
+                    3 -> current.isVideoReadyForDisplay && !userPaused
                     2, 0 -> false
                     else -> current.isPlaying
                 }
@@ -3037,9 +3149,16 @@ object NativeYouTubePlayerEngine {
                 if (ytState == 1 || ytState == 3) {
                     internalAllowPause = false
                 }
-                val readyNow = current.isVideoReadyForDisplay || ytState == 1
+                // Never dismiss loading curtain early on UNSTARTED / BUFFERING / CUED / raw PLAYING(t=0):
+                // keep isVideoReadyForDisplay synchronized strictly to first rendered frame (with 2500ms safety net).
+                val readyNow = current.isVideoReadyForDisplay
                 if (ytState == 1) {
                     mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                    if (!readyNow) {
+                        scheduleFirstFrameSafetyTimeout(currentPlaybackRequestId)
+                    }
+                } else if (ytState == 2 || ytState == 0) {
+                    cancelFirstFrameSafetyTimeout()
                 }
                 _state.value = current.copy(
                     isExtracting = false,
@@ -3147,10 +3266,13 @@ object NativeYouTubePlayerEngine {
                     liveEdge <= 0.0 ||
                     (liveEdge - positionSec) <= 15.0
                 val readyNow = current.isVideoReadyForDisplay ||
-                    current.isPlaying ||
-                    positionSec > 0.3
+                    (isDirectWatchFallbackActive &&
+                        positionSec > 0.02 &&
+                        !current.isBuffering &&
+                        playerWebView?.userExplicitlyPaused != true)
                 if (readyNow && !current.isVideoReadyForDisplay) {
                     mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                    cancelFirstFrameSafetyTimeout()
                 }
                 val nextProgressState = current.copy(
                     isAtLiveEdge = atLiveEdge,
@@ -3188,11 +3310,12 @@ object NativeYouTubePlayerEngine {
                 }
                 val webView = playerWebView
                 val readyNow = current.isVideoReadyForDisplay ||
-                    isActuallyPlaying ||
-                    positionSec > 0.3 ||
-                    (isActuallyPlaying && current.isLive)
+                    (isActuallyPlaying && positionSec > 0.02)
                 if (readyNow) {
                     mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                    cancelFirstFrameSafetyTimeout()
+                } else if (isActuallyPlaying) {
+                    scheduleFirstFrameSafetyTimeout(requestId)
                 }
                 if (isActuallyPlaying || (readyNow && !current.isVideoReadyForDisplay)) {
                     enforceExpandedWebViewVisibleAndOpaque()
@@ -3400,6 +3523,91 @@ object NativeYouTubePlayerEngine {
         }
     }
 
+    private fun commitFirstFrameRenderedOnMain(requestId: Long) {
+        if (requestId != currentPlaybackRequestId) return
+        mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+        cancelFirstFrameSafetyTimeout()
+        clearMidPlaybackBufferingOnMain()
+        internalAllowPause = false
+        val current = _state.value
+        if (current.stream == null) return
+        val wasAlreadyReady = current.isVideoReadyForDisplay
+        if (!wasAlreadyReady || !current.isPlaying || current.isBuffering || current.hasFatalPlaybackError) {
+            _state.value = current.copy(
+                isExtracting = false,
+                isPlayerReady = true,
+                isBuffering = false,
+                isPlaying = true,
+                isVideoReadyForDisplay = true,
+                hasFatalPlaybackError = false
+            )
+        }
+        enforceExpandedWebViewVisibleAndOpaque()
+        // Apply deferred 144p (Data Saver) step-down ONLY after hardware decoder rendered frame 1
+        if (pendingInitialDataSaverRequestId == currentPlaybackRequestId &&
+            pendingInitialDataSaverRequestId > 0L
+        ) {
+            pendingInitialDataSaverRequestId = -1L
+            if (shouldActivateBackgroundDataSaver(_state.value)) {
+                applySilentDataSaverStepDownInWebView()
+            }
+        }
+        val streamTitle = current.stream.let { "${it.title} • ${it.author}" }
+        playerWebView?.apply {
+            isPlayerSessionActive = true
+            userExplicitlyPaused = false
+            updateMediaPlayingState(true)
+            androidMediaBridge.onMediaStateChanged(true, streamTitle)
+        }
+        syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
+    }
+
+    private fun dispatchIframeLoadVideoById(
+        videoId: String,
+        requestId: Long,
+        targetYtLevel: String,
+        startSeconds: Int,
+        maxAudioEnabled: Boolean,
+        audioFadeEnabled: Boolean,
+        isLiveMode: Boolean
+    ) {
+        val webView = playerWebView ?: return
+        val safeVidJs = JSONObject.quote(videoId)
+        val quotedYtQuality = JSONObject.quote(targetYtLevel)
+        internalAllowPause = true
+        mainHandler.postDelayed(
+            {
+                if (currentPlaybackRequestId == requestId) {
+                    internalAllowPause = false
+                }
+            },
+            600L
+        )
+        webView.evaluateJavascript(
+            """
+            (function() {
+                window.__bravoUserMuted = false;
+                window.__bravoUserPaused = false;
+                window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
+                window.__vidtubeAudioFadeEnabled = $audioFadeEnabled;
+                window.__vidtubeIsLive = $isLiveMode;
+                if (typeof window.bravoSetMaxAudioEnabled === 'function') {
+                    window.bravoSetMaxAudioEnabled($maxAudioEnabled);
+                }
+                if (typeof window.bravoSetAudioFadeEnabled === 'function') {
+                    window.bravoSetAudioFadeEnabled($audioFadeEnabled);
+                }
+                if (window.bravoLoadVideo) {
+                    window.bravoLoadVideo($safeVidJs, $requestId, $quotedYtQuality, $startSeconds);
+                } else if (window.bravoLoadVideoById) {
+                    window.bravoLoadVideoById($safeVidJs, $quotedYtQuality, $requestId, $startSeconds);
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun handleActiveVideoChangedOnMain(
         rawVideoId: String,
         rawTitle: String,
@@ -3517,11 +3725,14 @@ object NativeYouTubePlayerEngine {
     private fun activateDirectWatchFallback(videoId: String) {
         val webView = playerWebView ?: return
         clearMidPlaybackBufferingOnMain()
+        cancelFirstFrameSafetyTimeout()
+        cancelPendingWarmStartLoad()
         internalAllowPause = false
         webView.isPlayerSessionActive = true
         webView.userExplicitlyPaused = false
         webView.ensureAwakeAndVisible()
         isIframeShellLoaded = false
+        isIframeShellWarming = false
         isDirectWatchFallbackActive = true
         currentLoadedVideoId = videoId
         _state.value = _state.value.copy(
@@ -3544,6 +3755,9 @@ object NativeYouTubePlayerEngine {
         val tabId = current.activeTabId ?: return
         currentLoadedVideoId = ""
         isIframeShellLoaded = false
+        isIframeShellWarming = false
+        cancelPendingWarmStartLoad()
+        cancelFirstFrameSafetyTimeout()
         isDirectWatchFallbackActive = false
         playExtractedStream(context, tabId, stream, coolEcoMode)
     }
@@ -3560,6 +3774,9 @@ object NativeYouTubePlayerEngine {
         )
         currentLoadedVideoId = ""
         isIframeShellLoaded = false
+        isIframeShellWarming = false
+        cancelPendingWarmStartLoad()
+        cancelFirstFrameSafetyTimeout()
         isDirectWatchFallbackActive = false
         playExtractedStream(context, tabId, stream, coolEcoMode)
     }
@@ -3940,6 +4157,12 @@ object NativeYouTubePlayerEngine {
         lastProgressSaveAtMs = 0L
         lastSavedVideoId = ""
 
+        // Cancel any lingering background-resume / quality-restore / warm-start timers on fresh foreground tap
+        cancelPendingForegroundQualityRestore()
+        cancelPendingResumeSurfaceResize()
+        cancelFirstFrameSafetyTimeout()
+        cancelPendingWarmStartLoad()
+
         // Synchronous 0ms state update BEFORE triggering any WebView command:
         // Increment monotonic playbackRequestId, set isVideoReadyForDisplay = false,
         // update videoId/stream, and reset captionsEnabled = false, positionMs = 0L, durationMs = 0L, hasFatalPlaybackError = false.
@@ -3983,16 +4206,9 @@ object NativeYouTubePlayerEngine {
         )
         scheduleFatalPlaybackTimeout()
 
-        // Safety fallback if the player composable is not yet mounted to run its 1-frame barrier LaunchedEffect
-        val appCtx = context.applicationContext
-        mainHandler.postDelayed(
-            {
-                if (currentPlaybackRequestId == reqId && committedWebViewRequestId != reqId) {
-                    commitPendingWebViewLoad(appCtx, reqId, coolEcoMode)
-                }
-            },
-            48L
-        )
+        // Zero artificial startup delay: commit the WebView load immediately on the main thread
+        // (Compose paints the opaque #0A0C10 curtain synchronously from isVideoReadyForDisplay = false).
+        commitPendingWebViewLoad(context.applicationContext, reqId, coolEcoMode)
     }
 
     /**
@@ -4064,42 +4280,23 @@ object NativeYouTubePlayerEngine {
         pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDirectSwitchRunnable = null
 
-        // Reuse the SAME IFrame player instance when switching to a new video
+        // 1. Instant IFrame Reuse: ALWAYS reuse the warm/healthy YouTube IFrame player via loadVideoById()
         if (isIframeShellLoaded && !isDirectWatchFallbackActive) {
-            internalAllowPause = true
-            mainHandler.postDelayed(
-                {
-                    if (currentPlaybackRequestId == requestId) {
-                        internalAllowPause = false
-                    }
-                },
-                600L
+            dispatchIframeLoadVideoById(
+                videoId = stream.videoId,
+                requestId = requestId,
+                targetYtLevel = targetYtLevel,
+                startSeconds = startSec,
+                maxAudioEnabled = maxAudioEnabled,
+                audioFadeEnabled = audioFadeEnabled,
+                isLiveMode = isLiveMode
             )
-            webView.evaluateJavascript(
-                """
-                (function() {
-                    window.__bravoUserMuted = false;
-                    window.__bravoUserPaused = false;
-                    window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
-                    window.__vidtubeAudioFadeEnabled = $audioFadeEnabled;
-                    window.__vidtubeIsLive = $isLiveMode;
-                    if (typeof window.bravoSetMaxAudioEnabled === 'function') {
-                        window.bravoSetMaxAudioEnabled($maxAudioEnabled);
-                    }
-                    if (typeof window.bravoSetAudioFadeEnabled === 'function') {
-                        window.bravoSetAudioFadeEnabled($audioFadeEnabled);
-                    }
-                    if (window.bravoLoadVideo) {
-                        window.bravoLoadVideo($safeVidJs, $requestId, $quotedYtQuality, $startSec);
-                    } else if (window.bravoLoadVideoById) {
-                        window.bravoLoadVideoById($safeVidJs, $quotedYtQuality, $requestId, $startSec);
-                    }
-                })();
-                """.trimIndent(),
-                null
-            )
-        } else {
-            val shouldFadeOutDirectWatch = isDirectWatchFallbackActive && audioFadeEnabled && wasPlayingBeforePendingSwitch
+            return
+        }
+
+        fun loadFreshWrapperNow() {
+            if (currentPlaybackRequestId != requestId) return
+            cancelPendingWarmStartLoad()
             val html = buildIframeWrapperHtml(
                 initialVideoId = stream.videoId,
                 initialRequestId = requestId,
@@ -4111,41 +4308,45 @@ object NativeYouTubePlayerEngine {
                 initialIsLiveMode = isLiveMode,
                 initialStartSeconds = startSec
             )
-            fun loadFreshWrapperNow() {
-                if (currentPlaybackRequestId != requestId) return
-                internalAllowPause = false
-                isIframeShellLoaded = false
-                isDirectWatchFallbackActive = false
-                webView.loadDataWithBaseURL(
-                    "https://www.youtube.com",
-                    html,
-                    "text/html",
-                    "UTF-8",
-                    null
-                )
-            }
-            if (shouldFadeOutDirectWatch) {
-                webView.evaluateJavascript(
-                    """
-                    (function() {
-                        window.__vidtubeAudioFadeEnabled = true;
-                        if (typeof window.__vidtubeFadeTo === 'function') {
-                            window.__vidtubeFadeTo(0.0, 200);
-                        }
-                    })();
-                    """.trimIndent(),
-                    null
-                )
-                val switchTask = Runnable {
-                    pendingDirectSwitchRunnable = null
+            internalAllowPause = false
+            isIframeShellLoaded = false
+            isIframeShellWarming = false
+            isDirectWatchFallbackActive = false
+            webView.loadDataWithBaseURL(
+                "https://www.youtube.com",
+                html,
+                "text/html",
+                "UTF-8",
+                null
+            )
+        }
+
+        // 2. If cold-start pre-warm is currently in flight, attach this video request to fire the instant onReady completes
+        if (isIframeShellWarming && !isDirectWatchFallbackActive) {
+            pendingWarmStartLoad = PendingWarmStartLoad(
+                requestId = requestId,
+                videoId = stream.videoId,
+                targetYtLevel = targetYtLevel,
+                startSeconds = startSec,
+                captionsEnabled = captionsEnabled,
+                maxAudioEnabled = maxAudioEnabled,
+                audioFadeEnabled = audioFadeEnabled,
+                isLiveMode = isLiveMode,
+                playbackSpeed = current.playbackSpeed
+            )
+            val fallbackTask = Runnable {
+                pendingWarmStartFallbackRunnable = null
+                if (currentPlaybackRequestId == requestId && !isIframeShellLoaded) {
                     loadFreshWrapperNow()
                 }
-                pendingDirectSwitchRunnable = switchTask
-                mainHandler.postDelayed(switchTask, 220L)
-            } else {
-                loadFreshWrapperNow()
             }
+            pendingWarmStartFallbackRunnable = fallbackTask
+            mainHandler.postDelayed(fallbackTask, WARM_SHELL_READY_FALLBACK_MS)
+            return
         }
+
+        // 3. Cold boot or recovery from m.youtube.com/watch fallback: load fresh IFrame wrapper immediately (0ms delay)
+        loadFreshWrapperNow()
     }
 
     private fun mapOptionToYtQuality(option: YouTubeQualityOption): String {
@@ -4799,33 +5000,39 @@ object NativeYouTubePlayerEngine {
 
                     function startFirstFrameWatcher() {
                         clearFirstFrameWatcher();
+                        if (!window.__bravoCurrentVideoId) return;
                         if (window.__bravoFirstFrameFired && window.__bravoFirstFrameSentForId === window.__bravoActiveRequestId) return;
                         var attempts = 0;
                         function pollFirstFrameOnce() {
                             firstFrameCheckTimer = null;
                             try {
+                                if (!window.__bravoCurrentVideoId) return;
                                 if (window.__bravoFirstFrameFired && window.__bravoFirstFrameSentForId === window.__bravoActiveRequestId) {
                                     return;
                                 }
                                 var p = window.bravoPlayer;
                                 if (p && typeof p.getPlayerState === 'function' && typeof p.getCurrentTime === 'function') {
-                                    if (isTargetVideoCurrentlyLoaded(p) && p.getPlayerState() === 1 && p.getCurrentTime() > 0.05) {
+                                    if (isTargetVideoCurrentlyLoaded(p) && p.getPlayerState() === 1 && p.getCurrentTime() > 0.02) {
                                         window.__bravoFirstFrameFired = true;
                                         window.__bravoFirstFrameSentForId = window.__bravoActiveRequestId;
                                         window.__bravoInternalAllowPause = false;
                                         if (window.BravoPlayerBridge) {
-                                            window.BravoPlayerBridge.onFirstFramePlaying(window.__bravoActiveRequestId);
+                                            if (typeof window.BravoPlayerBridge.onFirstFrameRendered === 'function') {
+                                                window.BravoPlayerBridge.onFirstFrameRendered(window.__bravoActiveRequestId);
+                                            } else {
+                                                window.BravoPlayerBridge.onFirstFramePlaying(window.__bravoActiveRequestId);
+                                            }
                                         }
                                         return;
                                     }
                                 }
                             } catch (e) {}
                             attempts++;
-                            if (attempts < 120) {
-                                firstFrameCheckTimer = setTimeout(pollFirstFrameOnce, 100);
+                            if (attempts < 350) {
+                                firstFrameCheckTimer = setTimeout(pollFirstFrameOnce, 30);
                             }
                         }
-                        firstFrameCheckTimer = setTimeout(pollFirstFrameOnce, 90);
+                        pollFirstFrameOnce();
                     }
 
                     function clearQualityResumeTimers() {
@@ -5442,6 +5649,19 @@ object NativeYouTubePlayerEngine {
                             }
                         } catch (e) {}
                         postCaptionCommandToIframes({ __vidtubeResetCaptions: true });
+                        try {
+                            var rfFrames = document.querySelectorAll('iframe');
+                            var rfMsg = JSON.stringify({
+                                __vidtubeResetFirstFrameKey: true,
+                                videoId: String(nextVideoId || ''),
+                                requestId: reqId
+                            });
+                            for (var rfi = 0; rfi < rfFrames.length; rfi++) {
+                                if (rfFrames[rfi] && rfFrames[rfi].contentWindow) {
+                                    rfFrames[rfi].contentWindow.postMessage(rfMsg, '*');
+                                }
+                            }
+                        } catch (_) {}
                         clearFirstFrameWatcher();
                         clearQualityResumeTimers();
                         window.__bravoAutoRangeUnlockedForVid = '';
@@ -5464,7 +5684,7 @@ object NativeYouTubePlayerEngine {
                             outgoingState = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
                         } catch (e) {}
                         var fadeEnabled = (window.__vidtubeAudioFadeEnabled !== false);
-                        var isOutgoingPlaying = (outgoingState === 1 || outgoingState === 3);
+                        var isOutgoingPlaying = (outgoingState === 1);
                         var didSwitch = false;
 
                         function executeVideoSwitch() {
@@ -5516,6 +5736,14 @@ object NativeYouTubePlayerEngine {
                                 }
                                 p.loadVideoById(loadOpts);
                                 if (!isLoadAuto) {
+                                    try {
+                                        if (typeof p.setPlaybackQualityRange === 'function') {
+                                            p.setPlaybackQualityRange(initialSuggested, initialSuggested);
+                                        }
+                                        if (typeof p.setPlaybackQuality === 'function') {
+                                            p.setPlaybackQuality(initialSuggested);
+                                        }
+                                    } catch (e) {}
                                     window.bravoSetQuality(pref, true);
                                 } else {
                                     applyPreferredQualityToPlayer(p, 'default', false, true);
@@ -5527,8 +5755,8 @@ object NativeYouTubePlayerEngine {
                         }
 
                         if (fadeEnabled && isOutgoingPlaying && typeof window.__vidtubeFadeTo === 'function') {
-                            window.__vidtubeSwitchSafetyTimer = setTimeout(executeVideoSwitch, 220);
-                            window.__vidtubeFadeTo(0.0, 200, executeVideoSwitch);
+                            window.__vidtubeSwitchSafetyTimer = setTimeout(executeVideoSwitch, 75);
+                            window.__vidtubeFadeTo(0.0, 60, executeVideoSwitch);
                         } else {
                             executeVideoSwitch();
                         }
@@ -5545,14 +5773,14 @@ object NativeYouTubePlayerEngine {
                     };
 
                     window.onYouTubeIframeAPIReady = function() {
-                        window.bravoPlayer = new YT.Player('player', {
+                        var hasInitialVideo = !!(window.__bravoCurrentVideoId && String(window.__bravoCurrentVideoId).trim().length > 0);
+                        var playerConfig = {
                             width: '100%',
                             height: '100%',
-                            videoId: window.__bravoCurrentVideoId,
                             host: 'https://www.youtube-nocookie.com',
                             playerVars: {
                                 $initialStartVarLine
-                                autoplay: 1,
+                                autoplay: hasInitialVideo ? 1 : 0,
                                 mute: 0,
                                 controls: 0,
                                 fs: 0,
@@ -5565,9 +5793,17 @@ object NativeYouTubePlayerEngine {
                             },
                             events: {
                                 onReady: function(event) {
+                                    window.__bravoPlayerReady = true;
                                     syncPauseFlagsToIframes(false, false);
                                     syncMaxAudioToIframes(window.__vidtubeMaxAudioEnabled);
                                     syncAudioFadeToIframes(window.__vidtubeAudioFadeEnabled);
+                                    if (!window.__bravoCurrentVideoId) {
+                                        // Pre-warmed empty shell: report ready immediately without auto-playing
+                                        if (window.BravoPlayerBridge) {
+                                            window.BravoPlayerBridge.onPlayerReady();
+                                        }
+                                        return;
+                                    }
                                     if (window.__vidtubeAudioFadeEnabled && window.__vidtubePendingSwitchFadeIn) {
                                         postAudioFadeCmdToIframes({
                                             __vidtubeFadeCmd: 'armSwitchFadeIn',
@@ -5587,6 +5823,13 @@ object NativeYouTubePlayerEngine {
                                             window.__vidtubePreferredQuality !== 'auto' &&
                                             window.__vidtubePreferredQuality !== 'default'
                                         ) {
+                                            var initQ = (window.__vidtubePreferredQuality === 'max_available') ? 'highres' : window.__vidtubePreferredQuality;
+                                            if (typeof event.target.setPlaybackQualityRange === 'function') {
+                                                event.target.setPlaybackQualityRange(initQ, initQ);
+                                            }
+                                            if (typeof event.target.setPlaybackQuality === 'function') {
+                                                event.target.setPlaybackQuality(initQ);
+                                            }
                                             window.bravoSetQuality(window.__vidtubePreferredQuality, true);
                                         } else {
                                             applyPreferredQualityToPlayer(event.target, 'default', false, true);
@@ -5770,12 +6013,16 @@ object NativeYouTubePlayerEngine {
                                     }
                                     postAudioFadeCmdToIframes({ __vidtubeFadeCmd: 'resetVolume' });
                                     var code = (event && typeof event.data === 'number') ? event.data : -1;
-                                    if (window.BravoPlayerBridge) {
+                                    if (window.__bravoCurrentVideoId && window.BravoPlayerBridge) {
                                         window.BravoPlayerBridge.onPlayerError(code);
                                     }
                                 }
                             }
-                        });
+                        };
+                        if (hasInitialVideo) {
+                            playerConfig.videoId = window.__bravoCurrentVideoId;
+                        }
+                        window.bravoPlayer = new YT.Player('player', playerConfig);
                     };
                 </script>
                 <script src="https://www.youtube.com/iframe_api" async></script>
@@ -6738,12 +6985,16 @@ object NativeYouTubePlayerEngine {
         mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
         mainHandler.removeCallbacks(clearFullscreenGuardRunnable)
         mainHandler.removeCallbacks(postTransitionWakeRunnable)
+        cancelFirstFrameSafetyTimeout()
+        cancelPendingWarmStartLoad()
         clearMidPlaybackBufferingOnMain()
         pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDirectSwitchRunnable = null
         wasPlayingBeforePendingSwitch = false
         isTransitioningFullscreen = false
-        isIframeShellLoaded = false
+        val keepWarmIframeShell = isIframeShellLoaded && !isDirectWatchFallbackActive
+        isIframeShellLoaded = keepWarmIframeShell
+        isIframeShellWarming = false
         isDirectWatchFallbackActive = false
         currentLoadedVideoId = ""
         internalAllowPause = true
@@ -6759,6 +7010,7 @@ object NativeYouTubePlayerEngine {
                         if (typeof window.__vidtubeCancelFade === 'function') {
                             window.__vidtubeCancelFade(true);
                         }
+                        window.__bravoCurrentVideoId = '';
                         window.__bravoInternalAllowPause = true;
                         window.__bravoUserPaused = true;
                         if (window.bravoPlayer && typeof window.bravoPlayer.stopVideo === 'function') {
@@ -6771,8 +7023,10 @@ object NativeYouTubePlayerEngine {
                 """.trimIndent(),
                 null
             )
-            webView.loadUrl("about:blank")
-            runCatching { webView.onPause() }
+            if (!keepWarmIframeShell) {
+                webView.loadUrl("about:blank")
+                runCatching { webView.onPause() }
+            }
         }
 
         _progressState.value = PlaybackProgressState()
@@ -7030,15 +7284,11 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // One-Frame Paint Barrier Before Unloading or Switching the WebView:
-    // Guarantee the opaque #0A0C10 spinning-wheel overlay is painted on screen on Frame 1
-    // BEFORE instructing the WebView to load or switch to the new videoId.
+    // Immediate WebView load safety catch-up (already committed synchronously in playExtractedStream with 0ms delay)
     LaunchedEffect(playerState.videoId, playerState.playbackRequestId) {
         val reqId = playerState.playbackRequestId
         val vid = playerState.videoId
         if (vid.isNullOrBlank() || reqId <= 0L) return@LaunchedEffect
-        withFrameNanos { }
-        awaitFrame()
         NativeYouTubePlayerEngine.commitPendingWebViewLoad(
             context = context,
             requestId = reqId,
@@ -7046,8 +7296,8 @@ fun BravoNativeYouTubePlayer(
         )
     }
 
-    // Sync selectedQuality to the active player whenever selectedQuality, isPlayerReady, or videoId changes
-    LaunchedEffect(playerState.selectedQuality, playerState.isPlayerReady, playerState.videoId) {
+    // Sync selectedQuality only when the user's selected quality changes while an active player is ready
+    LaunchedEffect(playerState.selectedQuality) {
         if (!playerState.isPlayerReady || playerState.videoId.isNullOrBlank()) return@LaunchedEffect
         NativeYouTubePlayerEngine.syncSelectedQualityToActivePlayer()
     }
@@ -9292,31 +9542,16 @@ private fun BravoVideoLoadingCurtainOverlay(
     onSwitchToWebPlayer: (videoId: String) -> Unit
 ) {
     val context = LocalContext.current
-    val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
-    val currentTimeSeconds = progressState.positionMs / 1000f
-    val isPlaybackActiveOrAdvancing = playerState.isPlaying || currentTimeSeconds > 0f
-    val showCurtain = !playerState.isVideoReadyForDisplay &&
-        !playerState.isAudioOnlyMode &&
-        !isPlaybackActiveOrAdvancing
+    // Snap curtain off in 0ms the exact instant the first video frame renders (isVideoReadyForDisplay == true).
+    // Never dismiss early on UNSTARTED / BUFFERING / CUED, and never linger with a fade-out tail.
+    val showCurtain = !playerState.isVideoReadyForDisplay && !playerState.isAudioOnlyMode
 
-    val curtainFadeOutAlpha by animateFloatAsState(
-        targetValue = if (showCurtain) 1f else 0f,
-        animationSpec = if (showCurtain || isPlaybackActiveOrAdvancing) snap() else tween(durationMillis = 180),
-        label = "bravo_loading_curtain_alpha"
-    )
-    val effectiveCurtainAlpha = when {
-        isPlaybackActiveOrAdvancing -> 0f
-        showCurtain -> 1f
-        else -> curtainFadeOutAlpha
-    }
-
-    if (effectiveCurtainAlpha > 0.001f) {
+    if (showCurtain) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(10f)
-                .graphicsLayer { alpha = effectiveCurtainAlpha }
                 .background(Color(0xFF0A0C10))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
