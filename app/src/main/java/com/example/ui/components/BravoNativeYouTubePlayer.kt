@@ -1913,7 +1913,7 @@ object NativeYouTubePlayerEngine {
                 var css =
                     'html, body { ' +
                     'overflow: hidden !important; margin: 0 !important; padding: 0 !important; ' +
-                    'width: 100vw !important; height: 100vh !important; background: #0B0E14 !important; } ' +
+                    'width: 100vw !important; height: 100vh !important; background: transparent !important; } ' +
                     'ytm-app { ' +
                     'overflow: hidden !important; margin: 0 !important; padding: 0 !important; ' +
                     'width: 100vw !important; height: 100vh !important; background: transparent !important; } ' +
@@ -1937,10 +1937,10 @@ object NativeYouTubePlayerEngine {
                     'margin: 0 !important; padding: 0 !important; overflow: hidden !important; direction: ltr !important; } ' +
                     '#player-container-id { ' +
                     'position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
-                    'z-index: 9999 !important; background: transparent !important; } ' +
-                    '#player, #movie_player, .html5-video-player, .html5-video-container { ' +
-                    'background: transparent !important; } ' +
-                    'video.html5-main-video { ' +
+                    'z-index: 9999 !important; background: transparent !important; opacity: 1 !important; visibility: visible !important; } ' +
+                    '#player, #movie_player, .html5-video-player, .html5-video-container, iframe { ' +
+                    'background: transparent !important; opacity: 1 !important; visibility: visible !important; } ' +
+                    'video, video.html5-main-video { ' +
                     'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
                     'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
                     'margin: 0 !important; object-fit: contain !important; object-position: center center !important; ' +
@@ -2021,8 +2021,9 @@ object NativeYouTubePlayerEngine {
                 'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
                 'margin: 0 !important; padding: 0 !important; overflow: hidden !important; direction: ltr !important; } ' +
                 '#player-container-id, .html5-video-player { text-align: left !important; } ' +
-                '#player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container, iframe { background: transparent !important; } ' +
-                'video.html5-main-video { ' +
+                'html, body, #player, #player-container-id, #movie_player, .html5-video-player, .html5-video-container, iframe { ' +
+                'background: transparent !important; opacity: 1 !important; visibility: visible !important; } ' +
+                'video, video.html5-main-video { ' +
                 'position: fixed !important; inset: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
                 'width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; ' +
                 'margin: 0 !important; object-fit: contain !important; object-position: center center !important; ' +
@@ -2234,9 +2235,9 @@ object NativeYouTubePlayerEngine {
      *    AFTER hardware video decoding initializes cleanly.
      * 2. After playback starts (`playing` event or `YT.PlayerState.PLAYING`), runs a single
      *    1200ms check guarded per `videoId` (never loops): if `!video.paused && video.currentTime > 0.5`,
-     *    enforces `visibility: visible` + `opacity: 1`, nudges the compositor via `translateZ(0.01px)`
-     *    -> next `requestAnimationFrame` `translateZ(0)`, requests `webView.invalidate()`, and if
-     *    `video.videoWidth === 0` (stalled hardware decoder) on non-live videos, triggers a single
+     *    enforces `visibility: visible`, `opacity: 1`, and `transform: none` (never applying 3D
+     *    transforms that detach Android WebView's hardware video plane), requests `webView.invalidate()`,
+     *    and if `video.videoWidth === 0` (stalled hardware decoder) on non-live videos, triggers a single
      *    automatic `seekTo(video.currentTime, true)` recovery (max 1 retry per video).
      */
     private const val VIDEO_DECODER_WATCHDOG_DOCUMENT_START_SCRIPT = """
@@ -2319,16 +2320,11 @@ object NativeYouTubePlayerEngine {
                     checkAndReportFirstDecodedFrame(v, vidKey);
                     if (v.paused || v.ended || !(v.currentTime > 0.5)) return;
 
-                    // Always enforce visible video surface + compositor nudge + WebView invalidation
+                    // Enforce visible, untransformed <video> surface (never apply 3D transforms that detach Chromium's hardware video plane)
                     try {
                         v.style.setProperty('visibility', 'visible', 'important');
                         v.style.setProperty('opacity', '1', 'important');
-                        v.style.setProperty('transform', 'translateZ(0.01px)', 'important');
-                        requestAnimationFrame(function() {
-                            try {
-                                v.style.setProperty('transform', 'translateZ(0)', 'important');
-                            } catch (_) {}
-                        });
+                        v.style.setProperty('transform', 'none', 'important');
                     } catch (_) {}
 
                     try {
@@ -2448,7 +2444,10 @@ object NativeYouTubePlayerEngine {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            visibility = View.VISIBLE
+            alpha = 1f
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             pinImportantRendererPriority()
             isVerticalScrollBarEnabled = false
@@ -2456,6 +2455,19 @@ object NativeYouTubePlayerEngine {
             overScrollMode = View.OVER_SCROLL_NEVER
             clipToOutline = true
             backgroundPlaybackEnabled = true
+            var initialAttachResumed = false
+            addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        if (!initialAttachResumed) {
+                            initialAttachResumed = true
+                            runCatching { onResume() }
+                        }
+                    }
+
+                    override fun onViewDetachedFromWindow(v: View) = Unit
+                }
+            )
 
             settings.apply {
                 javaScriptEnabled = true
@@ -2719,7 +2731,7 @@ object NativeYouTubePlayerEngine {
             return existing
         }
         val frame = FrameLayout(context.applicationContext).apply {
-            setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             clipChildren = true
             clipToPadding = true
@@ -2760,7 +2772,9 @@ object NativeYouTubePlayerEngine {
 
         @JavascriptInterface
         fun getPreferredYtQuality(): String {
-            if (isDataSaverStepDownActive) return "tiny"
+            if (isDataSaverStepDownActive && (isTrueBackgroundForDataSaver || activeSessionIsMusic)) {
+                return "tiny"
+            }
             return mapOptionToYtQuality(_state.value.selectedQuality)
         }
 
@@ -3833,6 +3847,7 @@ object NativeYouTubePlayerEngine {
             if (!exitingFromPip) {
                 webView.ensureAwakeAndVisible()
             }
+            enforceExpandedWebViewVisibleAndOpaque()
             webView.evaluateJavascript(
                 """
                 (function() {
@@ -3866,6 +3881,14 @@ object NativeYouTubePlayerEngine {
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
         activeSessionIsMusic = isMusicSession
+        val foregroundNonMusicLaunch = !isTrueBackgroundForDataSaver && !isMusicSession
+        if (foregroundNonMusicLaunch) {
+            cancelPendingForegroundQualityRestore()
+            isDataSaverStepDownActive = false
+            savedForegroundMode = null
+            savedForegroundQuality = null
+            savedForegroundOption = null
+        }
         val effectiveStartSec = if (!isLiveStream && !isMusicSession && startSeconds >= 10) {
             startSeconds
         } else {
@@ -3900,6 +3923,7 @@ object NativeYouTubePlayerEngine {
             availableYtQualityLevels = emptyList(),
             isAudioOnlyMode = isAudioOnly,
             isMusicSessionActive = isMusicSession,
+            isBackgroundDataSaverActive = if (foregroundNonMusicLaunch) false else _state.value.isBackgroundDataSaverActive,
             isMuted = false,
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
@@ -4123,7 +4147,7 @@ object NativeYouTubePlayerEngine {
                         max-height: 100vh !important;
                         overflow: hidden !important;
                         direction: ltr !important;
-                        background: #0B0E14 !important;
+                        background: transparent !important;
                     }
                     html.vidtube-cc-off .ytp-caption-window-container,
                     html.vidtube-cc-off .caption-window {
@@ -6065,6 +6089,8 @@ object NativeYouTubePlayerEngine {
         val stream = stateSnapshot.stream ?: return false
         if (stateSnapshot.isLive || stream.isLive) return false
         if (stateSnapshot.isAudioOnlyMode) return false
+        // NEVER step down to 144p on a normal foreground non-Music video launch
+        if (!isTrueBackgroundForDataSaver && !activeSessionIsMusic) return false
         return isTrueBackgroundForDataSaver || activeSessionIsMusic
     }
 
@@ -6180,6 +6206,7 @@ object NativeYouTubePlayerEngine {
      */
     private fun applySilentDataSaverStepDownInWebView() {
         if (exitingFromPip) return
+        if (!isTrueBackgroundForDataSaver && !activeSessionIsMusic) return
         val webView = playerWebView ?: return
         if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
         if (currentLoadedVideoId.isBlank()) return
@@ -6779,6 +6806,9 @@ object NativeYouTubePlayerEngine {
         isSurfaceMinimized = isMinimized
         val targetAlpha = if (isMinimized) 0f else 1f
         playerWebView?.let { wv ->
+            if (!isMinimized && wv.layerType != View.LAYER_TYPE_HARDWARE) {
+                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            }
             if (wv.visibility != View.VISIBLE) {
                 wv.visibility = View.VISIBLE
             }
@@ -6804,6 +6834,9 @@ object NativeYouTubePlayerEngine {
     private fun enforceExpandedWebViewVisibleAndOpaque() {
         if (isSurfaceMinimized || _state.value.isAudioOnlyMode) return
         playerWebView?.let { wv ->
+            if (wv.layerType != View.LAYER_TYPE_HARDWARE) {
+                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            }
             if (wv.visibility != View.VISIBLE) {
                 wv.visibility = View.VISIBLE
             }
@@ -7027,28 +7060,41 @@ fun BravoNativeYouTubePlayer(
         contentAlignment = Alignment.Center,
         modifier = containerModifier
     ) {
-        // 1. Single never-detached AndroidView hosting the transparent BackgroundAwareWebView
+        // 1. Single never-detached AndroidView hosting the hardware-accelerated transparent BackgroundAwareWebView
         AndroidView(
             factory = {
                 (persistentHolder.parent as? ViewGroup)?.removeView(persistentHolder)
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
                 persistentHolder
             },
-            update = {
-                // Keep persistentHolder mounted in-place without detaching or removing children
+            update = { holder ->
+                // Keep persistentHolder mounted in-place without detaching or removing children.
+                // webView.alpha = 0f is strictly scoped to isMinimized == true; immediately restore
+                // alpha = 1f and View.VISIBLE whenever expanded (!isMinimized && !isAudioOnly).
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
+                if (!isFullyMinimized && !playerState.isAudioOnlyMode) {
+                    if (holder.visibility != View.VISIBLE) holder.visibility = View.VISIBLE
+                    if (holder.alpha != 1f) holder.alpha = 1f
+                    for (i in 0 until holder.childCount) {
+                        val child = holder.getChildAt(i)
+                        if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
+                        if (child.alpha != 1f) child.alpha = 1f
+                        if (child.layerType != View.LAYER_TYPE_HARDWARE) {
+                            child.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        }
+                    }
+                }
             },
             modifier = Modifier
                 .fillMaxSize()
                 .align(Alignment.Center)
-                .clipToBounds()
         )
 
         // Shared controls visibility & smooth cross-fade alpha (auto-hides in Audio-Only mode too)
         val shouldShowFullControls = !isCompactMiniMode &&
             !isFullyMinimized &&
             (controlsVisible || !playerState.isPlaying || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
-            playerState.isVideoReadyForDisplay
+            (playerState.isVideoReadyForDisplay || playerState.isPlaying)
         val controlsOverlayAlpha by animateFloatAsState(
             targetValue = if (shouldShowFullControls) 1f else 0f,
             animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
@@ -7431,6 +7477,7 @@ fun BravoNativeYouTubePlayer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .background(Color.Transparent)
                     .then(buildPlayerGestureModifier(isControlsOverlayLayer = false))
                     .testTag("native_yt_tap_overlay")
             )
@@ -7448,21 +7495,13 @@ fun BravoNativeYouTubePlayer(
         val playerPanelSurface = Color(0xEE11161F)
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
-        // 4. Native Bravo Video Controls Overlay (GPU-accelerated smooth fade via animateFloatAsState + graphicsLayer)
+        // 4. Native Bravo Video Controls Overlay (subtle translucent scrim when tapped open, transparent when hidden)
         if (controlsOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = controlsOverlayAlpha }
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.72f),
-                                Color.Black.copy(alpha = 0.20f),
-                                Color.Black.copy(alpha = 0.82f)
-                            )
-                        )
-                    )
+                    .background(if (shouldShowFullControls) Color(0x55000000) else Color.Transparent)
                     .then(
                         if (shouldShowFullControls) {
                             buildPlayerGestureModifier(isControlsOverlayLayer = true)
@@ -9202,17 +9241,22 @@ private fun BravoVideoLoadingCurtainOverlay(
 ) {
     val context = LocalContext.current
     val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
-    val isPlaybackAdvancing = playerState.isPlaying || progressState.positionMs > 300L
-    val showLoadingCurtain = !playerState.isVideoReadyForDisplay &&
+    val currentTimeSeconds = progressState.positionMs / 1000f
+    val isPlaybackActiveOrAdvancing = playerState.isPlaying || currentTimeSeconds > 0f
+    val showCurtain = !playerState.isVideoReadyForDisplay &&
         !playerState.isAudioOnlyMode &&
-        !isPlaybackAdvancing
+        !isPlaybackActiveOrAdvancing
 
     val curtainFadeOutAlpha by animateFloatAsState(
-        targetValue = if (showLoadingCurtain) 1f else 0f,
-        animationSpec = if (showLoadingCurtain) snap() else tween(durationMillis = 200),
+        targetValue = if (showCurtain) 1f else 0f,
+        animationSpec = if (showCurtain || isPlaybackActiveOrAdvancing) snap() else tween(durationMillis = 180),
         label = "bravo_loading_curtain_alpha"
     )
-    val effectiveCurtainAlpha = if (showLoadingCurtain) 1f else curtainFadeOutAlpha
+    val effectiveCurtainAlpha = when {
+        isPlaybackActiveOrAdvancing -> 0f
+        showCurtain -> 1f
+        else -> curtainFadeOutAlpha
+    }
 
     if (effectiveCurtainAlpha > 0.001f) {
         Box(

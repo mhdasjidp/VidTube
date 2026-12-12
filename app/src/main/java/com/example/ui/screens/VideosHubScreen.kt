@@ -153,6 +153,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.graphics.SolidColor
@@ -4461,16 +4462,16 @@ private fun NativeVideoWatchOverlay(
         // rounded corners while Chromium continues decoding audio at 100% reliability.
         val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
         val trackedPlayerBounds = playerTargetBoundsState.value
-        val resolvedExpandedWidth = if (trackedPlayerBounds.width > 0) {
+        val resolvedExpandedWidth = (if (trackedPlayerBounds.width > 0) {
             with(density) { trackedPlayerBounds.width.toDp() }
         } else {
             expandedPlayerWidth
-        }
-        val resolvedExpandedHeight = if (trackedPlayerBounds.height > 0) {
+        }).coerceAtLeast(1.dp)
+        val resolvedExpandedHeight = (if (trackedPlayerBounds.height > 0) {
             with(density) { trackedPlayerBounds.height.toDp() }
         } else {
             expandedPlayerHeight
-        }
+        }).coerceAtLeast(1.dp)
         val expandedPlayerWidthPx = if (trackedPlayerBounds.width > 0) {
             trackedPlayerBounds.width.toFloat().coerceAtLeast(1f)
         } else {
@@ -4504,40 +4505,46 @@ private fun NativeVideoWatchOverlay(
         val currentTranslationY = expandedTopYPx + ((miniOffsetYPx - expandedTopYPx) * miniProgress) + (dismissProgress * dismissSlidePx)
         val expandedCorner = 0.dp
         val playerCornerRadius = lerp(expandedCorner, 11.dp, miniProgress)
-        val liveVideoAlpha = if (isFullyMinimized) {
-            0f
-        } else {
-            (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
+        val isRestingExpanded = !isFullyMinimized && miniProgress <= 0.001f && dismissProgress <= 0.001f
+        val liveVideoAlpha = when {
+            isFullyMinimized -> 0f
+            isRestingExpanded -> 1f
+            else -> (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
         }
 
         val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
-        val playerBoxModifier = if (isInPipMode || playerState.isFullscreen) {
-            Modifier
-                .fillMaxSize()
-                .clip(RectangleShape)
-                .clipToBounds()
-                .background(if (isInPipMode) Color.Black else Color(0xFF0B0E14))
-        } else {
-            val clipShape = if (miniProgress <= 0.001f) {
-                RectangleShape
-            } else {
-                RoundedCornerShape(playerCornerRadius)
+        val playerBoxModifier = when {
+            isInPipMode || playerState.isFullscreen -> {
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
             }
-            Modifier
-                .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
-                .graphicsLayer {
-                    transformOrigin = TransformOrigin(0f, 0f)
-                    scaleX = currentScaleX
-                    scaleY = currentScaleY
-                    translationX = currentTranslationX
-                    translationY = currentTranslationY
-                    alpha = liveVideoAlpha
-                    shape = clipShape
-                    clip = true
-                }
-                .clip(clipShape)
-                .clipToBounds()
-                .background(Color(0xFF0B0E14))
+            isRestingExpanded -> {
+                // Resting expanded Watch player (phone portrait & tablet 2-column):
+                // NEVER apply graphicsLayer alpha/clip or 0.dp sizing over the AndroidView hardware surface.
+                Modifier
+                    .offset { IntOffset(expandedLeftXPx.roundToInt(), expandedTopYPx.roundToInt()) }
+                    .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
+                    .background(Color.Black)
+            }
+            else -> {
+                val clipShape = RoundedCornerShape(playerCornerRadius)
+                Modifier
+                    .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = currentScaleX
+                        scaleY = currentScaleY
+                        translationX = currentTranslationX
+                        translationY = currentTranslationY
+                        alpha = liveVideoAlpha
+                        shape = clipShape
+                        clip = true
+                    }
+                    .clip(clipShape)
+                    .clipToBounds()
+                    .background(Color(0xFF0B0E14))
+            }
         }
 
         val currentIsInPipMode by rememberUpdatedState(isInPipMode)

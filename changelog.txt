@@ -1,1 +1,1 @@
-- Made all video quality changes silent and seamless like official YouTube with zero audio cuts, distortion, or voice quality drops
+- Fixed persistent black screen during video playback by cleaning up hardware video-layer transforms and unobstructed Watch player overlays
