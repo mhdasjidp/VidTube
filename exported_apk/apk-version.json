@@ -1,10 +1,9 @@
 {
-  "versionCode": 191,
-  "versionName": "1.0.191",
-  "publishedAt": "2026-12-13T09:10:17Z",
+  "versionCode": 194,
+  "versionName": "1.0.194",
+  "publishedAt": "2026-12-13T16:57:45Z",
   "changelog": [
-    "Restored video dislike counts on the Watch screen using the free Return YouTube Dislike service, displayed cleanly next to the Like button and hidden automatically when unavailable",
-    "Loaded dislike counts asynchronously in the background with in-memory caching so video playback starts without delay",
-    "Preserved live stream controls/DVR scrubbing, standard video reset on switch, smooth Music startup, 360p default quality locking, and seamless PiP-exit playback"
+    "Kept video quality strictly locked when locking and unlocking the phone screen (no 144p Data Saver step-down on screen lock and no quality restore on unlock) so audio playback never stalls",
+    "Preserved Return YouTube Dislike counts, live stream controls/DVR scrubbing, smooth Music startup, 360p default quality locking, and seamless PiP-exit playback"
   ]
 }

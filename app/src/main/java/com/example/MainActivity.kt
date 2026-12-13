@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.PictureInPictureUiState
@@ -15,6 +16,7 @@ import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
@@ -135,10 +137,28 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun isScreenOffOrLocked(): Boolean {
+        val powerManager = runCatching {
+            getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        val keyguardManager = runCatching {
+            getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        }.getOrNull()
+        val screenOff = powerManager?.isInteractive == false
+        val keyguardLocked = keyguardManager?.isKeyguardLocked == true
+        return screenOff || keyguardLocked
+    }
+
     private val screenUnlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume(forceResize = true)
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    NativeYouTubePlayerEngine.onScreenLocked()
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    NativeYouTubePlayerEngine.onScreenUnlocked()
+                    NativeYouTubePlayerEngine.recoverVideoSurfaceOnResume(forceResize = true)
+                }
             }
         }
     }
@@ -213,10 +233,14 @@ class MainActivity : FragmentActivity() {
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(backgroundMediaObserver)
         runCatching {
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
             ContextCompat.registerReceiver(
                 this,
                 screenUnlockReceiver,
-                IntentFilter(Intent.ACTION_USER_PRESENT),
+                screenFilter,
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
         }
@@ -567,7 +591,8 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         val pipExitQualityLocked = exitingFromPip || NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
-        if (!pipExitQualityLocked) {
+        val screenLockQualityLocked = NativeYouTubePlayerEngine.isScreenLockQualityLocked()
+        if (!pipExitQualityLocked && !screenLockQualityLocked) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
         }
@@ -624,12 +649,15 @@ class MainActivity : FragmentActivity() {
         }
         syncPipParams()
         val pipExitQualityLocked = exitingFromPip || NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
-        if (!pipExitQualityLocked) {
+        val screenLockQualityLocked = NativeYouTubePlayerEngine.isScreenLockQualityLocked()
+        if (!pipExitQualityLocked && !screenLockQualityLocked) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
             if (!NativeYouTubePlayerEngine.isActivelyPlaying()) {
                 NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
             }
+        } else if (screenLockQualityLocked && !isScreenOffOrLocked()) {
+            NativeYouTubePlayerEngine.onScreenUnlocked()
         }
     }
 
@@ -644,11 +672,16 @@ class MainActivity : FragmentActivity() {
                 exitingFromPip ||
                 NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
         )
+        val isScreenLockedNow = isScreenOffOrLocked() || NativeYouTubePlayerEngine.isScreenLocked()
         if (isExitingPipNow) {
             exitingFromPip = true
             val shouldKeepPlayingFromPip = (wasPlayingBeforePipExit || NativeYouTubePlayerEngine.isActivelyPlaying()) &&
                 !NativeYouTubePlayerEngine.isUserExplicitlyPaused()
             NativeYouTubePlayerEngine.onPipExited(wasPlayingBeforeExit = shouldKeepPlayingFromPip)
+        } else if (isScreenLockedNow) {
+            // Screen locked while playing: NEVER step down to 144p Data Saver and never restore on unlock
+            exitingFromPip = false
+            NativeYouTubePlayerEngine.onScreenLocked()
         } else if (!currentlyInPip && !isChangingConfigurations) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = true)

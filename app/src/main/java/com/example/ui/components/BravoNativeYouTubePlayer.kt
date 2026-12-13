@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
@@ -10,6 +11,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
@@ -305,6 +307,8 @@ object NativeYouTubePlayerEngine {
     private var lastCoolEcoMode: Boolean = true
     private var isHostInBackground: Boolean = false
     private var isTrueBackgroundForDataSaver: Boolean = false
+    private var isScreenLockedState: Boolean = false
+    private var isScreenLockQualityLocked: Boolean = false
     private var isDataSaverStepDownActive: Boolean = false
     private var pendingInitialDataSaverRequestId: Long = -1L
     private var isSurfaceMinimized: Boolean = false
@@ -1916,7 +1920,8 @@ object NativeYouTubePlayerEngine {
                     window.enforceBravoUnmute();
                     detectAndReportDirectLiveStatus(v);
                     reportDirectWatchQualities();
-                    if (window.__bravoQualityMode !== 'auto' &&
+                    if (window.__vidtubePipExitQualityLocked !== true &&
+                        window.__bravoQualityMode !== 'auto' &&
                         window.__vidtubePreferredQuality &&
                         window.__vidtubePreferredQuality !== 'auto' &&
                         window.__vidtubePreferredQuality !== 'default'
@@ -1975,7 +1980,8 @@ object NativeYouTubePlayerEngine {
                     var curDirectQ = (mpDirect && typeof mpDirect.getPlaybackQuality === 'function')
                         ? String(mpDirect.getPlaybackQuality() || '').trim()
                         : '';
-                    if (window.__bravoQualityMode !== 'auto' &&
+                    if (window.__vidtubePipExitQualityLocked !== true &&
+                        window.__bravoQualityMode !== 'auto' &&
                         window.__vidtubePreferredQuality &&
                         window.__vidtubePreferredQuality !== 'auto' &&
                         window.__vidtubePreferredQuality !== 'default'
@@ -3030,7 +3036,9 @@ object NativeYouTubePlayerEngine {
             if (isDataSaverStepDownActive &&
                 (isTrueBackgroundForDataSaver || activeSessionIsMusic) &&
                 !isCurrentlyInPipMode &&
-                !exitingFromPip
+                !exitingFromPip &&
+                !isScreenLockedState &&
+                !isScreenLockQualityLocked
             ) {
                 return "tiny"
             }
@@ -4265,16 +4273,67 @@ object NativeYouTubePlayerEngine {
 
     fun isExitingFromPipQualityLocked(): Boolean = exitingFromPip || isCurrentlyInPipMode
 
+    fun isScreenLocked(): Boolean = isScreenLockedState
+
+    fun isScreenLockQualityLocked(): Boolean = isScreenLockQualityLocked || isScreenLockedState
+
     fun isInPipExitResumeGuard(): Boolean = System.currentTimeMillis() < pipExitResumeGuardUntilMs
+
+    private fun isDeviceScreenOffOrLocked(context: Context? = appContext): Boolean {
+        val ctx = context ?: return false
+        val powerManager = runCatching {
+            ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        val keyguardManager = runCatching {
+            ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        }.getOrNull()
+        val screenOff = powerManager?.isInteractive == false
+        val keyguardLocked = keyguardManager?.isKeyguardLocked == true
+        return screenOff || keyguardLocked
+    }
+
+    private fun syncQualityLockToWebView() {
+        syncPipExitQualityLockToWebView(locked = exitingFromPip || isScreenLockQualityLocked)
+    }
+
+    /**
+     * Called when the device screen is turned off or locked (`ACTION_SCREEN_OFF` / `onStop`
+     * while `!PowerManager.isInteractive || KeyguardManager.isKeyguardLocked`).
+     * Never steps down to 144p Data Saver and locks quality across lock and unlock so audio
+     * playback continues smoothly without stalling.
+     */
+    fun onScreenLocked() {
+        isScreenLockedState = true
+        isScreenLockQualityLocked = true
+        isTrueBackgroundForDataSaver = false
+        cancelPendingForegroundQualityRestore()
+        cancelPendingResumeSurfaceResize()
+        pendingInitialDataSaverRequestId = -1L
+        syncQualityLockToWebView()
+    }
+
+    /**
+     * Called when the device is unlocked (`ACTION_USER_PRESENT` / `onResume` while interactive
+     * and unlocked). Never triggers a quality restore or `setPlaybackQuality` call so playback
+     * remains uninterrupted.
+     */
+    fun onScreenUnlocked() {
+        isScreenLockedState = false
+        isTrueBackgroundForDataSaver = false
+        cancelPendingForegroundQualityRestore()
+        pendingInitialDataSaverRequestId = -1L
+    }
 
     fun setInPipMode(inPip: Boolean) {
         isCurrentlyInPipMode = inPip
         if (inPip) {
             exitingFromPip = false
+            isScreenLockQualityLocked = false
+            isScreenLockedState = false
             isTrueBackgroundForDataSaver = false
             cancelPendingForegroundQualityRestore()
             pendingInitialDataSaverRequestId = -1L
-            syncPipExitQualityLockToWebView(locked = false)
+            syncQualityLockToWebView()
         }
     }
 
@@ -4316,7 +4375,7 @@ object NativeYouTubePlayerEngine {
         cancelPendingForegroundQualityRestore()
         cancelPendingResumeSurfaceResize()
         pendingInitialDataSaverRequestId = -1L
-        syncPipExitQualityLockToWebView(locked = true)
+        syncQualityLockToWebView()
 
         val webView = playerWebView ?: return
         if (_state.value.stream == null) return
@@ -4515,11 +4574,14 @@ object NativeYouTubePlayerEngine {
                 isInTreeMenuOpen = false
             )
             _state.value = nextSameState
-            val allowQualityUpdate = overrideQuality != null || !isExitingFromPipQualityLocked()
+            val allowQualityUpdate = overrideQuality != null ||
+                (!isExitingFromPipQualityLocked() && !isScreenLockQualityLocked())
             if (overrideQuality != null) {
                 exitingFromPip = false
                 pipExitResumeGuardUntilMs = 0L
-                syncPipExitQualityLockToWebView(locked = false)
+                isScreenLockQualityLocked = false
+                isScreenLockedState = false
+                syncQualityLockToWebView()
             }
             val activateDataSaverNow = allowQualityUpdate && shouldActivateBackgroundDataSaver(nextSameState)
             val targetYtLevel = if (activateDataSaverNow) {
@@ -4587,7 +4649,9 @@ object NativeYouTubePlayerEngine {
         endTemporarySpeedBoost()
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
-        syncPipExitQualityLockToWebView(locked = false)
+        isScreenLockQualityLocked = false
+        isScreenLockedState = isDeviceScreenOffOrLocked()
+        syncQualityLockToWebView()
         activeSessionIsMusic = isMusicSession
         val foregroundNonMusicLaunch = !isTrueBackgroundForDataSaver && !isMusicSession
         if (foregroundNonMusicLaunch) {
@@ -6524,8 +6588,8 @@ object NativeYouTubePlayerEngine {
         val webView = playerWebView ?: return
         val current = _state.value
         if (current.stream == null || (!isIframeShellLoaded && !isDirectWatchFallbackActive)) return
-        // Preserve locked PiP quality across PiP exit/reopen until a new video or manual quality change
-        if (exitingFromPip) {
+        // Preserve locked PiP / screen-lock quality until a new video or manual quality change
+        if (exitingFromPip || isScreenLockQualityLocked || isScreenLockedState) {
             return
         }
         // Never overwrite an active 144p Data Saver clamp (including Music session initial load)
@@ -6613,7 +6677,9 @@ object NativeYouTubePlayerEngine {
         // Respect explicit user quality selection without letting a prior data-saver snapshot overwrite it
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
-        syncPipExitQualityLockToWebView(locked = false)
+        isScreenLockQualityLocked = false
+        isScreenLockedState = false
+        syncQualityLockToWebView()
         cancelPendingForegroundQualityRestore()
         isDataSaverStepDownActive = false
         savedForegroundMode = null
@@ -6822,6 +6888,10 @@ object NativeYouTubePlayerEngine {
         if (current.backgroundDataSaverEnabled != enabled) {
             _state.value = current.copy(backgroundDataSaverEnabled = enabled)
         }
+        if (!isScreenLockedState && !isDeviceScreenOffOrLocked(context)) {
+            isScreenLockQualityLocked = false
+            syncQualityLockToWebView()
+        }
         reconcileBackgroundDataSaver()
     }
 
@@ -6843,9 +6913,14 @@ object NativeYouTubePlayerEngine {
      * the hardware video surface during the app-open animation.
      */
     fun notifyTrueBackgroundStateChanged(inTrueBackground: Boolean) {
-        if (isCurrentlyInPipMode || exitingFromPip) {
-            // Never trigger 144p Background Data Saver when entering, inside, or exiting PiP
-            // (including exiting PiP directly to background playback).
+        if (inTrueBackground && (isScreenLockedState || isDeviceScreenOffOrLocked())) {
+            // Screen locked while playing: NEVER step down to 144p Data Saver.
+            onScreenLocked()
+            return
+        }
+        if (isCurrentlyInPipMode || exitingFromPip || isScreenLockQualityLocked || isScreenLockedState) {
+            // Never trigger 144p Background Data Saver or foreground quality restore when
+            // entering, inside, or exiting PiP, or across screen lock/unlock.
             isTrueBackgroundForDataSaver = false
             cancelPendingForegroundQualityRestore()
             pendingInitialDataSaverRequestId = -1L
@@ -6860,6 +6935,11 @@ object NativeYouTubePlayerEngine {
         stateSnapshot: NativePlayerUiState = _state.value
     ): Boolean {
         if (isCurrentlyInPipMode || exitingFromPip) return false
+        if (!activeSessionIsMusic &&
+            (isScreenLockedState || isScreenLockQualityLocked || isDeviceScreenOffOrLocked())
+        ) {
+            return false
+        }
         if (!stateSnapshot.backgroundDataSaverEnabled) return false
         val stream = stateSnapshot.stream ?: return false
         if (stateSnapshot.isLive || stream.isLive) return false
@@ -6891,7 +6971,7 @@ object NativeYouTubePlayerEngine {
 
     private fun executeDeferredForegroundQualityRestore() {
         pendingForegroundQualityRestoreRunnable = null
-        if (exitingFromPip) return
+        if (exitingFromPip || isScreenLockedState || isScreenLockQualityLocked) return
         val current = _state.value
         if (current.stream == null) return
         if (shouldActivateBackgroundDataSaver(current)) return
@@ -6933,7 +7013,7 @@ object NativeYouTubePlayerEngine {
             }
             return
         }
-        if (exitingFromPip) {
+        if (exitingFromPip || isScreenLockedState || isScreenLockQualityLocked) {
             cancelPendingForegroundQualityRestore()
             pendingInitialDataSaverRequestId = -1L
             return
@@ -6976,7 +7056,12 @@ object NativeYouTubePlayerEngine {
      * touching Max Audio Quality or overwriting the user's saved foreground preference.
      */
     private fun applySilentDataSaverStepDownInWebView() {
-        if (isCurrentlyInPipMode || exitingFromPip) return
+        if (isCurrentlyInPipMode ||
+            exitingFromPip ||
+            isScreenLockedState ||
+            isScreenLockQualityLocked ||
+            isDeviceScreenOffOrLocked()
+        ) return
         if (!isTrueBackgroundForDataSaver && !activeSessionIsMusic) return
         val webView = playerWebView ?: return
         if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
@@ -7032,7 +7117,7 @@ object NativeYouTubePlayerEngine {
         restoreQuality: String,
         flushBuffer: Boolean = false
     ) {
-        if (exitingFromPip) return
+        if (exitingFromPip || isScreenLockedState || isScreenLockQualityLocked) return
         val webView = playerWebView ?: return
         if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
         if (currentLoadedVideoId.isBlank()) return
@@ -7573,6 +7658,8 @@ object NativeYouTubePlayerEngine {
         flushWatchProgress(force = true)
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
+        isScreenLockedState = false
+        isScreenLockQualityLocked = false
         pendingStartSecondsForRequest = 0
         pendingKioskSeekSeconds = 0
         activeSessionIsMusic = false
