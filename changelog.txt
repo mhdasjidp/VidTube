@@ -1,1 +1,3 @@
-- Eliminated the 1-second gap after the starting video animation and sped up video startup with instant IFrame reuse
+- Fixed 360p default quality locking consistently across video starts
+- Eliminated the brief millisecond restart glitch when starting playback
+- Prevented exiting PiP into background playback from switching to 144p or causing a 1-second pause

@@ -566,7 +566,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        val pipExitQualityLocked = exitingFromPip || NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
         if (!pipExitQualityLocked) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
@@ -588,9 +588,11 @@ class MainActivity : FragmentActivity() {
             wasPlayingBeforePipExit = false
             registerPipActionsReceiver()
             syncPipParams()
+            NativeYouTubePlayerEngine.setInPipMode(true)
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
             NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
         } else {
+            NativeYouTubePlayerEngine.setInPipMode(false)
             if (wasInPip || wasInPipModeBeforeStop) {
                 exitingFromPip = true
                 wasPlayingBeforePipExit = NativeYouTubePlayerEngine.isActivelyPlaying() &&
@@ -618,9 +620,10 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isInPictureInPictureMode) {
             isCurrentlyInPipMode = false
             _isInPictureInPictureModeFlow.value = false
+            NativeYouTubePlayerEngine.setInPipMode(false)
         }
         syncPipParams()
-        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        val pipExitQualityLocked = exitingFromPip || NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
         if (!pipExitQualityLocked) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = false)
@@ -633,14 +636,28 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-        val pipExitQualityLocked = exitingFromPip && NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
-        if (!currentlyInPip && !isChangingConfigurations && !pipExitQualityLocked) {
+        // Detect exiting PiP to background EVEN when Android invokes onStop() before onPictureInPictureModeChanged(false).
+        // Never step down to 144p Background Data Saver when exiting PiP for background playback.
+        val isExitingPipNow = !currentlyInPip && (
+            wasInPipModeBeforeStop ||
+                isCurrentlyInPipMode ||
+                exitingFromPip ||
+                NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
+        )
+        if (isExitingPipNow) {
+            exitingFromPip = true
+            val shouldKeepPlayingFromPip = (wasPlayingBeforePipExit || NativeYouTubePlayerEngine.isActivelyPlaying()) &&
+                !NativeYouTubePlayerEngine.isUserExplicitlyPaused()
+            NativeYouTubePlayerEngine.onPipExited(wasPlayingBeforeExit = shouldKeepPlayingFromPip)
+        } else if (!currentlyInPip && !isChangingConfigurations) {
             exitingFromPip = false
             NativeYouTubePlayerEngine.notifyTrueBackgroundStateChanged(inTrueBackground = true)
         }
-        if (wasInPipModeBeforeStop && !currentlyInPip) {
+        if ((wasInPipModeBeforeStop || isCurrentlyInPipMode) && !currentlyInPip) {
             wasInPipModeBeforeStop = false
-            val shouldKeepPlayingFromPip = wasPlayingBeforePipExit &&
+            isCurrentlyInPipMode = false
+            _isInPictureInPictureModeFlow.value = false
+            val shouldKeepPlayingFromPip = (wasPlayingBeforePipExit || NativeYouTubePlayerEngine.isActivelyPlaying()) &&
                 !NativeYouTubePlayerEngine.isUserExplicitlyPaused()
             wasPlayingBeforePipExit = false
             unregisterPipActionsReceiver()

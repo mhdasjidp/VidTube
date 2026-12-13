@@ -339,7 +339,13 @@ object NativeYouTubePlayerEngine {
     private var qualitySwitchResumeGuardUntilMs: Long = 0L
 
     @Volatile
+    private var isCurrentlyInPipMode: Boolean = false
+
+    @Volatile
     private var exitingFromPip: Boolean = false
+
+    @Volatile
+    private var lastPipExitedAtMs: Long = 0L
 
     @Volatile
     private var pipExitResumeGuardUntilMs: Long = 0L
@@ -3848,38 +3854,76 @@ object NativeYouTubePlayerEngine {
         return playerWebView?.userExplicitlyPaused == true
     }
 
-    fun isExitingFromPipQualityLocked(): Boolean = exitingFromPip
+    fun isExitingFromPipQualityLocked(): Boolean = exitingFromPip || isCurrentlyInPipMode
 
     fun isInPipExitResumeGuard(): Boolean = System.currentTimeMillis() < pipExitResumeGuardUntilMs
 
+    fun setInPipMode(inPip: Boolean) {
+        isCurrentlyInPipMode = inPip
+        if (inPip) {
+            exitingFromPip = false
+            isTrueBackgroundForDataSaver = false
+            cancelPendingForegroundQualityRestore()
+            pendingInitialDataSaverRequestId = -1L
+            syncPipExitQualityLockToWebView(locked = false)
+        }
+    }
+
+    private fun syncPipExitQualityLockToWebView(locked: Boolean) {
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    window.__vidtubePipExitQualityLocked = $locked;
+                    var frames = document.querySelectorAll('iframe');
+                    var msg = JSON.stringify({ __vidtubeSetPipExitQualityLock: $locked });
+                    for (var i = 0; i < frames.length; i++) {
+                        if (frames[i] && frames[i].contentWindow) {
+                            frames[i].contentWindow.postMessage(msg, '*');
+                        }
+                    }
+                } catch (_) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
     /**
-     * Called when transitioning out of Picture-in-Picture mode (`true -> false`).
-     * - Locks current video quality (`exitingFromPip = true`) across PiP exit and any subsequent
-     *   app reopen until a new video starts or the user manually changes quality.
+     * Called when transitioning out of Picture-in-Picture mode (`true -> false`), including
+     * when exiting PiP directly into background playback.
+     * - Locks current video quality (`exitingFromPip = true`) in both Kotlin and JS (wrapper + iframe)
+     *   so Background Data Saver (`144p`) NEVER triggers on PiP exit and playback never pauses.
      * - Never pauses, never calls `webView.onPause()` / `onResume()`, never reloads, never seeks,
      *   and never alters playback quality.
-     * - Keeps the `HTMLMediaElement.prototype.pause` guard active and arms bounded auto-resume
-     *   if the video was actively playing right before PiP exit and not paused by the user.
      */
     fun onPipExited(wasPlayingBeforeExit: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        val alreadyLockedRecently = exitingFromPip && (nowMs - lastPipExitedAtMs) < 500L
+        isCurrentlyInPipMode = false
         exitingFromPip = true
+        lastPipExitedAtMs = nowMs
+        isTrueBackgroundForDataSaver = false
         cancelPendingForegroundQualityRestore()
         cancelPendingResumeSurfaceResize()
         pendingInitialDataSaverRequestId = -1L
+        syncPipExitQualityLockToWebView(locked = true)
 
         val webView = playerWebView ?: return
         if (_state.value.stream == null) return
         if (!wasPlayingBeforeExit || webView.userExplicitlyPaused) return
 
         internalAllowPause = false
-        val guardUntil = System.currentTimeMillis() + 3_000L
+        val guardUntil = nowMs + 3_000L
         pipExitResumeGuardUntilMs = guardUntil
         if (qualitySwitchResumeGuardUntilMs < guardUntil) {
             qualitySwitchResumeGuardUntilMs = guardUntil
         }
         webView.isPlayerSessionActive = true
         webView.userExplicitlyPaused = false
-        ensurePipExitPlaybackContinuity("[150, 450, 900]")
+        if (!alreadyLockedRecently) {
+            ensurePipExitPlaybackContinuity("[150, 450, 900]")
+        }
     }
 
     /**
@@ -4061,10 +4105,11 @@ object NativeYouTubePlayerEngine {
                 isInTreeMenuOpen = false
             )
             _state.value = nextSameState
-            val allowQualityUpdate = overrideQuality != null || !exitingFromPip
+            val allowQualityUpdate = overrideQuality != null || !isExitingFromPipQualityLocked()
             if (overrideQuality != null) {
                 exitingFromPip = false
                 pipExitResumeGuardUntilMs = 0L
+                syncPipExitQualityLockToWebView(locked = false)
             }
             val activateDataSaverNow = allowQualityUpdate && shouldActivateBackgroundDataSaver(nextSameState)
             val targetYtLevel = if (activateDataSaverNow) {
@@ -4137,6 +4182,7 @@ object NativeYouTubePlayerEngine {
         endTemporarySpeedBoost()
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
+        syncPipExitQualityLockToWebView(locked = false)
         activeSessionIsMusic = isMusicSession
         val foregroundNonMusicLaunch = !isTrueBackgroundForDataSaver && !isMusicSession
         if (foregroundNonMusicLaunch) {
@@ -4924,6 +4970,9 @@ object NativeYouTubePlayerEngine {
                             if (filtered.length > 0) {
                                 if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAvailableQualitiesChanged === 'function') {
                                     window.BravoPlayerBridge.onAvailableQualitiesChanged(filtered.join(','));
+                                }
+                                if (window.__vidtubePipExitQualityLocked === true) {
+                                    return;
                                 }
                                 var highest = filtered[0] || 'highres';
                                 var lowest = filtered[filtered.length - 1] || 'tiny';
@@ -5724,9 +5773,26 @@ object NativeYouTubePlayerEngine {
                             // Reset __bravoInternalAllowPause = false right before loading the new video
                             syncPauseFlagsToIframes(false, false);
                             if (p && typeof p.loadVideoById === 'function') {
+                                window.__vidtubePipExitQualityLocked = false;
                                 var pref = window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium';
                                 var isLoadAuto = (window.__bravoQualityMode === 'auto' || pref === 'default' || pref === 'auto');
                                 var initialSuggested = isLoadAuto ? 'default' : ((pref === 'max_available') ? 'highres' : pref);
+                                // Pre-sync yt-player-quality inside the inner iframe BEFORE loadVideoById so YouTube fetches
+                                // segment 0 directly at 360p/target without starting in high-res and restarting mid-playback.
+                                try {
+                                    var qFrames = document.querySelectorAll('iframe');
+                                    var unlockMsg = JSON.stringify({ __vidtubeSetPipExitQualityLock: false });
+                                    var syncMsg = JSON.stringify({
+                                        __vidtubeSyncQualityStorage: true,
+                                        level: isLoadAuto ? 'default' : pref
+                                    });
+                                    for (var qi = 0; qi < qFrames.length; qi++) {
+                                        if (qFrames[qi] && qFrames[qi].contentWindow) {
+                                            qFrames[qi].contentWindow.postMessage(unlockMsg, '*');
+                                            qFrames[qi].contentWindow.postMessage(syncMsg, '*');
+                                        }
+                                    }
+                                } catch (_) {}
                                 var loadOpts = {
                                     videoId: nextVideoId,
                                     suggestedQuality: initialSuggested
@@ -5735,19 +5801,8 @@ object NativeYouTubePlayerEngine {
                                     loadOpts.startSeconds = safeStartSec;
                                 }
                                 p.loadVideoById(loadOpts);
-                                if (!isLoadAuto) {
-                                    try {
-                                        if (typeof p.setPlaybackQualityRange === 'function') {
-                                            p.setPlaybackQualityRange(initialSuggested, initialSuggested);
-                                        }
-                                        if (typeof p.setPlaybackQuality === 'function') {
-                                            p.setPlaybackQuality(initialSuggested);
-                                        }
-                                    } catch (e) {}
-                                    window.bravoSetQuality(pref, true);
-                                } else {
-                                    applyPreferredQualityToPlayer(p, 'default', false, true);
-                                }
+                                // Apply quality clamp cleanly ONCE (no duplicate back-to-back calls)
+                                applyPreferredQualityToPlayer(p, isLoadAuto ? 'default' : pref, false, true);
                                 window.__vidtubeSetCaptions(false);
                                 window.enforceBravoUnmute();
                                 startFirstFrameWatcher();
@@ -5819,20 +5874,15 @@ object NativeYouTubePlayerEngine {
                                         reportAvailableQualities(event.target);
                                         reportActiveVideoMetadata(event.target);
                                         detectAndReportLiveStatus(event.target);
-                                        if (window.__bravoQualityMode !== 'auto' &&
-                                            window.__vidtubePreferredQuality !== 'auto' &&
-                                            window.__vidtubePreferredQuality !== 'default'
-                                        ) {
-                                            var initQ = (window.__vidtubePreferredQuality === 'max_available') ? 'highres' : window.__vidtubePreferredQuality;
-                                            if (typeof event.target.setPlaybackQualityRange === 'function') {
-                                                event.target.setPlaybackQualityRange(initQ, initQ);
+                                        if (window.__vidtubePipExitQualityLocked !== true) {
+                                            if (window.__bravoQualityMode !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'auto' &&
+                                                window.__vidtubePreferredQuality !== 'default'
+                                            ) {
+                                                applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, true);
+                                            } else {
+                                                applyPreferredQualityToPlayer(event.target, 'default', false, true);
                                             }
-                                            if (typeof event.target.setPlaybackQuality === 'function') {
-                                                event.target.setPlaybackQuality(initQ);
-                                            }
-                                            window.bravoSetQuality(window.__vidtubePreferredQuality, true);
-                                        } else {
-                                            applyPreferredQualityToPlayer(event.target, 'default', false, true);
                                         }
                                         if (window.__bravoPlaybackRate && window.__bravoPlaybackRate !== 1.0 && !window.__vidtubeIsLive) {
                                             event.target.setPlaybackRate(window.__bravoPlaybackRate);
@@ -5841,7 +5891,11 @@ object NativeYouTubePlayerEngine {
                                             window.__vidtubeCaptionsEnabled,
                                             window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
                                         );
-                                        event.target.playVideo();
+                                        // Avoid redundant playVideo() when autoplay:1 is already buffering/playing (prevents millisecond double-start)
+                                        var readyStateNow = (typeof event.target.getPlayerState === 'function') ? event.target.getPlayerState() : -1;
+                                        if (readyStateNow !== 1 && readyStateNow !== 3) {
+                                            event.target.playVideo();
+                                        }
                                         startFirstFrameWatcher();
                                         if (window.__vidtubeIsLive) {
                                             startLiveStallWatcher();
@@ -5869,12 +5923,17 @@ object NativeYouTubePlayerEngine {
                                         var availNow = getAvailableQualityLevelsList(event.target);
                                         if (availNow.length > 0) {
                                             reportAvailableQualities(event.target);
-                                            if (window.__bravoQualityMode !== 'auto' &&
+                                            if (window.__vidtubePipExitQualityLocked !== true &&
+                                                window.__bravoQualityMode !== 'auto' &&
                                                 window.__vidtubePreferredQuality !== 'auto' &&
                                                 window.__vidtubePreferredQuality !== 'default' &&
                                                 (event.data === 5 || event.data === 3)
                                             ) {
-                                                window.bravoSetQuality(window.__vidtubePreferredQuality, true);
+                                                var targetPrePlay = resolveEffectiveYtQualityLevel(event.target, window.__vidtubePreferredQuality);
+                                                var curPrePlay = (typeof event.target.getPlaybackQuality === 'function') ? String(event.target.getPlaybackQuality() || '').trim() : '';
+                                                if (targetPrePlay !== 'default' && curPrePlay !== targetPrePlay) {
+                                                    applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, false);
+                                                }
                                             }
                                         }
                                     }
@@ -5943,12 +6002,17 @@ object NativeYouTubePlayerEngine {
                                                 window.__vidtubeQualityEnforceVid = activeVid;
                                                 window.__vidtubeQualityEnforceCount = 0;
                                             }
-                                            if (window.__bravoQualityMode !== 'auto' &&
+                                            if (window.__vidtubePipExitQualityLocked !== true &&
+                                                window.__bravoQualityMode !== 'auto' &&
                                                 window.__vidtubePreferredQuality !== 'auto' &&
                                                 window.__vidtubePreferredQuality !== 'default'
                                             ) {
-                                                window.__vidtubeQualityEnforceCount += 1;
-                                                window.bravoSetQuality(window.__vidtubePreferredQuality, true);
+                                                var targetPlayQ = resolveEffectiveYtQualityLevel(event.target, window.__vidtubePreferredQuality);
+                                                var curPlayQ = (typeof event.target.getPlaybackQuality === 'function') ? String(event.target.getPlaybackQuality() || '').trim() : '';
+                                                if (targetPlayQ !== 'default' && curPlayQ && curPlayQ !== 'unknown' && curPlayQ !== targetPlayQ) {
+                                                    window.__vidtubeQualityEnforceCount += 1;
+                                                    applyPreferredQualityToPlayer(event.target, window.__vidtubePreferredQuality, false, false);
+                                                }
                                             }
                                         }
                                         refreshWrapperCaptionTracks(event.target);
@@ -5980,7 +6044,8 @@ object NativeYouTubePlayerEngine {
                                     var targetP = (event && event.target) ? event.target : window.bravoPlayer;
                                     reportAvailableQualities(targetP);
                                     var reportedLevel = (event && event.data) ? String(event.data).trim() : '';
-                                    if (window.__bravoQualityMode !== 'auto' &&
+                                    if (window.__vidtubePipExitQualityLocked !== true &&
+                                        window.__bravoQualityMode !== 'auto' &&
                                         reportedLevel &&
                                         window.__vidtubePreferredQuality !== 'auto' &&
                                         window.__vidtubePreferredQuality !== 'default'
@@ -5991,9 +6056,7 @@ object NativeYouTubePlayerEngine {
                                             window.__vidtubeQualityEnforceCount = 0;
                                         }
                                         var resolvedTarget = resolveEffectiveYtQualityLevel(targetP, window.__vidtubePreferredQuality);
-                                        var inSilentRestore = (typeof window.__vidtubeSilentQualityRestoreUntilMs === 'number' &&
-                                            Date.now() < window.__vidtubeSilentQualityRestoreUntilMs);
-                                        if (resolvedTarget !== 'default' && reportedLevel !== resolvedTarget && window.__vidtubeQualityEnforceCount < 2) {
+                                        if (resolvedTarget !== 'default' && reportedLevel !== resolvedTarget && window.__vidtubeQualityEnforceCount < 6) {
                                             window.__vidtubeQualityEnforceCount += 1;
                                             applyPreferredQualityToPlayer(targetP, window.__vidtubePreferredQuality, false, false);
                                         }
@@ -6128,6 +6191,7 @@ object NativeYouTubePlayerEngine {
         // Respect explicit user quality selection without letting a prior data-saver snapshot overwrite it
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
+        syncPipExitQualityLockToWebView(locked = false)
         cancelPendingForegroundQualityRestore()
         isDataSaverStepDownActive = false
         savedForegroundMode = null
@@ -6357,8 +6421,10 @@ object NativeYouTubePlayerEngine {
      * the hardware video surface during the app-open animation.
      */
     fun notifyTrueBackgroundStateChanged(inTrueBackground: Boolean) {
-        if (exitingFromPip) {
-            isTrueBackgroundForDataSaver = inTrueBackground
+        if (isCurrentlyInPipMode || exitingFromPip) {
+            // Never trigger 144p Background Data Saver when entering, inside, or exiting PiP
+            // (including exiting PiP directly to background playback).
+            isTrueBackgroundForDataSaver = false
             cancelPendingForegroundQualityRestore()
             pendingInitialDataSaverRequestId = -1L
             return
@@ -6371,7 +6437,7 @@ object NativeYouTubePlayerEngine {
     private fun shouldActivateBackgroundDataSaver(
         stateSnapshot: NativePlayerUiState = _state.value
     ): Boolean {
-        if (exitingFromPip) return false
+        if (isCurrentlyInPipMode || exitingFromPip) return false
         if (!stateSnapshot.backgroundDataSaverEnabled) return false
         val stream = stateSnapshot.stream ?: return false
         if (stateSnapshot.isLive || stream.isLive) return false
@@ -6492,7 +6558,7 @@ object NativeYouTubePlayerEngine {
      * touching Max Audio Quality or overwriting the user's saved foreground preference.
      */
     private fun applySilentDataSaverStepDownInWebView() {
-        if (exitingFromPip) return
+        if (isCurrentlyInPipMode || exitingFromPip) return
         if (!isTrueBackgroundForDataSaver && !activeSessionIsMusic) return
         val webView = playerWebView ?: return
         if (!isIframeShellLoaded && !isDirectWatchFallbackActive) return
