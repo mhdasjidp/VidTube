@@ -326,6 +326,8 @@ object NativeYouTubePlayerEngine {
     private var liveHeadAtAnchorSec: Double = 0.0
     private var liveAnchorWallClockMs: Long = 0L
     private var liveSeekToEdgeGraceUntilMs: Long = 0L
+    private var liveDvrSeekPendingUntilMs: Long = 0L
+    private var lastAuthoritativeLiveDvrAtMs: Long = 0L
     private const val MAX_LIVE_DVR_WINDOW_SEC: Double = 43_200.0
 
     private fun resetLiveAnchorState() {
@@ -333,6 +335,8 @@ object NativeYouTubePlayerEngine {
         liveHeadAtAnchorSec = 0.0
         liveAnchorWallClockMs = 0L
         liveSeekToEdgeGraceUntilMs = 0L
+        liveDvrSeekPendingUntilMs = 0L
+        lastAuthoritativeLiveDvrAtMs = 0L
     }
 
     /**
@@ -1418,8 +1422,21 @@ object NativeYouTubePlayerEngine {
                     }
                     var isDvr = isLiveNow && (curSec > 45 || (liveEdgeSec > 45 && Math.abs(liveEdgeSec - curSec) <= 43200));
                     window.__vidtubeIsLive = isLiveNow;
+                    var directVid = '';
+                    try {
+                        if (mp && typeof mp.getVideoData === 'function') {
+                            var dv = mp.getVideoData();
+                            if (dv && dv.video_id) directVid = String(dv.video_id).trim();
+                        }
+                    } catch (_) {}
                     if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStatusChanged === 'function') {
-                        window.BravoPlayerBridge.onLiveStatusChanged(!!isLiveNow, !!isDvr, liveEdgeSec || curSec || 0);
+                        window.BravoPlayerBridge.onLiveStatusChanged(
+                            !!isLiveNow,
+                            !!isDvr,
+                            liveEdgeSec || curSec || 0,
+                            directVid,
+                            Number(window.__bravoActiveRequestId) || 0
+                        );
                     }
                 } catch (e) {}
             }
@@ -3120,14 +3137,37 @@ object NativeYouTubePlayerEngine {
         fun onLiveStatusChanged(
             isLive: Boolean,
             isDvrEnabled: Boolean,
-            liveEdgeSeconds: Double
+            liveEdgeSeconds: Double,
+            videoId: String,
+            requestId: Long
         ) {
             mainHandler.post {
+                if (requestId > 0L && requestId != currentPlaybackRequestId) return@post
                 val current = _state.value
+                val cleanVid = videoId.trim()
+                if (cleanVid.isNotEmpty() && current.videoId != null && cleanVid != current.videoId) {
+                    return@post
+                }
                 val currentProgress = _progressState.value
-                val effectiveIsLive = isLive || current.isLive
+                // Never one-way latch a stale live flag onto a non-live VOD video
+                val effectiveIsLive = isLive || (current.stream?.isLive == true)
+                val nowWallMs = SystemClock.elapsedRealtime()
+                // If inner iframe already reported authoritative #movie_player DVR bounds recently,
+                // only update isLive flag without overwriting exact DVR window / atLiveEdge state.
+                if (effectiveIsLive &&
+                    lastAuthoritativeLiveDvrAtMs > 0L &&
+                    (nowWallMs - lastAuthoritativeLiveDvrAtMs) < 2_500L
+                ) {
+                    if (current.isLive != effectiveIsLive) {
+                        _state.value = current.copy(isLive = effectiveIsLive)
+                        endTemporarySpeedBoost()
+                        reconcileBackgroundDataSaver()
+                        syncForegroundService(isPlaying = _state.value.isPlaying)
+                    }
+                    return@post
+                }
                 val curSec = currentProgress.positionMs / 1000.0
-                val prelimDvr = isDvrEnabled || current.isDvrEnabled
+                val prelimDvr = effectiveIsLive && (isDvrEnabled || current.isDvrEnabled)
                 val (resolvedEdgeSec, resolvedDvrStartSec, atLiveEdge) = if (effectiveIsLive) {
                     resolveLiveHeadMetrics(
                         positionSec = curSec,
@@ -3135,11 +3175,7 @@ object NativeYouTubePlayerEngine {
                         isDvrEnabled = prelimDvr
                     )
                 } else {
-                    Triple(
-                        if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) liveEdgeSeconds else currentProgress.liveEdgeSeconds,
-                        0.0,
-                        true
-                    )
+                    Triple(0.0, 0.0, true)
                 }
                 val effectiveDvr = effectiveIsLive && (
                     isDvrEnabled ||
@@ -3182,6 +3218,140 @@ object NativeYouTubePlayerEngine {
                     endTemporarySpeedBoost()
                     reconcileBackgroundDataSaver()
                     syncForegroundService(isPlaying = _state.value.isPlaying)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onLiveDvrProgress(
+            isLive: Boolean,
+            isDvr: Boolean,
+            currentSec: Double,
+            seekableStartSec: Double,
+            seekableEndSec: Double,
+            isAtLiveHeadFlag: Int,
+            isActuallyPlaying: Boolean,
+            videoId: String,
+            requestId: Long
+        ) {
+            mainHandler.post {
+                // Reject stale or non-live callbacks strictly by requestId and videoId
+                if (!isLive) return@post
+                if (requestId > 0L && requestId != currentPlaybackRequestId) return@post
+                val current = _state.value
+                val cleanVid = videoId.trim()
+                if (current.stream == null) return@post
+                if (cleanVid.isNotEmpty() && current.videoId != null && cleanVid != current.videoId) {
+                    return@post
+                }
+                if (cleanVid.isNotEmpty() && currentLoadedVideoId.isNotBlank() && cleanVid != currentLoadedVideoId) {
+                    return@post
+                }
+                if (requestId <= 0L && cleanVid.isEmpty() && !current.isLive && current.stream.isLive != true) {
+                    return@post
+                }
+                val currentProgress = _progressState.value
+                val effectiveIsLive = true
+
+                val nowWallMs = SystemClock.elapsedRealtime()
+                val hasAuthoritativeRange = seekableStartSec.isFinite() &&
+                    seekableEndSec.isFinite() &&
+                    seekableStartSec >= 0.0 &&
+                    seekableEndSec > seekableStartSec
+                if (!hasAuthoritativeRange) {
+                    return@post
+                }
+                lastAuthoritativeLiveDvrAtMs = nowWallMs
+
+                val clampedStartSec = if ((seekableEndSec - seekableStartSec) > MAX_LIVE_DVR_WINDOW_SEC) {
+                    seekableEndSec - MAX_LIVE_DVR_WINDOW_SEC
+                } else {
+                    seekableStartSec
+                }
+                val dvrSpanSec = (seekableEndSec - clampedStartSec).coerceAtLeast(0.0)
+                val effectiveDvr = isDvr || current.isDvrEnabled || dvrSpanSec > 30.0
+                val inSeekToLiveGrace = liveSeekToEdgeGraceUntilMs > 0L && nowWallMs < liveSeekToEdgeGraceUntilMs
+                val inDvrSeekPending = liveDvrSeekPendingUntilMs > 0L && nowWallMs < liveDvrSeekPendingUntilMs
+
+                val safeCurSec = if (currentSec.isFinite() && currentSec >= clampedStartSec) {
+                    currentSec.coerceIn(clampedStartSec, seekableEndSec)
+                } else {
+                    seekableEndSec
+                }
+
+                // Keep live anchor synchronized with the authoritative live edge
+                liveHeadAtAnchorSec = seekableEndSec
+                liveAnchorWallClockMs = nowWallMs
+                liveStreamAnchored = true
+
+                val behindSec = (seekableEndSec - safeCurSec).coerceAtLeast(0.0)
+                val atLiveEdge = when {
+                    inSeekToLiveGrace -> true
+                    inDvrSeekPending -> false
+                    !effectiveDvr -> true
+                    isAtLiveHeadFlag == 1 && behindSec <= 25.0 -> true
+                    isAtLiveHeadFlag == 0 -> behindSec <= 10.0
+                    else -> behindSec <= 15.0
+                }
+
+                val edgeMs = (seekableEndSec * 1000.0).toLong().coerceAtLeast(1L)
+                val startMs = (clampedStartSec * 1000.0).toLong().coerceAtLeast(0L)
+                val reportedPosMs = when {
+                    inSeekToLiveGrace -> edgeMs
+                    inDvrSeekPending -> currentProgress.positionMs.coerceIn(startMs, edgeMs)
+                    atLiveEdge -> edgeMs
+                    else -> (safeCurSec * 1000.0).toLong().coerceIn(startMs, edgeMs)
+                }
+
+                // Keep wrapper aware of whether viewer is at live edge so liveStallWatcher never yanks DVR viewers back to live
+                playerWebView?.evaluateJavascript(
+                    "if (window.__bravoActiveRequestId === $currentPlaybackRequestId) { window.__vidtubeIsAtLiveEdge = ${atLiveEdge}; window.__vidtubeIsLive = true; }",
+                    null
+                )
+
+                _progressState.value = PlaybackProgressState(
+                    positionMs = reportedPosMs,
+                    durationMs = edgeMs,
+                    bufferedMs = edgeMs,
+                    liveEdgeSeconds = seekableEndSec,
+                    liveDvrStartSeconds = clampedStartSec
+                )
+
+                val webView = playerWebView
+                val readyNow = current.isVideoReadyForDisplay || (isActuallyPlaying && safeCurSec > 0.02)
+                if (readyNow) {
+                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                    cancelFirstFrameSafetyTimeout()
+                }
+                if (isActuallyPlaying) {
+                    clearMidPlaybackBufferingOnMain()
+                    internalAllowPause = false
+                    webView?.userExplicitlyPaused = false
+                }
+                val effectivePlaying = when {
+                    isActuallyPlaying -> true
+                    webView?.userExplicitlyPaused == true -> false
+                    else -> current.isPlaying
+                }
+                val liveChanged = current.isLive != effectiveIsLive
+                val nextState = current.copy(
+                    isLive = effectiveIsLive,
+                    isDvrEnabled = effectiveDvr,
+                    isAtLiveEdge = atLiveEdge,
+                    playbackSpeed = if (atLiveEdge) 1.0f else current.playbackSpeed,
+                    isPlaying = effectivePlaying,
+                    isBuffering = if (isActuallyPlaying) false else current.isBuffering,
+                    isVideoReadyForDisplay = readyNow,
+                    hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError,
+                    showReconnectLivePill = if (isActuallyPlaying) false else current.showReconnectLivePill
+                )
+                if (nextState != current) {
+                    _state.value = nextState
+                }
+                if (liveChanged) {
+                    endTemporarySpeedBoost()
+                    reconcileBackgroundDataSaver()
+                    syncForegroundService(isPlaying = effectivePlaying)
                 }
             }
         }
@@ -3351,53 +3521,59 @@ object NativeYouTubePlayerEngine {
                 } else {
                     currentProgress.durationMs
                 }
-                val (liveEdge, liveDvrStart, atLiveEdge) = if (current.isLive) {
-                    resolveLiveHeadMetrics(
-                        positionSec = positionSec,
-                        reportedDurationSec = durationSec,
-                        isDvrEnabled = current.isDvrEnabled
+                val nowWallMs = SystemClock.elapsedRealtime()
+                val hasFreshAuthoritativeDvr = current.isLive &&
+                    lastAuthoritativeLiveDvrAtMs > 0L &&
+                    (nowWallMs - lastAuthoritativeLiveDvrAtMs) < 2_500L
+                if (!hasFreshAuthoritativeDvr) {
+                    val (liveEdge, liveDvrStart, atLiveEdge) = if (current.isLive) {
+                        resolveLiveHeadMetrics(
+                            positionSec = positionSec,
+                            reportedDurationSec = durationSec,
+                            isDvrEnabled = current.isDvrEnabled
+                        )
+                    } else {
+                        Triple(currentProgress.liveEdgeSeconds, 0.0, true)
+                    }
+                    val effectiveDurMs = if (current.isLive) {
+                        if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
+                    } else {
+                        durMs
+                    }
+                    val bufferedMs = if (current.isLive) {
+                        effectiveDurMs
+                    } else if (effectiveDurMs > 0L) {
+                        (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
+                    } else {
+                        0L
+                    }
+                    _progressState.value = PlaybackProgressState(
+                        positionMs = posMs,
+                        durationMs = effectiveDurMs,
+                        bufferedMs = bufferedMs,
+                        liveEdgeSeconds = liveEdge,
+                        liveDvrStartSeconds = liveDvrStart
                     )
-                } else {
-                    Triple(currentProgress.liveEdgeSeconds, 0.0, true)
-                }
-                val effectiveDurMs = if (current.isLive) {
-                    if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
-                } else {
-                    durMs
-                }
-                val bufferedMs = if (current.isLive) {
-                    effectiveDurMs
-                } else if (effectiveDurMs > 0L) {
-                    (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
-                } else {
-                    0L
-                }
-                _progressState.value = PlaybackProgressState(
-                    positionMs = posMs,
-                    durationMs = effectiveDurMs,
-                    bufferedMs = bufferedMs,
-                    liveEdgeSeconds = liveEdge,
-                    liveDvrStartSeconds = liveDvrStart
-                )
-                val readyNow = current.isVideoReadyForDisplay ||
-                    (isDirectWatchFallbackActive &&
-                        positionSec > 0.02 &&
-                        !current.isBuffering &&
-                        playerWebView?.userExplicitlyPaused != true)
-                if (readyNow && !current.isVideoReadyForDisplay) {
-                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                    cancelFirstFrameSafetyTimeout()
-                }
-                val nextProgressState = current.copy(
-                    isAtLiveEdge = atLiveEdge,
-                    isVideoReadyForDisplay = readyNow,
-                    hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError
-                )
-                if (nextProgressState != current) {
-                    _state.value = nextProgressState
-                }
-                if (readyNow && !current.isVideoReadyForDisplay) {
-                    enforceExpandedWebViewVisibleAndOpaque()
+                    val readyNow = current.isVideoReadyForDisplay ||
+                        (isDirectWatchFallbackActive &&
+                            positionSec > 0.02 &&
+                            !current.isBuffering &&
+                            playerWebView?.userExplicitlyPaused != true)
+                    if (readyNow && !current.isVideoReadyForDisplay) {
+                        mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
+                        cancelFirstFrameSafetyTimeout()
+                    }
+                    val nextProgressState = current.copy(
+                        isAtLiveEdge = atLiveEdge,
+                        isVideoReadyForDisplay = readyNow,
+                        hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError
+                    )
+                    if (nextProgressState != current) {
+                        _state.value = nextProgressState
+                    }
+                    if (readyNow && !current.isVideoReadyForDisplay) {
+                        enforceExpandedWebViewVisibleAndOpaque()
+                    }
                 }
                 if (current.isPlaying) {
                     flushWatchProgress(force = false)
@@ -3448,39 +3624,50 @@ object NativeYouTubePlayerEngine {
                     webView?.userExplicitlyPaused == true || isEnded -> false
                     else -> current.isPlaying
                 }
-                val (liveEdge, liveDvrStart, liveAtEdgeRaw) = if (current.isLive) {
-                    resolveLiveHeadMetrics(
-                        positionSec = positionSec,
-                        reportedDurationSec = durationSec,
-                        isDvrEnabled = current.isDvrEnabled
+                val nowWallMs = SystemClock.elapsedRealtime()
+                val hasFreshAuthoritativeDvr = current.isLive &&
+                    lastAuthoritativeLiveDvrAtMs > 0L &&
+                    (nowWallMs - lastAuthoritativeLiveDvrAtMs) < 2_500L
+                val effectiveDvr: Boolean
+                val atLiveEdge: Boolean
+                if (hasFreshAuthoritativeDvr) {
+                    effectiveDvr = current.isDvrEnabled
+                    atLiveEdge = current.isAtLiveEdge
+                } else {
+                    val (liveEdge, liveDvrStart, liveAtEdgeRaw) = if (current.isLive) {
+                        resolveLiveHeadMetrics(
+                            positionSec = positionSec,
+                            reportedDurationSec = durationSec,
+                            isDvrEnabled = current.isDvrEnabled
+                        )
+                    } else {
+                        Triple(currentProgress.liveEdgeSeconds, 0.0, true)
+                    }
+                    val effectiveDurMs = if (current.isLive) {
+                        if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
+                    } else {
+                        durMs
+                    }
+                    val bufferedMs = if (current.isLive) {
+                        effectiveDurMs
+                    } else if (effectiveDurMs > 0L) {
+                        (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
+                    } else {
+                        0L
+                    }
+                    _progressState.value = PlaybackProgressState(
+                        positionMs = posMs,
+                        durationMs = effectiveDurMs,
+                        bufferedMs = bufferedMs,
+                        liveEdgeSeconds = liveEdge,
+                        liveDvrStartSeconds = liveDvrStart
                     )
-                } else {
-                    Triple(currentProgress.liveEdgeSeconds, 0.0, true)
+                    effectiveDvr = current.isLive && (
+                        current.isDvrEnabled ||
+                            (liveEdge > 45.0 && (liveEdge - liveDvrStart) > 45.0)
+                    )
+                    atLiveEdge = !current.isLive || !effectiveDvr || liveAtEdgeRaw
                 }
-                val effectiveDurMs = if (current.isLive) {
-                    if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
-                } else {
-                    durMs
-                }
-                val bufferedMs = if (current.isLive) {
-                    effectiveDurMs
-                } else if (effectiveDurMs > 0L) {
-                    (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
-                } else {
-                    0L
-                }
-                _progressState.value = PlaybackProgressState(
-                    positionMs = posMs,
-                    durationMs = effectiveDurMs,
-                    bufferedMs = bufferedMs,
-                    liveEdgeSeconds = liveEdge,
-                    liveDvrStartSeconds = liveDvrStart
-                )
-                val effectiveDvr = current.isLive && (
-                    current.isDvrEnabled ||
-                        (liveEdge > 45.0 && (liveEdge - liveDvrStart) > 45.0)
-                )
-                val atLiveEdge = !current.isLive || !effectiveDvr || liveAtEdgeRaw
                 val stateChanged = current.isPlaying != effectivePlaying
                 val nextState = current.copy(
                     isPlaying = effectivePlaying,
@@ -3715,6 +3902,8 @@ object NativeYouTubePlayerEngine {
                 window.__vidtubeMaxAudioEnabled = $maxAudioEnabled;
                 window.__vidtubeAudioFadeEnabled = $audioFadeEnabled;
                 window.__vidtubeIsLive = $isLiveMode;
+                window.__vidtubeRequestedIsLive = $isLiveMode;
+                window.__vidtubeIsAtLiveEdge = true;
                 if (typeof window.bravoSetMaxAudioEnabled === 'function') {
                     window.bravoSetMaxAudioEnabled($maxAudioEnabled);
                 }
@@ -3910,6 +4099,7 @@ object NativeYouTubePlayerEngine {
         val currentProgress = _progressState.value
         val nowWallMs = SystemClock.elapsedRealtime()
         liveSeekToEdgeGraceUntilMs = nowWallMs + 2_500L
+        liveDvrSeekPendingUntilMs = 0L
         val projectedSec = if (liveStreamAnchored) {
             liveHeadAtAnchorSec + ((nowWallMs - liveAnchorWallClockMs).coerceAtLeast(0L) / 1000.0)
         } else {
@@ -3935,6 +4125,7 @@ object NativeYouTubePlayerEngine {
             playbackSpeed = 1.0f,
             isPlaying = true
         )
+        val reqId = currentPlaybackRequestId
         playerWebView?.apply {
             isPlayerSessionActive = true
             userExplicitlyPaused = false
@@ -3944,12 +4135,32 @@ object NativeYouTubePlayerEngine {
                 (function() {
                     window.__bravoUserPaused = false;
                     window.__vidtubeUserPaused = false;
-                    if (typeof window.bravoSeekToLiveEdge === 'function') {
-                        window.bravoSeekToLiveEdge();
-                    } else if (window.bravoPlayer && typeof window.bravoPlayer.getDuration === 'function') {
-                        var d = window.bravoPlayer.getDuration() || 0;
-                        if (d > 0) window.bravoPlayer.seekTo(d, true);
-                        window.bravoPlayer.playVideo();
+                    window.__vidtubeIsAtLiveEdge = true;
+                    var dispatchedToIframe = false;
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({
+                            __vidtubeLiveSeekCommand: true,
+                            toLiveEdge: true,
+                            requestId: $reqId
+                        });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                                dispatchedToIframe = true;
+                            }
+                        }
+                    } catch (_) {}
+                    if (!dispatchedToIframe) {
+                        if (typeof window.__vidtubeExecuteLiveSeek === 'function') {
+                            window.__vidtubeExecuteLiveSeek({ toLiveEdge: true, requestId: $reqId });
+                        } else if (typeof window.bravoSeekToLiveEdge === 'function') {
+                            window.bravoSeekToLiveEdge();
+                        } else if (window.bravoPlayer && typeof window.bravoPlayer.getDuration === 'function') {
+                            var d = window.bravoPlayer.getDuration() || 0;
+                            if (d > 0) window.bravoPlayer.seekTo(d, true);
+                            window.bravoPlayer.playVideo();
+                        }
                     }
                     if (window.enforceBravoUnmute) window.enforceBravoUnmute();
                 })();
@@ -3958,6 +4169,70 @@ object NativeYouTubePlayerEngine {
             )
         }
         syncForegroundService(isPlaying = true)
+    }
+
+    /**
+     * Seeks a DVR-enabled live stream to an exact fraction `[0f..1f]` of YouTube's authoritative
+     * `[seekableStart, seekableEnd]` window directly inside `#movie_player`, avoiding outer-wrapper
+     * coordinate mismatches on 24/7 streams.
+     */
+    fun seekLiveByFraction(fraction: Float) {
+        val clampedFraction = fraction.coerceIn(0f, 1f)
+        if (clampedFraction >= 0.98f) {
+            seekToLiveEdge()
+            return
+        }
+        val current = _state.value
+        val currentProgress = _progressState.value
+        val nowWallMs = SystemClock.elapsedRealtime()
+        liveSeekToEdgeGraceUntilMs = 0L
+        liveDvrSeekPendingUntilMs = nowWallMs + 2_200L
+
+        val dvrStartSec = currentProgress.liveDvrStartSeconds.coerceAtLeast(0.0)
+        val liveEdgeSec = currentProgress.liveEdgeSeconds.coerceAtLeast(dvrStartSec + 1.0)
+        val targetSec = dvrStartSec + clampedFraction.toDouble() * (liveEdgeSec - dvrStartSec)
+        val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
+        _progressState.value = currentProgress.copy(positionMs = targetMs)
+        _state.value = current.copy(isAtLiveEdge = false)
+
+        val reqId = currentPlaybackRequestId
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                window.__vidtubeIsAtLiveEdge = false;
+                var dispatchedToIframe = false;
+                try {
+                    var frames = document.querySelectorAll('iframe');
+                    var msg = JSON.stringify({
+                        __vidtubeLiveSeekCommand: true,
+                        toLiveEdge: false,
+                        fraction: $clampedFraction,
+                        targetSeconds: $targetSec,
+                        requestId: $reqId
+                    });
+                    for (var i = 0; i < frames.length; i++) {
+                        if (frames[i] && frames[i].contentWindow) {
+                            frames[i].contentWindow.postMessage(msg, '*');
+                            dispatchedToIframe = true;
+                        }
+                    }
+                } catch (_) {}
+                if (!dispatchedToIframe) {
+                    if (typeof window.__vidtubeExecuteLiveSeek === 'function') {
+                        window.__vidtubeExecuteLiveSeek({
+                            toLiveEdge: false,
+                            fraction: $clampedFraction,
+                            targetSeconds: $targetSec,
+                            requestId: $reqId
+                        });
+                    } else if (typeof window.bravoSeekTo === 'function') {
+                        window.bravoSeekTo($targetSec);
+                    }
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 
     fun requestInTreeMenu(menu: InTreePlayerMenu) {
@@ -4711,6 +4986,8 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubePendingSwitchFadeIn = $initialAudioFadeEnabled;
                     window.__vidtubePendingSwitchFadeInMs = 250;
                     window.__vidtubeIsLive = $initialIsLiveMode;
+                    window.__vidtubeRequestedIsLive = $initialIsLiveMode;
+                    window.__vidtubeIsAtLiveEdge = true;
                     window.__vidtubeLiveStallRetries = 0;
                     window.__bravoInitialPlayUnmutedForVideo = false;
                     window.__bravoFirstFrameFired = false;
@@ -4724,33 +5001,40 @@ object NativeYouTubePlayerEngine {
                         try {
                             var targetPlayer = p || window.bravoPlayer;
                             if (!targetPlayer) return;
+                            // Never inspect outgoing live video metadata while switching to a new regular video
+                            if (typeof isTargetVideoCurrentlyLoaded === 'function' && !isTargetVideoCurrentlyLoaded(targetPlayer)) {
+                                return;
+                            }
                             var data = (typeof targetPlayer.getVideoData === 'function') ? targetPlayer.getVideoData() : null;
+                            var loadedVid = (data && data.video_id) ? String(data.video_id).trim() : String(window.__bravoCurrentVideoId || '').trim();
                             var v = document.querySelector('video');
-                            var liveBadge = document.querySelector('.ytp-live-badge, .ytp-live');
                             var dur = (typeof targetPlayer.getDuration === 'function') ? (targetPlayer.getDuration() || 0) : 0;
                             var cur = (typeof targetPlayer.getCurrentTime === 'function') ? (targetPlayer.getCurrentTime() || 0) : 0;
                             var isLiveDetected = !!(
-                                window.__vidtubeIsLive ||
+                                window.__vidtubeRequestedIsLive ||
                                 (data && (data.isLive === true || data.isLiveNow === true || data.isLiveHeadPlayable === true)) ||
-                                (v && v.duration === Infinity) ||
-                                (liveBadge && liveBadge.offsetParent !== null)
+                                (v && v.duration === Infinity)
                             );
-                            if (isLiveDetected) {
-                                window.__vidtubeIsLive = true;
-                            }
+                            window.__vidtubeIsLive = isLiveDetected;
                             var isDvr = isLiveDetected && (
                                 (data && data.isLiveDvrEnabled === true) ||
                                 (cur > 45 && isFinite(cur)) ||
                                 (dur > 60 && isFinite(dur) && cur > 0 && Math.abs(dur - cur) <= 43200)
                             );
-                            var liveEdgeSec = (dur > 0 && isFinite(dur) && cur > 0 && Math.abs(dur - cur) <= 43200)
-                                ? Math.max(dur, cur)
-                                : cur;
-                            var sig = String(isLiveDetected) + '|' + String(isDvr) + '|' + Math.round(liveEdgeSec);
+                            var liveEdgeSec = isLiveDetected
+                                ? ((dur > 0 && isFinite(dur) && cur > 0 && Math.abs(dur - cur) <= 43200) ? Math.max(dur, cur) : cur)
+                                : (dur > 0 && isFinite(dur) ? dur : 0);
+                            var sig = String(loadedVid) + '|' + String(isLiveDetected) + '|' + String(isDvr) + '|' + Math.round(liveEdgeSec);
                             if (window.__vidtubeLastLiveStatusSig !== sig) {
                                 window.__vidtubeLastLiveStatusSig = sig;
                                 if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStatusChanged === 'function') {
-                                    window.BravoPlayerBridge.onLiveStatusChanged(isLiveDetected, isDvr, liveEdgeSec);
+                                    window.BravoPlayerBridge.onLiveStatusChanged(
+                                        isLiveDetected,
+                                        isDvr,
+                                        liveEdgeSec,
+                                        loadedVid,
+                                        Number(window.__bravoActiveRequestId) || 0
+                                    );
                                 }
                             }
                         } catch (e) {}
@@ -4796,9 +5080,13 @@ object NativeYouTubePlayerEngine {
                                     if (window.__vidtubeLiveStallRetries < 2) {
                                         window.__vidtubeLiveStallRetries += 1;
                                         if (p) {
-                                            var dur = (typeof p.getDuration === 'function') ? (p.getDuration() || 0) : 0;
-                                            if (dur > 0 && isFinite(dur) && typeof p.seekTo === 'function') {
-                                                p.seekTo(dur, true);
+                                            // Only jump to live head on stall if viewer was actually AT live edge;
+                                            // never kick a DVR viewer who intentionally scrubbed into past live back to live!
+                                            if (window.__vidtubeIsAtLiveEdge !== false) {
+                                                var dur = (typeof p.getDuration === 'function') ? (p.getDuration() || 0) : 0;
+                                                if (dur > 0 && isFinite(dur) && typeof p.seekTo === 'function') {
+                                                    p.seekTo(dur, true);
+                                                }
                                             }
                                             if (typeof p.playVideo === 'function') {
                                                 p.playVideo();
@@ -5822,6 +6110,7 @@ object NativeYouTubePlayerEngine {
                         window.__vidtubeFirstPlayingCaptionEnforced = false;
                         window.__vidtubeLiveStallRetries = 0;
                         window.__vidtubeLastLiveStatusSig = '';
+                        window.__vidtubeIsAtLiveEdge = true;
                         window.__vidtubeFadingOutToPause = false;
                         clearLiveStallWatcher();
                         clearWrapperCaptionRetryTimers();
@@ -6981,8 +7270,58 @@ object NativeYouTubePlayerEngine {
             currentProgress.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
         }
         val targetMs = (currentPos + deltaMs).coerceIn(minMs, maxMs)
-        if (current.isLive && maxMs > 0L && deltaMs > 0L && (maxMs - targetMs) <= 10_000L) {
-            seekToLiveEdge()
+        if (current.isLive) {
+            if (maxMs > 0L && deltaMs > 0L && (maxMs - targetMs) <= 10_000L) {
+                seekToLiveEdge()
+            } else {
+                val nowWallMs = SystemClock.elapsedRealtime()
+                liveSeekToEdgeGraceUntilMs = 0L
+                liveDvrSeekPendingUntilMs = nowWallMs + 2_000L
+                _progressState.value = currentProgress.copy(positionMs = targetMs)
+                if (deltaMs < 0L) {
+                    _state.value = current.copy(isAtLiveEdge = false)
+                }
+                val deltaSec = deltaMs / 1000.0
+                val targetSec = targetMs / 1000.0
+                val reqId = currentPlaybackRequestId
+                playerWebView?.evaluateJavascript(
+                    """
+                    (function() {
+                        window.__vidtubeIsAtLiveEdge = false;
+                        var dispatchedToIframe = false;
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify({
+                                __vidtubeLiveSeekCommand: true,
+                                toLiveEdge: false,
+                                deltaSeconds: $deltaSec,
+                                targetSeconds: $targetSec,
+                                requestId: $reqId
+                            });
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                    dispatchedToIframe = true;
+                                }
+                            }
+                        } catch (_) {}
+                        if (!dispatchedToIframe) {
+                            if (typeof window.__vidtubeExecuteLiveSeek === 'function') {
+                                window.__vidtubeExecuteLiveSeek({
+                                    toLiveEdge: false,
+                                    deltaSeconds: $deltaSec,
+                                    targetSeconds: $targetSec,
+                                    requestId: $reqId
+                                });
+                            } else if (typeof window.bravoSeekTo === 'function') {
+                                window.bravoSeekTo($targetSec);
+                            }
+                        }
+                    })();
+                    """.trimIndent(),
+                    null
+                )
+            }
         } else {
             seekToMs(targetMs)
         }
@@ -6993,6 +7332,39 @@ object NativeYouTubePlayerEngine {
         val clampedMs = positionMs.coerceAtLeast(0L)
         val targetSec = clampedMs / 1000.0
         _progressState.value = _progressState.value.copy(positionMs = clampedMs)
+        if (_state.value.isLive) {
+            liveDvrSeekPendingUntilMs = SystemClock.elapsedRealtime() + 2_000L
+            _state.value = _state.value.copy(isAtLiveEdge = false)
+            val reqId = currentPlaybackRequestId
+            playerWebView?.evaluateJavascript(
+                """
+                (function() {
+                    window.__vidtubeIsAtLiveEdge = false;
+                    var dispatchedToIframe = false;
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({
+                            __vidtubeLiveSeekCommand: true,
+                            toLiveEdge: false,
+                            targetSeconds: $targetSec,
+                            requestId: $reqId
+                        });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                                dispatchedToIframe = true;
+                            }
+                        }
+                    } catch (_) {}
+                    if (!dispatchedToIframe && typeof window.bravoSeekTo === 'function') {
+                        window.bravoSeekTo($targetSec);
+                    }
+                })();
+                """.trimIndent(),
+                null
+            )
+            return
+        }
         playerWebView?.evaluateJavascript(
             "if (window.bravoSeekTo) window.bravoSeekTo($targetSec);",
             null
@@ -7106,6 +7478,26 @@ object NativeYouTubePlayerEngine {
                 }
                 if (matchesTarget && window.BravoPlayerBridge) {
                     window.BravoPlayerBridge.onProgressWithState(cur, dur, playing, activeReqId);
+                }
+                if (matchesTarget && (window.__vidtubeIsLive === true || ${_state.value.isLive || _state.value.stream?.isLive == true})) {
+                    var queriedIframe = false;
+                    try {
+                        var lFrames = document.querySelectorAll('iframe');
+                        var lMsg = JSON.stringify({
+                            __vidtubeQueryLiveProgress: true,
+                            requestId: activeReqId,
+                            videoId: String(window.__bravoCurrentVideoId || '')
+                        });
+                        for (var li = 0; li < lFrames.length; li++) {
+                            if (lFrames[li] && lFrames[li].contentWindow) {
+                                lFrames[li].contentWindow.postMessage(lMsg, '*');
+                                queriedIframe = true;
+                            }
+                        }
+                    } catch (_) {}
+                    if (!queriedIframe && typeof window.__vidtubeReportInnerLiveProgress === 'function') {
+                        window.__vidtubeReportInnerLiveProgress(activeReqId, String(window.__bravoCurrentVideoId || ''));
+                    }
                 }
             })();
             """.trimIndent(),
@@ -9395,8 +9787,6 @@ private fun BravoPlayerBottomSeekbarSection(
 
     val canScrubSeekbar = !isLive || isDvrEnabled
     val currentDurationMsState by rememberUpdatedState(durationMs)
-    val currentLiveStartMsState by rememberUpdatedState(liveStartMs)
-    val currentLiveSpanMsState by rememberUpdatedState(liveSpanMs)
     val currentCanScrubSeekbarState by rememberUpdatedState(canScrubSeekbar)
     val currentIsLiveState by rememberUpdatedState(isLive)
     val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
@@ -9685,15 +10075,11 @@ private fun BravoPlayerBottomSeekbarSection(
                             } finally {
                                 if (didActivateScrub) {
                                     val committedFraction = activeFraction.coerceIn(0f, 1f)
-                                    val targetMs = if (currentIsLiveState) {
-                                        currentLiveStartMsState + (committedFraction * currentLiveSpanMsState).toLong()
-                                    } else {
-                                        (committedFraction * currentDurationMsState).toLong()
-                                    }
                                     currentOnDraggingSliderChanged(false)
-                                    if (currentIsLiveState && committedFraction >= 0.98f) {
-                                        NativeYouTubePlayerEngine.seekToLiveEdge()
+                                    if (currentIsLiveState) {
+                                        NativeYouTubePlayerEngine.seekLiveByFraction(committedFraction)
                                     } else {
+                                        val targetMs = (committedFraction * currentDurationMsState).toLong()
                                         NativeYouTubePlayerEngine.seekToMs(targetMs)
                                     }
                                 }
