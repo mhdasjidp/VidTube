@@ -24,11 +24,13 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -168,10 +170,15 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -192,6 +199,7 @@ import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SubscribedChannel
+import com.example.browser.VideoDescriptionData
 import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoFeedItem
 import com.example.browser.VideoFeedPage
@@ -203,6 +211,7 @@ import com.example.browser.YouTubeCommentItem
 import com.example.browser.YouTubeFeedRepository
 import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
+import com.example.browser.YouTubeVideoDescriptionRepository
 import com.example.ui.components.BravoNativeYouTubePlayer
 import com.example.ui.components.CommentRepliesUiState
 import com.example.ui.components.GuestWatchLaterNoticeView
@@ -3605,10 +3614,30 @@ private fun NativeVideoWatchOverlay(
     var dislikeCountText by remember(item.videoId) {
         mutableStateOf(ReturnYouTubeDislikeRepository.getCachedFormattedDislikes(item.videoId))
     }
+    var isDescriptionExpanded by remember(item.videoId) { mutableStateOf(false) }
+    var videoDescription by remember(item.videoId) {
+        mutableStateOf(YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId))
+    }
+    var isLoadingDescription by remember(item.videoId) {
+        mutableStateOf(YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId) == null)
+    }
 
     LaunchedEffect(item.videoId) {
         val fetchedDislikes = ReturnYouTubeDislikeRepository.fetchFormattedDislikes(item.videoId)
         dislikeCountText = fetchedDislikes
+    }
+
+    LaunchedEffect(item.videoId) {
+        val cachedDesc = YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId)
+        if (cachedDesc != null) {
+            videoDescription = cachedDesc
+            isLoadingDescription = false
+        } else {
+            isLoadingDescription = true
+            val fetchedDesc = YouTubeVideoDescriptionRepository.fetchDescription(item.videoId)
+            videoDescription = fetchedDesc
+            isLoadingDescription = false
+        }
     }
 
     LaunchedEffect(
@@ -3812,7 +3841,14 @@ private fun NativeVideoWatchOverlay(
                     verticalAlignment = Alignment.Top,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { isDescriptionExpanded = !isDescriptionExpanded }
+                            .padding(end = 4.dp, bottom = 2.dp)
+                            .testTag("watch_title_expand_description")
+                    ) {
                         Text(
                             text = item.title,
                             style = MaterialTheme.typography.titleMedium.copy(
@@ -3842,6 +3878,54 @@ private fun NativeVideoWatchOverlay(
                             style = MaterialTheme.typography.labelMedium,
                             color = colorScheme.primary
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val collapsedSnippet = remember(videoDescription?.fullText) {
+                            videoDescription?.fullText
+                                ?.lineSequence()
+                                ?.map { it.trim() }
+                                ?.firstOrNull { it.isNotEmpty() }
+                                .orEmpty()
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("watch_description_more_button")
+                        ) {
+                            if (!isDescriptionExpanded && collapsedSnippet.isNotBlank()) {
+                                Text(
+                                    text = collapsedSnippet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = if (isDescriptionExpanded) "Show less" else "...more",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Icon(
+                                imageVector = if (isDescriptionExpanded) {
+                                    Icons.Rounded.KeyboardArrowUp
+                                } else {
+                                    Icons.Rounded.KeyboardArrowDown
+                                },
+                                contentDescription = if (isDescriptionExpanded) {
+                                    "Collapse video description"
+                                } else {
+                                    "Expand video description"
+                                },
+                                tint = colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.width(12.dp))
@@ -3889,6 +3973,27 @@ private fun NativeVideoWatchOverlay(
                             )
                         }
                     }
+                }
+
+                // Smoothly Expandable Full Video Description Panel (links + timestamps, zero playback interruption)
+                AnimatedVisibility(
+                    visible = isDescriptionExpanded,
+                    enter = fadeIn(animationSpec = tween(190)) +
+                        expandVertically(animationSpec = tween(240, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(animationSpec = tween(150)) +
+                        shrinkVertically(animationSpec = tween(200, easing = FastOutSlowInEasing))
+                ) {
+                    WatchVideoDescriptionExpandedPanel(
+                        description = videoDescription,
+                        isLoading = isLoadingDescription,
+                        fallbackViewCount = item.viewCountText,
+                        fallbackPublishDate = item.publishedTimeText,
+                        onOpenLink = { url -> openUrlInBravoOrExternalBrowser(context, url) },
+                        onSeekTimestamp = { seconds ->
+                            NativeYouTubePlayerEngine.seekToMs(seconds * 1000L)
+                        },
+                        onCollapse = { isDescriptionExpanded = false }
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -5083,6 +5188,210 @@ private fun WatchDislikeCountPill(
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = colorScheme.onSurface
             )
+        }
+    }
+}
+
+@Composable
+private fun WatchVideoDescriptionExpandedPanel(
+    description: VideoDescriptionData?,
+    isLoading: Boolean,
+    fallbackViewCount: String,
+    fallbackPublishDate: String,
+    onOpenLink: (String) -> Unit,
+    onSeekTimestamp: (Long) -> Unit,
+    onCollapse: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val latestOnOpenLink by rememberUpdatedState(onOpenLink)
+    val latestOnSeekTimestamp by rememberUpdatedState(onSeekTimestamp)
+
+    val displayViews = description?.viewCountText?.takeIf { it.isNotBlank() } ?: fallbackViewCount
+    val displayDate = description?.publishDateText?.takeIf { it.isNotBlank() } ?: fallbackPublishDate
+    val statsLine = remember(displayViews, displayDate) {
+        listOf(displayViews, displayDate)
+            .filter { it.isNotBlank() }
+            .joinToString("  •  ")
+    }
+
+    val fullText = description?.fullText.orEmpty()
+    val annotatedBody = remember(description, colorScheme.primary) {
+        buildAnnotatedString {
+            append(fullText)
+            if (description != null && fullText.isNotEmpty()) {
+                val linkStyle = TextLinkStyles(
+                    style = SpanStyle(
+                        color = colorScheme.primary,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = FontWeight.Medium
+                    )
+                )
+                val timestampStyle = TextLinkStyles(
+                    style = SpanStyle(
+                        color = colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                description.links.forEach { link ->
+                    if (link.startIndex >= 0 && link.endIndex > link.startIndex && link.endIndex <= fullText.length) {
+                        addLink(
+                            clickable = LinkAnnotation.Clickable(
+                                tag = "desc_url_${link.startIndex}",
+                                styles = linkStyle,
+                                linkInteractionListener = { latestOnOpenLink(link.url) }
+                            ),
+                            start = link.startIndex,
+                            end = link.endIndex
+                        )
+                    }
+                }
+                description.timestamps.forEach { ts ->
+                    if (ts.startIndex >= 0 && ts.endIndex > ts.startIndex && ts.endIndex <= fullText.length) {
+                        addLink(
+                            clickable = LinkAnnotation.Clickable(
+                                tag = "desc_ts_${ts.startIndex}",
+                                styles = timestampStyle,
+                                linkInteractionListener = { latestOnSeekTimestamp(ts.seconds) }
+                            ),
+                            start = ts.startIndex,
+                            end = ts.endIndex
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+            .testTag("watch_description_expanded_panel")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Description",
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = colorScheme.onSurface
+                    )
+                    if (statsLine.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = statsLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onCollapse,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("watch_description_collapse_top_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "Collapse description",
+                        tint = colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.7f))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            when {
+                isLoading && description == null -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Loading description…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                fullText.isBlank() -> {
+                    Text(
+                        text = "No description provided for this video.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+                else -> {
+                    Text(
+                        text = annotatedBody,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.sp
+                        ),
+                        color = colorScheme.onSurface,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = colorScheme.surface,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onCollapse)
+                        .testTag("watch_description_show_less_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Show less",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "Collapse video description",
+                            tint = colorScheme.onSurface,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
