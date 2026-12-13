@@ -212,7 +212,8 @@ data class PlaybackProgressState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val bufferedMs: Long = 0L,
-    val liveEdgeSeconds: Double = 0.0
+    val liveEdgeSeconds: Double = 0.0,
+    val liveDvrStartSeconds: Double = 0.0
 )
 
 @Immutable
@@ -321,6 +322,84 @@ object NativeYouTubePlayerEngine {
     private var pendingKioskSeekSeconds: Int = 0
     private var lastProgressSaveAtMs: Long = 0L
     private var lastSavedVideoId: String = ""
+    private var liveStreamAnchored: Boolean = false
+    private var liveHeadAtAnchorSec: Double = 0.0
+    private var liveAnchorWallClockMs: Long = 0L
+    private var liveSeekToEdgeGraceUntilMs: Long = 0L
+    private const val MAX_LIVE_DVR_WINDOW_SEC: Double = 43_200.0
+
+    private fun resetLiveAnchorState() {
+        liveStreamAnchored = false
+        liveHeadAtAnchorSec = 0.0
+        liveAnchorWallClockMs = 0L
+        liveSeekToEdgeGraceUntilMs = 0L
+    }
+
+    /**
+     * Computes `(liveEdgeSec, liveDvrStartSec, isAtLiveEdge)` for a live stream without trusting
+     * mismatched 24/7 broadcast `getDuration()` values (which can report 6,000+ hours of stream
+     * uptime while `getCurrentTime()` is in a session/DVR coordinate space).
+     */
+    private fun resolveLiveHeadMetrics(
+        positionSec: Double,
+        reportedDurationSec: Double,
+        isDvrEnabled: Boolean
+    ): Triple<Double, Double, Boolean> {
+        val nowWallMs = SystemClock.elapsedRealtime()
+        val safePos = if (positionSec.isFinite() && positionSec >= 0.0) positionSec else 0.0
+        val safeDur = if (reportedDurationSec.isFinite() && reportedDurationSec > 0.0) reportedDurationSec else 0.0
+
+        if (liveSeekToEdgeGraceUntilMs > 0L && nowWallMs < liveSeekToEdgeGraceUntilMs) {
+            if (safePos > 0.0) {
+                liveHeadAtAnchorSec = kotlin.math.max(liveHeadAtAnchorSec, safePos)
+                liveAnchorWallClockMs = nowWallMs
+                liveStreamAnchored = true
+            }
+            val edge = kotlin.math.max(liveHeadAtAnchorSec, safePos)
+            val dvrStart = (edge - MAX_LIVE_DVR_WINDOW_SEC).coerceAtLeast(0.0)
+            return Triple(edge, dvrStart, true)
+        }
+
+        if (!liveStreamAnchored) {
+            if (safePos > 0.0) {
+                // On initial join, YouTube starts at the live head. Only trust reportedDurationSec
+                // when it is in the same coordinate space (within 20s of safePos).
+                val initialEdge = if (safeDur >= safePos && (safeDur - safePos) <= 20.0) {
+                    safeDur
+                } else {
+                    safePos
+                }
+                liveHeadAtAnchorSec = initialEdge
+                liveAnchorWallClockMs = nowWallMs
+                liveStreamAnchored = true
+                val dvrStart = (initialEdge - MAX_LIVE_DVR_WINDOW_SEC).coerceAtLeast(0.0)
+                return Triple(initialEdge, dvrStart, true)
+            }
+            return Triple(0.0, 0.0, true)
+        }
+
+        val elapsedSinceAnchorSec = ((nowWallMs - liveAnchorWallClockMs).coerceAtLeast(0L)) / 1000.0
+        var projectedEdge = liveHeadAtAnchorSec + elapsedSinceAnchorSec
+
+        if (safePos >= projectedEdge - 2.0) {
+            projectedEdge = kotlin.math.max(projectedEdge, safePos)
+            liveHeadAtAnchorSec = projectedEdge
+            liveAnchorWallClockMs = nowWallMs
+        }
+
+        if (safeDur >= safePos && kotlin.math.abs(safeDur - projectedEdge) <= 30.0) {
+            if (safeDur > projectedEdge) {
+                projectedEdge = safeDur
+                liveHeadAtAnchorSec = projectedEdge
+                liveAnchorWallClockMs = nowWallMs
+            }
+        }
+
+        val dvrStart = (projectedEdge - MAX_LIVE_DVR_WINDOW_SEC).coerceAtLeast(0.0)
+        val behindSec = (projectedEdge - safePos).coerceAtLeast(0.0)
+        val atLiveEdge = !isDvrEnabled || projectedEdge <= 0.0 || behindSec <= 15.0
+        return Triple(projectedEdge, dvrStart, atLiveEdge)
+    }
 
     @Volatile
     private var currentPlaybackRequestId: Long = 0L
@@ -1316,22 +1395,31 @@ object NativeYouTubePlayerEngine {
                         isLiveNow = true;
                     }
                     var liveEdgeSec = 0;
-                    if (mp && typeof mp.getDuration === 'function') {
-                        var mpDur = mp.getDuration();
-                        if (typeof mpDur === 'number' && isFinite(mpDur) && mpDur > 0) {
-                            liveEdgeSec = mpDur;
+                    var curSec = 0;
+                    if (mp && typeof mp.getCurrentTime === 'function') {
+                        var mpCur = mp.getCurrentTime();
+                        if (typeof mpCur === 'number' && isFinite(mpCur) && mpCur > 0) {
+                            curSec = mpCur;
                         }
+                    } else if (v && typeof v.currentTime === 'number' && isFinite(v.currentTime) && v.currentTime > 0) {
+                        curSec = v.currentTime;
                     }
                     if (v && v.seekable && v.seekable.length > 0) {
                         var seekEnd = v.seekable.end(v.seekable.length - 1);
-                        if (typeof seekEnd === 'number' && isFinite(seekEnd) && seekEnd > liveEdgeSec) {
+                        if (typeof seekEnd === 'number' && isFinite(seekEnd) && seekEnd > 0) {
                             liveEdgeSec = seekEnd;
                         }
                     }
-                    var isDvr = isLiveNow && liveEdgeSec > 45;
+                    if (liveEdgeSec <= 0 && mp && typeof mp.getDuration === 'function') {
+                        var mpDur = mp.getDuration();
+                        if (typeof mpDur === 'number' && isFinite(mpDur) && mpDur > 0 && Math.abs(mpDur - curSec) <= 43200) {
+                            liveEdgeSec = mpDur;
+                        }
+                    }
+                    var isDvr = isLiveNow && (curSec > 45 || (liveEdgeSec > 45 && Math.abs(liveEdgeSec - curSec) <= 43200));
                     window.__vidtubeIsLive = isLiveNow;
                     if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onLiveStatusChanged === 'function') {
-                        window.BravoPlayerBridge.onLiveStatusChanged(!!isLiveNow, !!isDvr, liveEdgeSec || 0);
+                        window.BravoPlayerBridge.onLiveStatusChanged(!!isLiveNow, !!isDvr, liveEdgeSec || curSec || 0);
                     }
                 } catch (e) {}
             }
@@ -3038,18 +3126,31 @@ object NativeYouTubePlayerEngine {
                 val current = _state.value
                 val currentProgress = _progressState.value
                 val effectiveIsLive = isLive || current.isLive
-                val effectiveEdgeSec = if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) {
-                    liveEdgeSeconds
-                } else {
-                    currentProgress.liveEdgeSeconds
-                }
-                val effectiveDvr = isDvrEnabled || (effectiveIsLive && effectiveEdgeSec > 45.0)
                 val curSec = currentProgress.positionMs / 1000.0
-                val atLiveEdge = !effectiveDvr ||
-                    effectiveEdgeSec <= 0.0 ||
-                    (effectiveEdgeSec - curSec) <= 15.0
-                val effectiveDurationMs = if (effectiveEdgeSec > 0.0) {
-                    (effectiveEdgeSec * 1000.0).toLong()
+                val prelimDvr = isDvrEnabled || current.isDvrEnabled
+                val (resolvedEdgeSec, resolvedDvrStartSec, atLiveEdge) = if (effectiveIsLive) {
+                    resolveLiveHeadMetrics(
+                        positionSec = curSec,
+                        reportedDurationSec = liveEdgeSeconds,
+                        isDvrEnabled = prelimDvr
+                    )
+                } else {
+                    Triple(
+                        if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) liveEdgeSeconds else currentProgress.liveEdgeSeconds,
+                        0.0,
+                        true
+                    )
+                }
+                val effectiveDvr = effectiveIsLive && (
+                    isDvrEnabled ||
+                        current.isDvrEnabled ||
+                        (resolvedEdgeSec > 45.0 && (resolvedEdgeSec - resolvedDvrStartSec) > 45.0)
+                )
+                val finalAtLiveEdge = !effectiveIsLive || !effectiveDvr || atLiveEdge
+                val effectiveDurationMs = if (effectiveIsLive) {
+                    if (resolvedEdgeSec > 0.0) (resolvedEdgeSec * 1000.0).toLong() else currentProgress.durationMs
+                } else if (liveEdgeSeconds.isFinite() && liveEdgeSeconds > 0.0) {
+                    (liveEdgeSeconds * 1000.0).toLong()
                 } else {
                     currentProgress.durationMs
                 }
@@ -3064,14 +3165,15 @@ object NativeYouTubePlayerEngine {
                 _progressState.value = currentProgress.copy(
                     durationMs = effectiveDurationMs,
                     bufferedMs = effectiveBufferedMs,
-                    liveEdgeSeconds = effectiveEdgeSec
+                    liveEdgeSeconds = resolvedEdgeSec,
+                    liveDvrStartSeconds = resolvedDvrStartSec
                 )
                 val liveChanged = current.isLive != effectiveIsLive
                 val nextState = current.copy(
                     isLive = effectiveIsLive,
                     isDvrEnabled = effectiveDvr,
-                    isAtLiveEdge = atLiveEdge,
-                    playbackSpeed = if (effectiveIsLive && atLiveEdge) 1.0f else current.playbackSpeed
+                    isAtLiveEdge = finalAtLiveEdge,
+                    playbackSpeed = if (effectiveIsLive && finalAtLiveEdge) 1.0f else current.playbackSpeed
                 )
                 if (nextState != current) {
                     _state.value = nextState
@@ -3249,28 +3351,34 @@ object NativeYouTubePlayerEngine {
                 } else {
                     currentProgress.durationMs
                 }
-                val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
-                    kotlin.math.max(currentProgress.liveEdgeSeconds, durationSec)
+                val (liveEdge, liveDvrStart, atLiveEdge) = if (current.isLive) {
+                    resolveLiveHeadMetrics(
+                        positionSec = positionSec,
+                        reportedDurationSec = durationSec,
+                        isDvrEnabled = current.isDvrEnabled
+                    )
                 } else {
-                    currentProgress.liveEdgeSeconds
+                    Triple(currentProgress.liveEdgeSeconds, 0.0, true)
+                }
+                val effectiveDurMs = if (current.isLive) {
+                    if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
+                } else {
+                    durMs
                 }
                 val bufferedMs = if (current.isLive) {
-                    durMs
-                } else if (durMs > 0L) {
-                    (posMs + (durMs * 0.14).toLong()).coerceIn(posMs, durMs)
+                    effectiveDurMs
+                } else if (effectiveDurMs > 0L) {
+                    (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
                 } else {
                     0L
                 }
                 _progressState.value = PlaybackProgressState(
                     positionMs = posMs,
-                    durationMs = durMs,
+                    durationMs = effectiveDurMs,
                     bufferedMs = bufferedMs,
-                    liveEdgeSeconds = liveEdge
+                    liveEdgeSeconds = liveEdge,
+                    liveDvrStartSeconds = liveDvrStart
                 )
-                val atLiveEdge = !current.isLive ||
-                    !current.isDvrEnabled ||
-                    liveEdge <= 0.0 ||
-                    (liveEdge - positionSec) <= 15.0
                 val readyNow = current.isVideoReadyForDisplay ||
                     (isDirectWatchFallbackActive &&
                         positionSec > 0.02 &&
@@ -3340,29 +3448,39 @@ object NativeYouTubePlayerEngine {
                     webView?.userExplicitlyPaused == true || isEnded -> false
                     else -> current.isPlaying
                 }
-                val liveEdge = if (current.isLive && durationSec.isFinite() && durationSec > 0.0) {
-                    kotlin.math.max(currentProgress.liveEdgeSeconds, durationSec)
+                val (liveEdge, liveDvrStart, liveAtEdgeRaw) = if (current.isLive) {
+                    resolveLiveHeadMetrics(
+                        positionSec = positionSec,
+                        reportedDurationSec = durationSec,
+                        isDvrEnabled = current.isDvrEnabled
+                    )
                 } else {
-                    currentProgress.liveEdgeSeconds
+                    Triple(currentProgress.liveEdgeSeconds, 0.0, true)
+                }
+                val effectiveDurMs = if (current.isLive) {
+                    if (liveEdge > 0.0) (liveEdge * 1000.0).toLong() else posMs
+                } else {
+                    durMs
                 }
                 val bufferedMs = if (current.isLive) {
-                    durMs
-                } else if (durMs > 0L) {
-                    (posMs + (durMs * 0.14).toLong()).coerceIn(posMs, durMs)
+                    effectiveDurMs
+                } else if (effectiveDurMs > 0L) {
+                    (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
                 } else {
                     0L
                 }
                 _progressState.value = PlaybackProgressState(
                     positionMs = posMs,
-                    durationMs = durMs,
+                    durationMs = effectiveDurMs,
                     bufferedMs = bufferedMs,
-                    liveEdgeSeconds = liveEdge
+                    liveEdgeSeconds = liveEdge,
+                    liveDvrStartSeconds = liveDvrStart
                 )
-                val effectiveDvr = current.isDvrEnabled || (current.isLive && liveEdge > 45.0)
-                val atLiveEdge = !current.isLive ||
-                    !effectiveDvr ||
-                    liveEdge <= 0.0 ||
-                    (liveEdge - positionSec) <= 15.0
+                val effectiveDvr = current.isLive && (
+                    current.isDvrEnabled ||
+                        (liveEdge > 45.0 && (liveEdge - liveDvrStart) > 45.0)
+                )
+                val atLiveEdge = !current.isLive || !effectiveDvr || liveAtEdgeRaw
                 val stateChanged = current.isPlaying != effectivePlaying
                 val nextState = current.copy(
                     isPlaying = effectivePlaying,
@@ -3790,11 +3908,27 @@ object NativeYouTubePlayerEngine {
     fun seekToLiveEdge() {
         val current = _state.value
         val currentProgress = _progressState.value
-        val edgeMs = (currentProgress.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(currentProgress.durationMs)
+        val nowWallMs = SystemClock.elapsedRealtime()
+        liveSeekToEdgeGraceUntilMs = nowWallMs + 2_500L
+        val projectedSec = if (liveStreamAnchored) {
+            liveHeadAtAnchorSec + ((nowWallMs - liveAnchorWallClockMs).coerceAtLeast(0L) / 1000.0)
+        } else {
+            currentProgress.liveEdgeSeconds
+        }
+        val edgeSec = kotlin.math.max(projectedSec, currentProgress.liveEdgeSeconds)
+        val dvrStartSec = (edgeSec - MAX_LIVE_DVR_WINDOW_SEC).coerceAtLeast(0.0)
+        val edgeMs = (edgeSec * 1000.0).toLong().coerceAtLeast(currentProgress.positionMs)
+        if (edgeSec > 0.0) {
+            liveHeadAtAnchorSec = edgeSec
+            liveAnchorWallClockMs = nowWallMs
+            liveStreamAnchored = true
+        }
         _progressState.value = currentProgress.copy(
             positionMs = edgeMs,
             durationMs = edgeMs,
-            bufferedMs = edgeMs
+            bufferedMs = edgeMs,
+            liveEdgeSeconds = edgeSec,
+            liveDvrStartSeconds = dvrStartSec
         )
         _state.value = current.copy(
             isAtLiveEdge = true,
@@ -3980,6 +4114,7 @@ object NativeYouTubePlayerEngine {
             userExplicitlyPaused = false
             ensureAwakeAndVisible()
         }
+        resetLiveAnchorState()
         _progressState.value = PlaybackProgressState()
         _state.value = prev.copy(
             activeTabId = tabId,
@@ -4214,6 +4349,7 @@ object NativeYouTubePlayerEngine {
         clearMidPlaybackBufferingOnMain()
         enforceExpandedWebViewVisibleAndOpaque()
 
+        resetLiveAnchorState()
         _progressState.value = PlaybackProgressState()
         _state.value = _state.value.copy(
             activeTabId = tabId,
@@ -4604,9 +4740,12 @@ object NativeYouTubePlayerEngine {
                             }
                             var isDvr = isLiveDetected && (
                                 (data && data.isLiveDvrEnabled === true) ||
-                                (dur > 60 && isFinite(dur))
+                                (cur > 45 && isFinite(cur)) ||
+                                (dur > 60 && isFinite(dur) && cur > 0 && Math.abs(dur - cur) <= 43200)
                             );
-                            var liveEdgeSec = dur > 0 && isFinite(dur) ? dur : cur;
+                            var liveEdgeSec = (dur > 0 && isFinite(dur) && cur > 0 && Math.abs(dur - cur) <= 43200)
+                                ? Math.max(dur, cur)
+                                : cur;
                             var sig = String(isLiveDetected) + '|' + String(isDvr) + '|' + Math.round(liveEdgeSec);
                             if (window.__vidtubeLastLiveStatusSig !== sig) {
                                 window.__vidtubeLastLiveStatusSig = sig;
@@ -6828,14 +6967,29 @@ object NativeYouTubePlayerEngine {
     }
 
     fun seekByDeltaMs(deltaMs: Long) {
+        val current = _state.value
         val currentProgress = _progressState.value
         val currentPos = currentProgress.positionMs
-        val dur = currentProgress.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val targetMs = (currentPos + deltaMs).coerceIn(0L, dur)
-        seekToMs(targetMs)
+        val minMs = if (current.isLive) {
+            (currentProgress.liveDvrStartSeconds * 1000.0).toLong().coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val maxMs = if (current.isLive && currentProgress.liveEdgeSeconds > 0.0) {
+            (currentProgress.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(minMs)
+        } else {
+            currentProgress.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        }
+        val targetMs = (currentPos + deltaMs).coerceIn(minMs, maxMs)
+        if (current.isLive && maxMs > 0L && deltaMs > 0L && (maxMs - targetMs) <= 10_000L) {
+            seekToLiveEdge()
+        } else {
+            seekToMs(targetMs)
+        }
     }
 
     fun seekToMs(positionMs: Long) {
+        liveSeekToEdgeGraceUntilMs = 0L
         val clampedMs = positionMs.coerceAtLeast(0L)
         val targetSec = clampedMs / 1000.0
         _progressState.value = _progressState.value.copy(positionMs = clampedMs)
@@ -7085,6 +7239,7 @@ object NativeYouTubePlayerEngine {
             }
         }
 
+        resetLiveAnchorState()
         _progressState.value = PlaybackProgressState()
         _state.value = NativePlayerUiState(
             selectedQuality = current.selectedQuality,
@@ -9191,21 +9346,37 @@ private fun BravoPlayerBottomSeekbarSection(
     val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
     var sliderDragPosition by remember { mutableFloatStateOf(0f) }
 
+    val liveStartMs = if (isLive) {
+        (progressState.liveDvrStartSeconds * 1000.0).toLong().coerceAtLeast(0L)
+    } else {
+        0L
+    }
     val effectiveLiveEdgeMs = if (isLive && progressState.liveEdgeSeconds > 0.0) {
-        (progressState.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(1L)
+        (progressState.liveEdgeSeconds * 1000.0).toLong().coerceAtLeast(liveStartMs + 1L)
     } else {
         progressState.durationMs.coerceAtLeast(1L)
     }
     val durationMs = if (isLive) effectiveLiveEdgeMs else progressState.durationMs.coerceAtLeast(1L)
+    val liveSpanMs = if (isLive) (effectiveLiveEdgeMs - liveStartMs).coerceAtLeast(1L) else durationMs
     val currentPosMs = if (isDraggingSlider) {
-        (sliderDragPosition * durationMs).toLong()
+        if (isLive) {
+            liveStartMs + (sliderDragPosition * liveSpanMs).toLong()
+        } else {
+            (sliderDragPosition * durationMs).toLong()
+        }
     } else {
-        progressState.positionMs.coerceIn(0L, durationMs)
+        progressState.positionMs.coerceIn(liveStartMs, durationMs)
     }
-    val behindLiveMs = (durationMs - currentPosMs).coerceAtLeast(0L)
+    val behindLiveMs = if (isLive && progressState.liveEdgeSeconds <= 0.0 && !isDraggingSlider) {
+        0L
+    } else {
+        (durationMs - currentPosMs).coerceAtLeast(0L)
+    }
     val isEffectivelyAtLiveEdge = !isDvrEnabled || (isAtLiveEdge && !isDraggingSlider) || behindLiveMs <= 15_000L
     val sliderFraction = if (isLive && (!isDvrEnabled || isEffectivelyAtLiveEdge)) {
         1f
+    } else if (isLive) {
+        ((currentPosMs - liveStartMs).toFloat() / liveSpanMs.toFloat()).coerceIn(0f, 1f)
     } else {
         (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     }
@@ -9224,6 +9395,8 @@ private fun BravoPlayerBottomSeekbarSection(
 
     val canScrubSeekbar = !isLive || isDvrEnabled
     val currentDurationMsState by rememberUpdatedState(durationMs)
+    val currentLiveStartMsState by rememberUpdatedState(liveStartMs)
+    val currentLiveSpanMsState by rememberUpdatedState(liveSpanMs)
     val currentCanScrubSeekbarState by rememberUpdatedState(canScrubSeekbar)
     val currentIsLiveState by rememberUpdatedState(isLive)
     val currentLastControlInteractionMsState by rememberUpdatedState(lastControlInteractionMs)
@@ -9512,8 +9685,11 @@ private fun BravoPlayerBottomSeekbarSection(
                             } finally {
                                 if (didActivateScrub) {
                                     val committedFraction = activeFraction.coerceIn(0f, 1f)
-                                    val targetMs =
+                                    val targetMs = if (currentIsLiveState) {
+                                        currentLiveStartMsState + (committedFraction * currentLiveSpanMsState).toLong()
+                                    } else {
                                         (committedFraction * currentDurationMsState).toLong()
+                                    }
                                     currentOnDraggingSliderChanged(false)
                                     if (currentIsLiveState && committedFraction >= 0.98f) {
                                         NativeYouTubePlayerEngine.seekToLiveEdge()

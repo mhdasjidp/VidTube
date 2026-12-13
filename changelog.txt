@@ -1,2 +1,2 @@
-- Fixed the brief millisecond restart glitch when starting playback in the Music section by loading Music Data Saver streams directly at 144p from segment 0
-- Preserved 360p default quality locking and seamless PiP-exit background playback
+- Fixed live stream seekbar starting at the far left with huge behind-live timestamps on 24/7 streams; live streams now anchor at the live head with a full red LIVE bar and accurate DVR window scrubbing
+- Preserved smooth Music startup, 360p default quality locking, and seamless PiP-exit background playback
