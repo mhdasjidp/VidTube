@@ -1,3 +1,2 @@
-- Fixed 360p default quality locking consistently across video starts
-- Eliminated the brief millisecond restart glitch when starting playback
-- Prevented exiting PiP into background playback from switching to 144p or causing a 1-second pause
+- Fixed the brief millisecond restart glitch when starting playback in the Music section by loading Music Data Saver streams directly at 144p from segment 0
+- Preserved 360p default quality locking and seamless PiP-exit background playback

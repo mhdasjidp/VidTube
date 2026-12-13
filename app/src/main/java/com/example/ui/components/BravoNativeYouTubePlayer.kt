@@ -2923,9 +2923,9 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun getPreferredYtQuality(): String {
             if (isDataSaverStepDownActive &&
-                pendingInitialDataSaverRequestId != currentPlaybackRequestId &&
-                _state.value.isVideoReadyForDisplay &&
-                (isTrueBackgroundForDataSaver || activeSessionIsMusic)
+                (isTrueBackgroundForDataSaver || activeSessionIsMusic) &&
+                !isCurrentlyInPipMode &&
+                !exitingFromPip
             ) {
                 return "tiny"
             }
@@ -4119,16 +4119,11 @@ object NativeYouTubePlayerEngine {
                     savedForegroundQuality = mapOptionToYtQuality(desiredQuality)
                 }
                 isDataSaverStepDownActive = true
+                pendingInitialDataSaverRequestId = -1L
                 if (!nextSameState.isBackgroundDataSaverActive) {
                     _state.value = nextSameState.copy(isBackgroundDataSaverActive = true)
                 }
-                if (nextSameState.isVideoReadyForDisplay) {
-                    pendingInitialDataSaverRequestId = -1L
-                    "tiny"
-                } else {
-                    pendingInitialDataSaverRequestId = currentPlaybackRequestId
-                    mapOptionToYtQuality(desiredQuality)
-                }
+                "tiny"
             } else if (allowQualityUpdate) {
                 isDataSaverStepDownActive = false
                 savedForegroundMode = null
@@ -4293,14 +4288,13 @@ object NativeYouTubePlayerEngine {
                 savedForegroundQuality = mapOptionToYtQuality(current.selectedQuality)
             }
             isDataSaverStepDownActive = true
-            // Defer 144p ('tiny') clamp until `<video>` decodes its first video frame
-            // (`video.videoWidth > 0 && video.readyState >= 2`) so Chromium's hardware
-            // decoder never stalls on initial load (e.g., fresh Music track loads).
-            pendingInitialDataSaverRequestId = requestId
+            // Start Music / true-background Data Saver loads directly at 144p ('tiny') from segment 0
+            // so YouTube never starts at 360p and flushes/restarts segment 0 milliseconds after playback begins.
+            pendingInitialDataSaverRequestId = -1L
             if (!current.isBackgroundDataSaverActive) {
                 _state.value = _state.value.copy(isBackgroundDataSaverActive = true)
             }
-            mapOptionToYtQuality(current.selectedQuality)
+            "tiny"
         } else {
             pendingInitialDataSaverRequestId = -1L
             isDataSaverStepDownActive = false
@@ -6106,8 +6100,8 @@ object NativeYouTubePlayerEngine {
         if (exitingFromPip) {
             return
         }
-        // Never overwrite an active 144p Data Saver clamp once it has already stepped down
-        if (isDataSaverStepDownActive && pendingInitialDataSaverRequestId != currentPlaybackRequestId) {
+        // Never overwrite an active 144p Data Saver clamp (including Music session initial load)
+        if (isDataSaverStepDownActive) {
             return
         }
         val targetYtLevel = mapOptionToYtQuality(current.selectedQuality)
@@ -6528,12 +6522,8 @@ object NativeYouTubePlayerEngine {
                 if (!current.isBackgroundDataSaverActive) {
                     _state.value = current.copy(isBackgroundDataSaverActive = true)
                 }
-                if (current.isVideoReadyForDisplay) {
-                    pendingInitialDataSaverRequestId = -1L
-                    applySilentDataSaverStepDownInWebView()
-                } else {
-                    pendingInitialDataSaverRequestId = currentPlaybackRequestId
-                }
+                pendingInitialDataSaverRequestId = -1L
+                applySilentDataSaverStepDownInWebView()
             } else if (!current.isBackgroundDataSaverActive) {
                 _state.value = current.copy(isBackgroundDataSaverActive = true)
             }
