@@ -1,9 +1,10 @@
 {
-  "versionCode": 190,
-  "versionName": "1.0.190",
-  "publishedAt": "2026-12-13T09:03:09Z",
+  "versionCode": 191,
+  "versionName": "1.0.191",
+  "publishedAt": "2026-12-13T09:10:17Z",
   "changelog": [
-    "Fixed switching from a live stream to a regular video keeping live controls and seekbar; player now cleanly resets to standard video controls and timeline on switch",
-    "Preserved live DVR scrubbing, full red LIVE bar at live head, smooth Music startup, 360p default quality locking, and seamless PiP-exit playback"
+    "Restored video dislike counts on the Watch screen using the free Return YouTube Dislike service, displayed cleanly next to the Like button and hidden automatically when unavailable",
+    "Loaded dislike counts asynchronously in the background with in-memory caching so video playback starts without delay",
+    "Preserved live stream controls/DVR scrubbing, standard video reset on switch, smooth Music startup, 360p default quality locking, and seamless PiP-exit playback"
   ]
 }

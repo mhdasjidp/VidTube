@@ -23,10 +23,12 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -89,6 +91,7 @@ import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -163,6 +166,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -185,6 +190,7 @@ import com.example.browser.CommentSortOrder
 import com.example.browser.LocalPlaylist
 import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
+import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoFeedItem
@@ -3596,6 +3602,14 @@ private fun NativeVideoWatchOverlay(
     var pipOverlayControlsVisible by remember(item.videoId) { mutableStateOf(true) }
     var pipOverlayInteractionTick by remember(item.videoId) { mutableLongStateOf(System.currentTimeMillis()) }
     var showGuestLikePrompt by remember(item.videoId, authState.isSignedIn) { mutableStateOf(false) }
+    var dislikeCountText by remember(item.videoId) {
+        mutableStateOf(ReturnYouTubeDislikeRepository.getCachedFormattedDislikes(item.videoId))
+    }
+
+    LaunchedEffect(item.videoId) {
+        val fetchedDislikes = ReturnYouTubeDislikeRepository.fetchFormattedDislikes(item.videoId)
+        dislikeCountText = fetchedDislikes
+    }
 
     LaunchedEffect(
         pipOverlayControlsVisible,
@@ -3928,6 +3942,21 @@ private fun NativeVideoWatchOverlay(
                             }
                         }
                     )
+
+                    // 1b. Return YouTube Dislike Count Pill (hidden automatically when unavailable)
+                    AnimatedVisibility(
+                        visible = !dislikeCountText.isNullOrBlank(),
+                        enter = fadeIn(animationSpec = tween(180)) + expandHorizontally(animationSpec = tween(180)),
+                        exit = fadeOut(animationSpec = tween(140)) + shrinkHorizontally(animationSpec = tween(140))
+                    ) {
+                        val displayDislikes = dislikeCountText.orEmpty()
+                        if (displayDislikes.isNotBlank()) {
+                            WatchDislikeCountPill(
+                                label = displayDislikes,
+                                testTag = "watch_dislike_count_pill"
+                            )
+                        }
+                    }
 
                     // 2. Native Comments Action Pill
                     WatchActionPill(
@@ -5013,6 +5042,46 @@ private fun WatchActionPill(
                 text = label,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = pillFg
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchDislikeCountPill(
+    label: String,
+    testTag: String
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        shape = CircleShape,
+        color = colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = 1.dp,
+            color = colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .clip(CircleShape)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "$label dislikes"
+            }
+            .testTag(testTag)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ThumbDown,
+                contentDescription = null,
+                tint = colorScheme.onSurface,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = colorScheme.onSurface
             )
         }
     }
