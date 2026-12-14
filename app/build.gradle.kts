@@ -2,6 +2,7 @@ import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesS
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -73,6 +74,9 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -87,6 +91,21 @@ android {
     buildConfig = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
+  androidResources {
+    localeFilters += listOf("en")
+  }
+  packaging {
+    resources {
+      excludes += listOf(
+        "/META-INF/{AL2.0,LGPL2.1}",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/DEPENDENCIES",
+        "DebugProbesKt.bin",
+        "kotlin-tooling-metadata.json"
+      )
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -111,7 +130,7 @@ dependencies {
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.biometric)
-  implementation(libs.androidx.fragment.ktx)
+  // implementation(libs.androidx.fragment.ktx)
   // implementation(libs.androidx.camera.camera2)
   // implementation(libs.androidx.camera.core)
   // implementation(libs.androidx.camera.lifecycle)
@@ -119,24 +138,24 @@ dependencies {
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
-  implementation(libs.androidx.compose.material3.windowsize)
+  // implementation(libs.androidx.compose.material3.windowsize)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
-  implementation(libs.androidx.compose.ui.tooling.preview)
+  // implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
   // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.process)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
-  implementation(libs.androidx.lifecycle.viewmodel.compose)
+  // implementation(libs.androidx.lifecycle.viewmodel.compose)
   // implementation(libs.androidx.navigation.compose)
   // implementation(libs.androidx.room.ktx)
   // implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.webkit)
-  implementation(libs.androidx.media3.exoplayer)
-  implementation(libs.androidx.media3.exoplayer.hls)
-  implementation(libs.androidx.media3.ui)
-  implementation(libs.androidx.media3.session)
+  // implementation(libs.androidx.media3.exoplayer)
+  // implementation(libs.androidx.media3.exoplayer.hls)
+  // implementation(libs.androidx.media3.ui)
+  // implementation(libs.androidx.media3.session)
   implementation("androidx.media:media:1.7.0")
   implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
@@ -172,8 +191,8 @@ dependencies {
   androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.runner)
-  debugImplementation(libs.androidx.compose.ui.test.manifest)
-  debugImplementation(libs.androidx.compose.ui.tooling)
+  // debugImplementation(libs.androidx.compose.ui.test.manifest)
+  // debugImplementation(libs.androidx.compose.ui.tooling)
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
@@ -211,12 +230,54 @@ abstract class ExportVidTubeApkTask : org.gradle.api.DefaultTask() {
       val newestApk = builtApks.maxByOrNull { it.lastModified() }
       if (newestApk != null) {
         newestApk.copyTo(targetApk, overwrite = true)
+
+        // Ensure debug.keystore is decoded from debug.keystore.base64 if missing, then sign with v1+v2+v3
+        val keystoreFile = rootDirFile.resolve("debug.keystore")
+        val keystoreBase64File = rootDirFile.resolve("debug.keystore.base64")
+        if (!keystoreFile.exists() && keystoreBase64File.exists()) {
+          val decoded = Base64.getMimeDecoder().decode(keystoreBase64File.readText(Charsets.UTF_8))
+          keystoreFile.writeBytes(decoded)
+        }
+        val sdkRoot = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
+        if (keystoreFile.exists() && !sdkRoot.isNullOrBlank()) {
+          val buildToolsDir = File(sdkRoot, "build-tools")
+          val apksigner = buildToolsDir.listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedBy { it.name }
+            ?.mapNotNull { dir ->
+              val candidate = File(dir, "apksigner")
+              if (candidate.isFile && candidate.canExecute()) candidate else null
+            }
+            ?.lastOrNull()
+          if (apksigner != null) {
+            val signProcess = ProcessBuilder(
+              apksigner.absolutePath,
+              "sign",
+              "--ks", keystoreFile.absolutePath,
+              "--ks-key-alias", "androiddebugkey",
+              "--ks-pass", "pass:android",
+              "--key-pass", "pass:android",
+              "--v1-signing-enabled", "true",
+              "--v2-signing-enabled", "true",
+              "--v3-signing-enabled", "true",
+              targetApk.absolutePath
+            ).redirectErrorStream(true).start()
+            val signOutput = signProcess.inputStream.bufferedReader().readText()
+            val exitCode = signProcess.waitFor()
+            if (exitCode != 0) {
+              throw org.gradle.api.GradleException("apksigner failed (exit $exitCode): $signOutput")
+            }
+          }
+        }
+
         didExportApkSuccessfully = targetApk.exists() && targetApk.length() > 0L
       }
       builtApks.forEach { it.delete() }
     }
 
-    // Delete any stale or intermediate .apk files so strictly exported_apk/VidTube-latest.apk exists
+    // Delete app/build/outputs/apk/ and any stale or intermediate .apk files across the project
+    // so strictly exported_apk/VidTube-latest.apk exists
+    apkOutputsRoot.deleteRecursively()
     rootDirFile.walkTopDown()
       .filter {
         it.isFile &&
@@ -365,6 +426,12 @@ abstract class InstallKspAwtGuardTask : org.gradle.api.DefaultTask() {
         rootDirFile.resolve("app/src/main/res/drawable/$name").delete()
       }
       rootDirFile.resolve("exported_apk/Bravo-latest.apk").delete()
+      val keystoreFile = rootDirFile.resolve("debug.keystore")
+      val keystoreBase64File = rootDirFile.resolve("debug.keystore.base64")
+      if (!keystoreFile.exists() && keystoreBase64File.exists()) {
+        val decoded = Base64.getMimeDecoder().decode(keystoreBase64File.readText(Charsets.UTF_8))
+        keystoreFile.writeBytes(decoded)
+      }
     }
     val kspGuardHandler = Thread.UncaughtExceptionHandler { thread, throwable ->
       val isKspDisposedAwtError =

@@ -1,3 +1,2 @@
-- Made channel profile images clickable across VidTube (Home, category feeds, search results, watch screen, and related videos) to open a full native YouTube-style Channel Page with banner, stats, expandable About, Subscribe toggle, and Videos/Live tabs
-- Tapping a channel profile picture while watching a video smoothly minimizes the active video into the floating Mini-Player without interrupting playback while revealing the channel page underneath
-- Preserved background update downloader, GitHub update checker, instant FCM update alerts, per-video 360p default quality reset, screen-lock quality locking, expandable Watch descriptions, Return YouTube Dislike counts, live stream DVR scrubbing, and PiP/background audio playback
+- Hardened the Gradle APK export task to clear app/build/outputs/apk/ and remove all duplicate or intermediate APKs automatically after exporting exported_apk/VidTube-latest.apk
+- Verified strictly one APK (exported_apk/VidTube-latest.apk) remains across the entire project directory with persistent v1+v2+v3 signing intact

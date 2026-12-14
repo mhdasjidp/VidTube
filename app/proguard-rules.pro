@@ -1,21 +1,67 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# VidTube R8 / ProGuard Keep Rules
+# Preserves WebView JS bridges, Ad Shield, JSON/API models, MediaSession,
+# GitHub updater, background download service, and Firebase Messaging.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep annotations (critical for @JavascriptInterface), generics, inner classes, and stack trace line numbers
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# --- WebView JavaScript Bridges & Custom WebViews ---
+-keep class android.webkit.JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.example.ui.components.NativeYouTubePlayerEngine$BravoPlayerBridge {
+    public *;
+    @android.webkit.JavascriptInterface *;
+}
+-keep class com.example.browser.BackgroundAwareWebView {
+    public *;
+}
+-keep class com.example.browser.BackgroundAwareWebView$AndroidMediaBridge {
+    public *;
+    @android.webkit.JavascriptInterface *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep AndroidX WebKit support library boundary interfaces (document-start ad shield scripts)
+-keep class androidx.webkit.** { *; }
+-keep class org.chromium.support_lib_boundary.** { *; }
+
+# --- Ad Shield & Network Interception ---
+-keep class com.example.privacy.** { *; }
+
+# --- Feed, Search, Comments, Descriptions, Channels, RYD, Auth, Playlists & Progress ---
+-keep class com.example.browser.** { *; }
+
+# --- Activities, Foreground Services, GitHub Updater & Firebase Messaging ---
+-keep class com.example.MainActivity { *; }
+-keep class com.example.MediaPlaybackService { *; }
+-keep class com.example.update.** { *; }
+
+# --- MediaSessionCompat & Lock-Screen MediaStyle Notification Controls ---
+-keep class android.support.v4.media.** { *; }
+-keep class androidx.media.** { *; }
+-keep class androidx.media.app.NotificationCompat$MediaStyle { *; }
+
+# --- Firebase Cloud Messaging ---
+-keep class com.google.firebase.messaging.** { *; }
+-keep class com.google.firebase.iid.** { *; }
+-keepclassmembers class * extends com.google.firebase.messaging.FirebaseMessagingService {
+    public void onMessageReceived(...);
+    public void onNewToken(...);
+}
+
+# --- Kotlin Enums & Android Parcelables ---
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final ** CREATOR;
+}
+
+# --- Suppress Harmless Optional Dependency Warnings (OkHttp / TLS / Play Services) ---
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
+-dontwarn okhttp3.internal.platform.**
