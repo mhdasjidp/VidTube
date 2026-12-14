@@ -31,7 +31,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -193,6 +195,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.example.BuildConfig
 import com.example.MainActivity
+import com.example.browser.ChannelTarget
 import com.example.browser.CommentSortOrder
 import com.example.browser.LocalPlaylist
 import com.example.browser.LocalPlaylistStore
@@ -207,6 +210,7 @@ import com.example.browser.VideoLikeStatus
 import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
+import com.example.browser.YouTubeChannelRepository
 import com.example.browser.YouTubeCommentItem
 import com.example.browser.YouTubeFeedRepository
 import com.example.browser.YouTubeQualityOption
@@ -219,6 +223,7 @@ import com.example.ui.components.MyPlaylistsSectionView
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.components.SaveToPlaylistOverlay
 import com.example.ui.components.VidTubeAllSubscribedChannelsOverlay
+import com.example.ui.components.VidTubeChannelPageScreen
 import com.example.ui.components.VidTubeCommentsPreviewCard
 import com.example.ui.components.VidTubeInTreeCommentsPanel
 import com.example.ui.components.VidTubeLogoMark
@@ -408,6 +413,9 @@ fun VideosHubScreen(
     var selectedMusicMood by remember { mutableStateOf<MusicMoodChip?>(null) }
     var isAllChannelsOverlayOpen by remember { mutableStateOf(false) }
 
+    // Active Channel Page state (renders smoothly beneath Watch/Mini-Player overlay)
+    var activeChannelTarget by remember { mutableStateOf<ChannelTarget?>(null) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
 
     fun animateWatchSheetTo(expanded: Boolean) {
@@ -432,6 +440,24 @@ fun VideosHubScreen(
                 }
                 NativeYouTubePlayerEngine.ensurePlayerAwakeAndVisible()
             }
+        }
+    }
+
+    fun openChannelPage(target: ChannelTarget) {
+        if (target.channelId.isBlank() &&
+            target.channelName.isBlank() &&
+            target.fallbackVideoId.isBlank()
+        ) {
+            return
+        }
+        focusManager.clearFocus()
+        isCommentsPanelOpen = false
+        isAllChannelsOverlayOpen = false
+        activeChannelTarget = target
+        // If watching a video in expanded Watch Sheet, smoothly spring-minimize into Mini-Player
+        // without pausing or interrupting playback while revealing the Channel Page underneath.
+        if (isWatchSheetExpanded || playerExpandFraction.value > 0.5f) {
+            animateWatchSheetTo(false)
         }
     }
 
@@ -1686,7 +1712,7 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
@@ -1710,6 +1736,9 @@ fun VideosHubScreen(
                 } else {
                     animateWatchSheetTo(false)
                 }
+            }
+            activeChannelTarget != null -> {
+                activeChannelTarget = null
             }
             selectedCategory == VideoFeedCategory.SUBSCRIPTIONS && selectedSubscribedChannel != null -> {
                 selectedSubscribedChannel = null
@@ -1867,7 +1896,19 @@ fun VideosHubScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        openChannelPage(
+                                            ChannelTarget(
+                                                channelId = activeChannel.channelId,
+                                                channelName = activeChannel.title,
+                                                avatarUrl = activeChannel.avatarUrl
+                                            )
+                                        )
+                                    }
+                                    .testTag("subscriptions_banner_open_channel_${activeChannel.channelId}")
                             ) {
                                 ChannelAvatarBadge(
                                     avatarUrl = activeChannel.avatarUrl,
@@ -1885,7 +1926,7 @@ fun VideosHubScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Showing channel uploads",
+                                        text = "Tap to open channel page",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1
@@ -2101,6 +2142,16 @@ fun VideosHubScreen(
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
                                             },
+                                            onChannelClick = {
+                                                openChannelPage(
+                                                    ChannelTarget(
+                                                        channelId = item.channelId,
+                                                        channelName = item.channelName,
+                                                        avatarUrl = item.channelAvatarUrl,
+                                                        fallbackVideoId = item.videoId
+                                                    )
+                                                )
+                                            },
                                             isGridCard = true,
                                             avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f
@@ -2205,6 +2256,16 @@ fun VideosHubScreen(
                                             onShareVideo = {
                                                 shareYouTubeVideo(context, item)
                                             },
+                                            onChannelClick = {
+                                                openChannelPage(
+                                                    ChannelTarget(
+                                                        channelId = item.channelId,
+                                                        channelName = item.channelName,
+                                                        avatarUrl = item.channelAvatarUrl,
+                                                        fallbackVideoId = item.videoId
+                                                    )
+                                                )
+                                            },
                                             avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f
                                         )
@@ -2246,6 +2307,61 @@ fun VideosHubScreen(
 
             // Persistent Settings / About Version Footer Bar using semantic BravoTheme colors
             VidTubeCompactVersionFooterBar()
+        }
+
+        // 3b. Native YouTube-Style Channel Page (layered cleanly beneath Watch/Mini-Player overlay
+        //     so minimizing a playing video reveals the channel page seamlessly without interrupting audio/video!)
+        AnimatedVisibility(
+            visible = !isPipFullBleed && activeChannelTarget != null,
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 6 },
+            exit = fadeOut(tween(140)) +
+                slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { it / 6 },
+            modifier = Modifier.fillMaxSize()
+        ) {
+            activeChannelTarget?.let { channelTarget ->
+                VidTubeChannelPageScreen(
+                    target = channelTarget,
+                    authState = authState,
+                    isMiniPlayerVisible = activeWatchItem != null && !isWatchSheetExpanded,
+                    watchedProgressMap = watchedProgressMap,
+                    onBack = { activeChannelTarget = null },
+                    onPlayVideo = { channelVideo ->
+                        startNativeVideoPlayback(channelVideo, audioOnly = false)
+                    },
+                    onPlayAudioBackground = { channelVideo ->
+                        startNativeVideoPlayback(channelVideo, audioOnly = true)
+                    },
+                    onPlayNext = if (activeWatchItem != null) {
+                        { channelVideo -> enqueuePlayNext(channelVideo) }
+                    } else {
+                        null
+                    },
+                    onSaveToPlaylist = { channelVideo ->
+                        saveToPlaylistTarget = channelVideo to false
+                    },
+                    onOpenInBrowserTab = { url -> handleOpenInBrowser(url) },
+                    onCopyLink = { vid ->
+                        copyYouTubeLink(context, vid)
+                        onShowStatusNotice("Copied YouTube link to clipboard")
+                    },
+                    onShareVideo = { channelVideo -> shareYouTubeVideo(context, channelVideo) },
+                    onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
+                    onShowStatusNotice = onShowStatusNotice,
+                    onSubscriptionChanged = {
+                        if (authState.isSignedIn) {
+                            coroutineScope.launch {
+                                YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
+                                    .onSuccess { channels ->
+                                        subscribedChannels = withContext(Dispatchers.Default) {
+                                            channels.distinctBy { it.channelId }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                )
+            }
         }
 
         // 4. Zero-Detach Permanent Watch View & Morphing Mini-Player Sheet
@@ -2398,6 +2514,9 @@ fun VideosHubScreen(
                 },
                 onShareVideo = { videoItem ->
                     shareYouTubeVideo(context, videoItem)
+                },
+                onOpenChannel = { target ->
+                    openChannelPage(target)
                 }
             )
         }
@@ -2507,6 +2626,7 @@ fun VideosHubScreen(
                 onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
                 onSelectPersonalCategory = { category ->
                     YouTubeAuthManager.closeAccountCard()
+                    activeChannelTarget = null
                     if (isWatchSheetExpanded || playerExpandFraction.value > 0.5f) {
                         animateWatchSheetTo(false)
                     }
@@ -2527,6 +2647,8 @@ fun VideosHubScreen(
                 onSignOut = {
                     YouTubeAuthManager.signOut {
                         val fallbackCat = VideoFeedCategory.ALL
+                        YouTubeChannelRepository.clearCache()
+                        activeChannelTarget = null
                         subscribedChannels = emptyList()
                         selectedSubscribedChannel = null
                         isAllChannelsOverlayOpen = false
@@ -3315,6 +3437,7 @@ fun VidMateVideoCard(
     avatarSizeDp: Int = 38,
     onPlayNext: (() -> Unit)? = null,
     onSaveToPlaylist: (() -> Unit)? = null,
+    onChannelClick: (() -> Unit)? = null,
     watchedProgress: Float = 0f
 ) {
     val context = LocalContext.current
@@ -3483,11 +3606,13 @@ fun VidMateVideoCard(
                 .then(if (isGridCard) Modifier.height(64.dp) else Modifier)
                 .padding(horizontal = 2.dp)
         ) {
-            // Circular Channel Avatar
+            // Circular Channel Avatar (clickable to open Channel Page without starting video)
             ChannelAvatarBadge(
                 avatarUrl = item.channelAvatarUrl,
                 channelName = item.channelName,
-                sizeDp = avatarSizeDp
+                sizeDp = avatarSizeDp,
+                onClick = onChannelClick,
+                testTag = "video_card_channel_avatar_${item.videoId}"
             )
 
             Spacer(modifier = Modifier.width(11.dp))
@@ -3624,6 +3749,23 @@ fun VidMateVideoCard(
                             modifier = Modifier.testTag("video_save_to_playlist_menu_item_${item.videoId}")
                         )
                     }
+                    if (onChannelClick != null) {
+                        DropdownMenuItem(
+                            text = { Text("Go to Channel", color = colorScheme.onSurface) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Person,
+                                    contentDescription = null,
+                                    tint = colorScheme.onSurfaceVariant
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onChannelClick()
+                            },
+                            modifier = Modifier.testTag("video_go_to_channel_menu_item_${item.videoId}")
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Open in Browser Tab", color = colorScheme.onSurface) },
                         leadingIcon = {
@@ -3664,50 +3806,77 @@ fun VidMateVideoCard(
 private fun ChannelAvatarBadge(
     avatarUrl: String,
     channelName: String,
-    sizeDp: Int
+    sizeDp: Int,
+    onClick: (() -> Unit)? = null,
+    testTag: String? = null
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val initial = channelName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
     var isAvatarLoaded by remember(avatarUrl) { mutableStateOf(false) }
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(sizeDp.dp)
-            .clip(CircleShape)
-            .background(colorScheme.surfaceVariant)
-            .border(1.dp, colorScheme.outlineVariant, CircleShape)
-    ) {
-        if (avatarUrl.isBlank() || !isAvatarLoaded) {
-            Text(
-                text = initial,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                ),
-                color = colorScheme.primary
-            )
-        }
-        if (avatarUrl.isNotBlank()) {
-            val avatarRequest = remember(avatarUrl) {
-                ImageRequest.Builder(context)
-                    .data(avatarUrl)
-                    .size(96, 96)
-                    .precision(Precision.INEXACT)
-                    .crossfade(false)
-                    .build()
+    val visualAvatar: @Composable () -> Unit = {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(CircleShape)
+                .background(colorScheme.surfaceVariant)
+                .border(1.dp, colorScheme.outlineVariant, CircleShape)
+        ) {
+            if (avatarUrl.isBlank() || !isAvatarLoaded) {
+                Text(
+                    text = initial,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    ),
+                    color = colorScheme.primary
+                )
             }
-            AsyncImage(
-                model = avatarRequest,
-                contentDescription = channelName,
-                contentScale = ContentScale.Crop,
-                onSuccess = { isAvatarLoaded = true },
-                onError = { isAvatarLoaded = false },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape)
-            )
+            if (avatarUrl.isNotBlank()) {
+                val avatarRequest = remember(avatarUrl) {
+                    ImageRequest.Builder(context)
+                        .data(avatarUrl)
+                        .size(96, 96)
+                        .precision(Precision.INEXACT)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = avatarRequest,
+                    contentDescription = if (onClick != null) "Open $channelName channel" else channelName,
+                    contentScale = ContentScale.Crop,
+                    onSuccess = { isAvatarLoaded = true },
+                    onError = { isAvatarLoaded = false },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(CircleShape)
+                )
+            }
+        }
+    }
+
+    if (onClick != null) {
+        val touchSize = (sizeDp + 6).coerceAtLeast(44).dp
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(touchSize)
+                .clip(CircleShape)
+                .clickable(
+                    onClickLabel = "Open $channelName channel",
+                    onClick = onClick
+                )
+                .then(if (!testTag.isNullOrBlank()) Modifier.testTag(testTag) else Modifier)
+        ) {
+            visualAvatar()
+        }
+    } else {
+        Box(
+            modifier = Modifier.then(if (!testTag.isNullOrBlank()) Modifier.testTag(testTag) else Modifier)
+        ) {
+            visualAvatar()
         }
     }
 }
@@ -3771,7 +3940,8 @@ private fun NativeVideoWatchOverlay(
     onPlayRelatedAudioOnly: (VideoFeedItem) -> Unit,
     onOpenInBrowserTab: (videoId: String) -> Unit,
     onCopyLink: (videoId: String) -> Unit,
-    onShareVideo: (VideoFeedItem) -> Unit
+    onShareVideo: (VideoFeedItem) -> Unit,
+    onOpenChannel: (ChannelTarget) -> Unit
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -4176,15 +4346,32 @@ private fun NativeVideoWatchOverlay(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Channel Row
+                // Channel Row (tapping channel profile avatar or name smoothly minimizes into Mini-Player & opens Channel Page)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(
+                            onClickLabel = "Open ${item.channelName} channel",
+                            onClick = {
+                                onOpenChannel(
+                                    ChannelTarget(
+                                        channelId = item.channelId,
+                                        channelName = item.channelName,
+                                        avatarUrl = item.channelAvatarUrl,
+                                        fallbackVideoId = item.videoId
+                                    )
+                                )
+                            }
+                        )
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
+                        .testTag("watch_channel_profile_button")
                 ) {
                     ChannelAvatarBadge(
                         avatarUrl = item.channelAvatarUrl,
                         channelName = item.channelName,
-                        sizeDp = 34
+                        sizeDp = 36
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
@@ -4192,7 +4379,7 @@ private fun NativeVideoWatchOverlay(
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = colorScheme.onSurfaceVariant,
+                        color = colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -4555,6 +4742,16 @@ private fun NativeVideoWatchOverlay(
                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                     onShareVideo = { onShareVideo(nextVideo) },
+                                    onChannelClick = {
+                                        onOpenChannel(
+                                            ChannelTarget(
+                                                channelId = nextVideo.channelId,
+                                                channelName = nextVideo.channelName,
+                                                avatarUrl = nextVideo.channelAvatarUrl,
+                                                fallbackVideoId = nextVideo.videoId
+                                            )
+                                        )
+                                    },
                                     thumbnailCornerRadius = 12.dp,
                                     watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
                                 )
@@ -4690,6 +4887,16 @@ private fun NativeVideoWatchOverlay(
                                                     onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                                     onCopyLink = { onCopyLink(nextVideo.videoId) },
                                                     onShareVideo = { onShareVideo(nextVideo) },
+                                                    onChannelClick = {
+                                                        onOpenChannel(
+                                                            ChannelTarget(
+                                                                channelId = nextVideo.channelId,
+                                                                channelName = nextVideo.channelName,
+                                                                avatarUrl = nextVideo.channelAvatarUrl,
+                                                                fallbackVideoId = nextVideo.videoId
+                                                            )
+                                                        )
+                                                    },
                                                     thumbnailCornerRadius = 12.dp,
                                                     isGridCard = true,
                                                     watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
@@ -4716,6 +4923,16 @@ private fun NativeVideoWatchOverlay(
                                         onOpenInBrowserTab = { onOpenInBrowserTab(nextVideo.videoId) },
                                         onCopyLink = { onCopyLink(nextVideo.videoId) },
                                         onShareVideo = { onShareVideo(nextVideo) },
+                                        onChannelClick = {
+                                            onOpenChannel(
+                                                ChannelTarget(
+                                                    channelId = nextVideo.channelId,
+                                                    channelName = nextVideo.channelName,
+                                                    avatarUrl = nextVideo.channelAvatarUrl,
+                                                    fallbackVideoId = nextVideo.videoId
+                                                )
+                                            )
+                                        },
                                         watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
                                     )
                                 }

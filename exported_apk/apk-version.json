@@ -1,10 +1,10 @@
 {
-  "versionCode": 201,
-  "versionName": "1.0.201",
-  "publishedAt": "2026-12-14T01:30:49Z",
+  "versionCode": 202,
+  "versionName": "1.0.202",
+  "publishedAt": "2026-12-14T01:55:33Z",
   "changelog": [
-    "Upgraded in-app update downloader for true background downloading: tapping outside, pressing Back, or tapping \"Download in Background\" hides the popup while downloads continue uninterrupted with a live Android progress notification (only explicit \"Cancel Download\" stops it)",
-    "Reopening the Update menu during a download now displays live progress instead of restarting; finished updates auto-launch the installer when VidTube is open or show an \"Update Ready — Tap to Install\" notification in the background, with clear retry prompts on network errors",
-    "Preserved GitHub update checker, instant FCM update alerts, per-video 360p default quality reset, screen-lock quality locking, expandable Watch descriptions, Return YouTube Dislike counts, live stream DVR scrubbing, and PiP/background audio playback"
+    "Made channel profile images clickable across VidTube (Home, category feeds, search results, watch screen, and related videos) to open a full native YouTube-style Channel Page with banner, stats, expandable About, Subscribe toggle, and Videos/Live tabs",
+    "Tapping a channel profile picture while watching a video smoothly minimizes the active video into the floating Mini-Player without interrupting playback while revealing the channel page underneath",
+    "Preserved background update downloader, GitHub update checker, instant FCM update alerts, per-video 360p default quality reset, screen-lock quality locking, expandable Watch descriptions, Return YouTube Dislike counts, live stream DVR scrubbing, and PiP/background audio playback"
   ]
 }

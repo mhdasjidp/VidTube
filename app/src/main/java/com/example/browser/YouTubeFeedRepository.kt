@@ -387,7 +387,7 @@ object YouTubeFeedRepository {
      * Executes an authenticated InnerTube POST write (`like`, `removelike`, `create_comment`, `create_comment_reply`)
      * on [Dispatchers.IO] using [buildAuthenticatedWriteHeaders].
      */
-    private fun postAuthenticatedInnerTubeWrite(
+    internal fun postAuthenticatedInnerTubeWrite(
         endpoint: String,
         payload: JSONObject
     ): Result<JSONObject> {
@@ -2089,7 +2089,7 @@ object YouTubeFeedRepository {
         }.getOrDefault(0)
     }
 
-    private fun buildWebContextJson(): JSONObject {
+    internal fun buildWebContextJson(): JSONObject {
         val country = Locale.getDefault().country.takeIf { it.length == 2 } ?: "IN"
         val clientJson = JSONObject().apply {
             put("clientName", "WEB")
@@ -2152,7 +2152,7 @@ object YouTubeFeedRepository {
      * - When signed in, attaches `SAPISIDHASH` headers; if the session has expired (HTTP 401/403),
      *   gracefully falls back to Guest Mode and retries once anonymously without crashing or looping.
      */
-    private fun postInnerTubeJson(
+    internal fun postInnerTubeJson(
         endpoint: String,
         payload: JSONObject,
         allowAuth: Boolean = true
@@ -2389,6 +2389,7 @@ object YouTubeFeedRepository {
             .ifBlank { "YouTube Channel" }
 
         val channelAvatarUrl = extractChannelAvatarUrl(renderer)
+        val channelId = extractStandardChannelId(renderer)
         val thumbnailUrl = extractBestThumbnailUrl(renderer.optJSONObject("thumbnail"), videoId)
 
         var isLive = renderer.optBoolean("isLive", false) ||
@@ -2482,8 +2483,27 @@ object YouTubeFeedRepository {
             durationText = durationText,
             viewCountText = viewCountText,
             publishedTimeText = publishedTimeText,
-            isLive = isLive
+            isLive = isLive,
+            channelId = channelId
         )
+    }
+
+    private fun extractStandardChannelId(renderer: JSONObject): String {
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("ownerText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("longBylineText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromRuns(renderer.optJSONObject("shortBylineText"))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromEndpoint(
+            renderer.optJSONObject("channelThumbnailSupportedRenderers")
+                ?.optJSONObject("channelThumbnailWithLinkRenderer")
+                ?.optJSONObject("navigationEndpoint")
+        ).takeIf { it.isNotEmpty() }?.let { return it }
+        extractArtistBrowseIdFromEndpoint(
+            renderer.optJSONObject("owner")?.optJSONObject("navigationEndpoint")
+        ).takeIf { it.isNotEmpty() }?.let { return it }
+        return ""
     }
 
     private fun parseLockupViewModel(lockup: JSONObject): VideoFeedItem? {
@@ -2553,9 +2573,10 @@ object YouTubeFeedRepository {
             }
         }
 
-        val avatarUrl = metadataRows
+        val decoratedAvatarVm = metadataRows
             ?.optJSONObject("image")
             ?.optJSONObject("decoratedAvatarViewModel")
+        val avatarUrl = decoratedAvatarVm
             ?.optJSONObject("avatar")
             ?.optJSONObject("avatarViewModel")
             ?.optJSONObject("image")
@@ -2563,6 +2584,13 @@ object YouTubeFeedRepository {
             ?.optJSONObject(0)
             ?.optString("url")
             .orEmpty()
+        val channelId = extractArtistBrowseIdFromEndpoint(
+            decoratedAvatarVm
+                ?.optJSONObject("rendererContext")
+                ?.optJSONObject("commandContext")
+                ?.optJSONObject("onTap")
+                ?.optJSONObject("innertubeCommand")
+        )
 
         var isShortsDetected = false
         val contentImage = lockup.optJSONObject("contentImage")
@@ -2624,7 +2652,8 @@ object YouTubeFeedRepository {
             durationText = durationText,
             viewCountText = viewCountText.ifBlank { "Trending" },
             publishedTimeText = publishedTimeText,
-            isLive = isLive
+            isLive = isLive,
+            channelId = channelId
         )
     }
 
@@ -2767,7 +2796,7 @@ object YouTubeFeedRepository {
         return foundDuration.ifBlank { accessibilityFallback }
     }
 
-    private fun extractText(obj: JSONObject?): String {
+    internal fun extractText(obj: JSONObject?): String {
         if (obj == null) return ""
         val simple = obj.optString("simpleText")
         if (simple.isNotBlank()) return simple
@@ -2832,7 +2861,7 @@ object YouTubeFeedRepository {
         return "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
     }
 
-    private fun normalizeImageUrl(raw: String): String {
+    internal fun normalizeImageUrl(raw: String): String {
         val trimmed = raw.trim()
         return when {
             trimmed.startsWith("//") -> "https:$trimmed"
