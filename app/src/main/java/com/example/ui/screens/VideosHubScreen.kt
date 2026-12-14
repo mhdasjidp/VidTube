@@ -129,6 +129,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -137,6 +138,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -200,6 +202,7 @@ import com.example.browser.CommentSortOrder
 import com.example.browser.LocalPlaylist
 import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
+import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
@@ -301,6 +304,7 @@ private val FALLBACK_MUSIC_MOOD_CHIPS = listOf(
  * - Plays tapped videos directly inside Bravo's existing [BravoNativeYouTubePlayer] (Media3 ExoPlayer)
  *   with zero WebView overhead, zero ads, background audio playback, and a native "Up Next" feed.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideosHubScreen(
     coolEcoMode: Boolean,
@@ -347,6 +351,7 @@ fun VideosHubScreen(
     var continuationToken by remember { mutableStateOf<String?>(null) }
     var isLoadingInitial by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
+    var isPullRefreshing by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf<String?>(null) }
 
     // Active Watch Sheet state inside Videos Hub
@@ -494,6 +499,7 @@ fun VideosHubScreen(
     LaunchedEffect(Unit) {
         WatchProgressStore.initialize(context)
         LocalPlaylistStore.initialize(context)
+        MusicTasteStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
         withFrameNanos { }
@@ -804,6 +810,7 @@ fun VideosHubScreen(
         category: VideoFeedCategory = selectedCategory,
         query: String = activeSearchQuery,
         forceRefresh: Boolean = false,
+        isPullToRefresh: Boolean = false,
         channelFilter: SubscribedChannel? = if (category == VideoFeedCategory.SUBSCRIPTIONS && query.isBlank()) {
             selectedSubscribedChannel
         } else {
@@ -823,6 +830,7 @@ fun VideosHubScreen(
             continuationToken = null
             isLoadingMore = false
             isLoadingInitial = false
+            isPullRefreshing = false
             feedError = null
             return
         }
@@ -833,131 +841,129 @@ fun VideosHubScreen(
                 continuationToken = null
                 isLoadingMore = false
                 isLoadingInitial = true
+                isPullRefreshing = false
             } else if (feedItems.isEmpty()) {
                 isLoadingInitial = true
+                isPullRefreshing = false
+            } else if (isPullToRefresh || forceRefresh) {
+                isPullRefreshing = true
             }
             feedError = null
-            if (forceRefresh && authState.isSignedIn && category == VideoFeedCategory.SUBSCRIPTIONS) {
-                launch {
-                    isLoadingSubscribedChannels = true
-                    YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
-                        .onSuccess { channels ->
-                            subscribedChannels = withContext(Dispatchers.Default) {
-                                channels.distinctBy { it.channelId }
-                            }
-                        }
-                    isLoadingSubscribedChannels = false
-                }
-            }
-            if (category == VideoFeedCategory.MUSIC && query.isBlank()) {
-                val isFallbackMoodQuery = moodKey.startsWith("fallback:")
-                val musicResult: Result<VideoFeedPage> = if (isFallbackMoodQuery) {
-                    val moodSearchQuery = moodKey.removePrefix("fallback:").trim()
-                    YouTubeFeedRepository.fetchFeed(
-                        category = VideoFeedCategory.MUSIC,
-                        searchQuery = moodSearchQuery,
-                        continuationToken = null,
-                        forceRefresh = forceRefresh
-                    ).map { rawPage ->
-                        val strictSongs = withContext(Dispatchers.Default) {
-                            rawPage.items
-                                .asSequence()
-                                .map { song ->
-                                    song.copy(thumbnailUrl = "https://i.ytimg.com/vi/${song.videoId}/hqdefault.jpg")
+            try {
+                if (forceRefresh && authState.isSignedIn && category == VideoFeedCategory.SUBSCRIPTIONS) {
+                    launch {
+                        isLoadingSubscribedChannels = true
+                        YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
+                            .onSuccess { channels ->
+                                subscribedChannels = withContext(Dispatchers.Default) {
+                                    channels.distinctBy { it.channelId }
                                 }
-                                .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
-                                .distinctBy { it.videoId }
-                                .toList()
-                        }
-                        VideoFeedPage(items = strictSongs, continuationToken = rawPage.continuationToken)
-                    }
-                } else {
-                    YouTubeFeedRepository.fetchMusicSongs(
-                        continuation = null,
-                        moodParams = moodKey.takeIf { it.isNotBlank() }
-                    ).map { songsPage ->
-                        if (songsPage.moodChips.isNotEmpty()) {
-                            val normalizedMoodChips = withContext(Dispatchers.Default) {
-                                val dynamic = songsPage.moodChips
-                                    .filterNot { it.label.equals("All", ignoreCase = true) }
-                                    .distinctBy { it.params }
-                                listOf(MusicMoodChip(label = "All", params = "")) + dynamic
                             }
-                            musicMoodChips = normalizedMoodChips
-                        } else if (musicMoodChips.isEmpty()) {
-                            musicMoodChips = FALLBACK_MUSIC_MOOD_CHIPS
-                        }
-                        VideoFeedPage(
-                            items = songsPage.items,
-                            continuationToken = songsPage.continuationToken
-                        )
+                        isLoadingSubscribedChannels = false
                     }
                 }
-                musicResult.onSuccess { page ->
+                if (category == VideoFeedCategory.MUSIC && query.isBlank()) {
+                    val isFallbackMoodQuery = moodKey.startsWith("fallback:")
+                    val sessionSeeds = (sessionHistoryStack.map { it.videoId } + playedVideoIdsInSession.toList())
+                        .distinct()
+                    val musicResult: Result<VideoFeedPage> = if (isFallbackMoodQuery) {
+                        val moodSearchQuery = moodKey.removePrefix("fallback:").trim()
+                        YouTubeFeedRepository.fetchFallbackMoodMusicSongs(
+                            moodKey = moodSearchQuery,
+                            continuation = null,
+                            forceRefresh = forceRefresh || isPullToRefresh
+                        )
+                    } else {
+                        YouTubeFeedRepository.fetchMusicSongs(
+                            continuation = null,
+                            moodParams = moodKey.takeIf { it.isNotBlank() },
+                            forceRefresh = forceRefresh || isPullToRefresh,
+                            sessionSeedVideoIds = sessionSeeds
+                        ).map { songsPage ->
+                            if (songsPage.moodChips.isNotEmpty()) {
+                                val normalizedMoodChips = withContext(Dispatchers.Default) {
+                                    val dynamic = songsPage.moodChips
+                                        .filterNot { it.label.equals("All", ignoreCase = true) }
+                                        .distinctBy { it.params }
+                                    listOf(MusicMoodChip(label = "All", params = "")) + dynamic
+                                }
+                                musicMoodChips = normalizedMoodChips
+                            } else if (musicMoodChips.isEmpty()) {
+                                musicMoodChips = FALLBACK_MUSIC_MOOD_CHIPS
+                            }
+                            VideoFeedPage(
+                                items = songsPage.items,
+                                continuationToken = songsPage.continuationToken
+                            )
+                        }
+                    }
+                    musicResult.onSuccess { page ->
+                        val dedupedItems = withContext(Dispatchers.Default) {
+                            page.items.distinctBy { it.videoId }
+                        }
+                        loadedFeedKey = targetFeedKey
+                        feedItems = dedupedItems
+                        continuationToken = page.continuationToken
+                        if (relatedVideos.isEmpty()) {
+                            NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
+                        }
+                        if (dedupedItems.isEmpty()) {
+                            feedError = "No songs found for this mood right now."
+                        } else {
+                            launchMusicFeedAvatarResolution(
+                                expectedFeedKey = targetFeedKey,
+                                itemsToResolve = dedupedItems,
+                                cancelPrevious = true
+                            )
+                        }
+                    }.onFailure {
+                        if (feedItems.isEmpty()) {
+                            feedError = "Unable to load songs. Check your connection and try again."
+                        }
+                    }
+                    return@launch
+                }
+                val result = if (category == VideoFeedCategory.SUBSCRIPTIONS && query.isBlank() && channelFilter != null) {
+                    YouTubeFeedRepository.fetchChannelVideos(
+                        channelId = channelFilter.channelId,
+                        videosParams = channelFilter.videosParams,
+                        continuationToken = null,
+                        forceRefresh = forceRefresh || isPullToRefresh
+                    )
+                } else {
+                    YouTubeFeedRepository.fetchFeed(
+                        category = category,
+                        searchQuery = query,
+                        continuationToken = null,
+                        forceRefresh = forceRefresh || isPullToRefresh
+                    )
+                }
+                result.onSuccess { page ->
                     val dedupedItems = withContext(Dispatchers.Default) {
                         page.items.distinctBy { it.videoId }
                     }
                     loadedFeedKey = targetFeedKey
                     feedItems = dedupedItems
                     continuationToken = page.continuationToken
-                    if (relatedVideos.isEmpty()) {
+                    if (relatedVideos.isEmpty() && !isMusicSession) {
                         NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
                     }
                     if (dedupedItems.isEmpty()) {
-                        feedError = "No songs found for this mood right now."
-                    } else {
-                        launchMusicFeedAvatarResolution(
-                            expectedFeedKey = targetFeedKey,
-                            itemsToResolve = dedupedItems,
-                            cancelPrevious = true
-                        )
+                        feedError = if (channelFilter != null) {
+                            "No recent uploads found for ${channelFilter.title}."
+                        } else {
+                            "No videos found for this filter."
+                        }
                     }
                 }.onFailure {
                     if (feedItems.isEmpty()) {
-                        feedError = "Unable to load songs. Check your connection and try again."
+                        feedError = "Unable to load videos. Check your connection and try again."
                     }
                 }
+            } finally {
                 isLoadingInitial = false
-                return@launch
+                isPullRefreshing = false
             }
-            val result = if (category == VideoFeedCategory.SUBSCRIPTIONS && query.isBlank() && channelFilter != null) {
-                YouTubeFeedRepository.fetchChannelVideos(
-                    channelId = channelFilter.channelId,
-                    videosParams = channelFilter.videosParams,
-                    continuationToken = null,
-                    forceRefresh = forceRefresh
-                )
-            } else {
-                YouTubeFeedRepository.fetchFeed(
-                    category = category,
-                    searchQuery = query,
-                    continuationToken = null,
-                    forceRefresh = forceRefresh
-                )
-            }
-            result.onSuccess { page ->
-                val dedupedItems = withContext(Dispatchers.Default) {
-                    page.items.distinctBy { it.videoId }
-                }
-                loadedFeedKey = targetFeedKey
-                feedItems = dedupedItems
-                continuationToken = page.continuationToken
-                if (relatedVideos.isEmpty() && !isMusicSession) {
-                    NativeYouTubePlayerEngine.updateUpNextCandidates(dedupedItems)
-                }
-                if (dedupedItems.isEmpty()) {
-                    feedError = if (channelFilter != null) {
-                        "No recent uploads found for ${channelFilter.title}."
-                    } else {
-                        "No videos found for this filter."
-                    }
-                }
-            }.onFailure {
-                if (feedItems.isEmpty()) {
-                    feedError = "Unable to load videos. Check your connection and try again."
-                }
-            }
-            isLoadingInitial = false
         }
     }
 
@@ -980,30 +986,21 @@ fun VideosHubScreen(
             val result = when {
                 selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank() -> {
                     val moodParams = musicMood?.params.orEmpty()
+                    val sessionSeeds = (sessionHistoryStack.map { it.videoId } + playedVideoIdsInSession.toList())
+                        .distinct()
                     if (moodParams.startsWith("fallback:")) {
                         val moodSearchQuery = moodParams.removePrefix("fallback:").trim()
-                        YouTubeFeedRepository.fetchFeed(
-                            category = VideoFeedCategory.MUSIC,
-                            searchQuery = moodSearchQuery,
-                            continuationToken = token,
+                        YouTubeFeedRepository.fetchFallbackMoodMusicSongs(
+                            moodKey = moodSearchQuery,
+                            continuation = token,
                             forceRefresh = false
-                        ).map { rawPage ->
-                            val strictSongs = withContext(Dispatchers.Default) {
-                                rawPage.items
-                                    .asSequence()
-                                    .map { song ->
-                                        song.copy(thumbnailUrl = "https://i.ytimg.com/vi/${song.videoId}/hqdefault.jpg")
-                                    }
-                                    .filter { YouTubeFeedRepository.isStrictMusicSongItem(it) }
-                                    .distinctBy { it.videoId }
-                                    .toList()
-                            }
-                            VideoFeedPage(items = strictSongs, continuationToken = rawPage.continuationToken)
-                        }
+                        )
                     } else {
                         YouTubeFeedRepository.fetchMusicSongs(
                             continuation = token,
-                            moodParams = moodParams.takeIf { it.isNotBlank() }
+                            moodParams = moodParams.takeIf { it.isNotBlank() },
+                            forceRefresh = false,
+                            sessionSeedVideoIds = sessionSeeds
                         ).map { songsPage ->
                             VideoFeedPage(
                                 items = songsPage.items,
@@ -1204,13 +1201,15 @@ fun VideosHubScreen(
                 videoId = videoId,
                 like = nextLiked
             )
-            if (activeWatchItem?.videoId != videoId) return@launch
             result.onSuccess {
+                MusicTasteStore.recordLikedSong(videoId, nextLiked)
+                if (activeWatchItem?.videoId != videoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(isLikeRequestInFlight = false)
                 onShowStatusNotice(
                     if (nextLiked) "Added to Liked Videos" else "Removed from Liked Videos"
                 )
             }.onFailure { err ->
+                if (activeWatchItem?.videoId != videoId) return@onFailure
                 commentsUiState = commentsUiState.copy(
                     videoLikeStatus = prevState.videoLikeStatus,
                     videoLikeCountNumeric = prevState.videoLikeCountNumeric,
@@ -1367,6 +1366,9 @@ fun VideosHubScreen(
         }
         isMusicSession = nextMusicSession
         playedVideoIdsInSession = playedVideoIdsInSession + item.videoId
+        if (nextMusicSession || YouTubeFeedRepository.isStrictMusicSongItem(item)) {
+            MusicTasteStore.recordPlayedSong(item.videoId)
+        }
 
         val savedStartSeconds = if (!stream.isLive && !nextMusicSession && WatchProgressStore.isResumePlaybackEnabled(context)) {
             WatchProgressStore.getPositionSec(item.videoId)
@@ -2077,225 +2079,233 @@ fun VideosHubScreen(
                             val currentContinuationToken by rememberUpdatedState(continuationToken)
                             val currentLoadMorePage by rememberUpdatedState(::loadMorePage)
 
-                            if (isTabletGrid) {
-                                val feedGridState = rememberLazyGridState()
-                                LaunchedEffect(feedGridState, gridColumns) {
-                                    snapshotFlow {
-                                        val layoutInfo = feedGridState.layoutInfo
-                                        val totalItems = layoutInfo.totalItemsCount
-                                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                                        val nearEnd = totalItems > 0 &&
-                                            lastVisibleIndex >= totalItems - (gridColumns * 2 + 2)
-                                        nearEnd to totalItems
+                            PullToRefreshBox(
+                                isRefreshing = isPullRefreshing,
+                                onRefresh = { loadFeed(forceRefresh = true, isPullToRefresh = true) },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("videos_hub_pull_to_refresh")
+                            ) {
+                                if (isTabletGrid) {
+                                    val feedGridState = rememberLazyGridState()
+                                    LaunchedEffect(feedGridState, gridColumns) {
+                                        snapshotFlow {
+                                            val layoutInfo = feedGridState.layoutInfo
+                                            val totalItems = layoutInfo.totalItemsCount
+                                            val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                            val nearEnd = totalItems > 0 &&
+                                                lastVisibleIndex >= totalItems - (gridColumns * 2 + 2)
+                                            nearEnd to totalItems
+                                        }
+                                            .distinctUntilChanged()
+                                            .collect { (nearEnd, _) ->
+                                                if (nearEnd &&
+                                                    !currentIsLoadingInitial &&
+                                                    !currentIsLoadingMore &&
+                                                    !currentContinuationToken.isNullOrBlank()
+                                                ) {
+                                                    currentLoadMorePage()
+                                                }
+                                            }
                                     }
-                                        .distinctUntilChanged()
-                                        .collect { (nearEnd, _) ->
-                                            if (nearEnd &&
-                                                !currentIsLoadingInitial &&
-                                                !currentIsLoadingMore &&
-                                                !currentContinuationToken.isNullOrBlank()
+                                    LazyVerticalGrid(
+                                        state = feedGridState,
+                                        columns = gridCells,
+                                        contentPadding = PaddingValues(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = 8.dp,
+                                            bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clipToBounds()
+                                            .testTag("videos_hub_tablet_grid")
+                                    ) {
+                                        itemsIndexed(
+                                            items = feedItems,
+                                            key = { _, item -> "grid_video_${item.videoId}" },
+                                            contentType = { _, _ -> "video_card" }
+                                        ) { _, item ->
+                                            VidMateVideoCard(
+                                                item = item,
+                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
+                                                    { enqueuePlayNext(item) }
+                                                } else {
+                                                    null
+                                                },
+                                                onSaveToPlaylist = {
+                                                    saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
+                                                },
+                                                onOpenInBrowserTab = {
+                                                    handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                                },
+                                                onCopyLink = {
+                                                    copyYouTubeLink(context, item.videoId)
+                                                    onShowStatusNotice("Copied YouTube link to clipboard")
+                                                },
+                                                onShareVideo = {
+                                                    shareYouTubeVideo(context, item)
+                                                },
+                                                onChannelClick = {
+                                                    openChannelPage(
+                                                        ChannelTarget(
+                                                            channelId = item.channelId,
+                                                            channelName = item.channelName,
+                                                            avatarUrl = item.channelAvatarUrl,
+                                                            fallbackVideoId = item.videoId
+                                                        )
+                                                    )
+                                                },
+                                                isGridCard = true,
+                                                avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
+                                                watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                            )
+                                        }
+
+                                        if (isLoadingMore) {
+                                            item(
+                                                key = "grid_loading_more_footer",
+                                                contentType = "loading_footer",
+                                                span = { GridItemSpan(maxLineSpan) }
                                             ) {
-                                                currentLoadMorePage()
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(64.dp)
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        color = IceCyan,
+                                                        strokeWidth = 2.5.dp,
+                                                        modifier = Modifier.size(28.dp)
+                                                    )
+                                                }
                                             }
                                         }
-                                }
-                                LazyVerticalGrid(
-                                    state = feedGridState,
-                                    columns = gridCells,
-                                    contentPadding = PaddingValues(
-                                        start = 16.dp,
-                                        end = 16.dp,
-                                        top = 8.dp,
-                                        bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
-                                    ),
-                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clipToBounds()
-                                        .testTag("videos_hub_tablet_grid")
-                                ) {
-                                    itemsIndexed(
-                                        items = feedItems,
-                                        key = { _, item -> "grid_video_${item.videoId}" },
-                                        contentType = { _, _ -> "video_card" }
-                                    ) { _, item ->
-                                        VidMateVideoCard(
-                                            item = item,
-                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
-                                                { enqueuePlayNext(item) }
-                                            } else {
-                                                null
-                                            },
-                                            onSaveToPlaylist = {
-                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
-                                            },
-                                            onOpenInBrowserTab = {
-                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                            },
-                                            onCopyLink = {
-                                                copyYouTubeLink(context, item.videoId)
-                                                onShowStatusNotice("Copied YouTube link to clipboard")
-                                            },
-                                            onShareVideo = {
-                                                shareYouTubeVideo(context, item)
-                                            },
-                                            onChannelClick = {
-                                                openChannelPage(
-                                                    ChannelTarget(
-                                                        channelId = item.channelId,
-                                                        channelName = item.channelName,
-                                                        avatarUrl = item.channelAvatarUrl,
-                                                        fallbackVideoId = item.videoId
-                                                    )
-                                                )
-                                            },
-                                            isGridCard = true,
-                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f
-                                        )
-                                    }
 
-                                    if (isLoadingMore) {
                                         item(
-                                            key = "grid_loading_more_footer",
-                                            contentType = "loading_footer",
+                                            key = "grid_about_version_footer",
+                                            contentType = "about_footer",
                                             span = { GridItemSpan(maxLineSpan) }
                                         ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .height(64.dp)
+                                                    .height(56.dp)
                                             ) {
-                                                CircularProgressIndicator(
-                                                    color = IceCyan,
-                                                    strokeWidth = 2.5.dp,
-                                                    modifier = Modifier.size(28.dp)
-                                                )
+                                                VidTubeAboutVersionFooter()
                                             }
                                         }
                                     }
-
-                                    item(
-                                        key = "grid_about_version_footer",
-                                        contentType = "about_footer",
-                                        span = { GridItemSpan(maxLineSpan) }
+                                } else {
+                                    val feedListState = rememberLazyListState()
+                                    LaunchedEffect(feedListState) {
+                                        snapshotFlow {
+                                            val layoutInfo = feedListState.layoutInfo
+                                            val totalItems = layoutInfo.totalItemsCount
+                                            val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                            val nearEnd = totalItems > 0 && lastVisibleIndex >= totalItems - 4
+                                            nearEnd to totalItems
+                                        }
+                                            .distinctUntilChanged()
+                                            .collect { (nearEnd, _) ->
+                                                if (nearEnd &&
+                                                    !currentIsLoadingInitial &&
+                                                    !currentIsLoadingMore &&
+                                                    !currentContinuationToken.isNullOrBlank()
+                                                ) {
+                                                    currentLoadMorePage()
+                                                }
+                                            }
+                                    }
+                                    LazyColumn(
+                                        state = feedListState,
+                                        contentPadding = PaddingValues(
+                                            start = 14.dp,
+                                            end = 14.dp,
+                                            top = 6.dp,
+                                            bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clipToBounds()
+                                            .testTag("videos_hub_phone_list")
                                     ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(56.dp)
+                                        itemsIndexed(
+                                            items = feedItems,
+                                            key = { _, item -> "phone_video_${item.videoId}" },
+                                            contentType = { _, _ -> "video_card" }
+                                        ) { _, item ->
+                                            VidMateVideoCard(
+                                                item = item,
+                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
+                                                    { enqueuePlayNext(item) }
+                                                } else {
+                                                    null
+                                                },
+                                                onSaveToPlaylist = {
+                                                    saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
+                                                },
+                                                onOpenInBrowserTab = {
+                                                    handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
+                                                },
+                                                onCopyLink = {
+                                                    copyYouTubeLink(context, item.videoId)
+                                                    onShowStatusNotice("Copied YouTube link to clipboard")
+                                                },
+                                                onShareVideo = {
+                                                    shareYouTubeVideo(context, item)
+                                                },
+                                                onChannelClick = {
+                                                    openChannelPage(
+                                                        ChannelTarget(
+                                                            channelId = item.channelId,
+                                                            channelName = item.channelName,
+                                                            avatarUrl = item.channelAvatarUrl,
+                                                            fallbackVideoId = item.videoId
+                                                        )
+                                                    )
+                                                },
+                                                avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
+                                                watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                            )
+                                        }
+
+                                        if (isLoadingMore) {
+                                            item(
+                                                key = "phone_loading_more_footer",
+                                                contentType = "loading_footer"
+                                            ) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 16.dp)
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        color = IceCyan,
+                                                        strokeWidth = 2.5.dp,
+                                                        modifier = Modifier.size(26.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        item(
+                                            key = "phone_about_version_footer",
+                                            contentType = "about_footer"
                                         ) {
                                             VidTubeAboutVersionFooter()
                                         }
-                                    }
-                                }
-                            } else {
-                                val feedListState = rememberLazyListState()
-                                LaunchedEffect(feedListState) {
-                                    snapshotFlow {
-                                        val layoutInfo = feedListState.layoutInfo
-                                        val totalItems = layoutInfo.totalItemsCount
-                                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                                        val nearEnd = totalItems > 0 && lastVisibleIndex >= totalItems - 4
-                                        nearEnd to totalItems
-                                    }
-                                        .distinctUntilChanged()
-                                        .collect { (nearEnd, _) ->
-                                            if (nearEnd &&
-                                                !currentIsLoadingInitial &&
-                                                !currentIsLoadingMore &&
-                                                !currentContinuationToken.isNullOrBlank()
-                                            ) {
-                                                currentLoadMorePage()
-                                            }
-                                        }
-                                }
-                                LazyColumn(
-                                    state = feedListState,
-                                    contentPadding = PaddingValues(
-                                        start = 14.dp,
-                                        end = 14.dp,
-                                        top = 6.dp,
-                                        bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clipToBounds()
-                                        .testTag("videos_hub_phone_list")
-                                ) {
-                                    itemsIndexed(
-                                        items = feedItems,
-                                        key = { _, item -> "phone_video_${item.videoId}" },
-                                        contentType = { _, _ -> "video_card" }
-                                    ) { _, item ->
-                                        VidMateVideoCard(
-                                            item = item,
-                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
-                                                { enqueuePlayNext(item) }
-                                            } else {
-                                                null
-                                            },
-                                            onSaveToPlaylist = {
-                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
-                                            },
-                                            onOpenInBrowserTab = {
-                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                            },
-                                            onCopyLink = {
-                                                copyYouTubeLink(context, item.videoId)
-                                                onShowStatusNotice("Copied YouTube link to clipboard")
-                                            },
-                                            onShareVideo = {
-                                                shareYouTubeVideo(context, item)
-                                            },
-                                            onChannelClick = {
-                                                openChannelPage(
-                                                    ChannelTarget(
-                                                        channelId = item.channelId,
-                                                        channelName = item.channelName,
-                                                        avatarUrl = item.channelAvatarUrl,
-                                                        fallbackVideoId = item.videoId
-                                                    )
-                                                )
-                                            },
-                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f
-                                        )
-                                    }
-
-                                    if (isLoadingMore) {
-                                        item(
-                                            key = "phone_loading_more_footer",
-                                            contentType = "loading_footer"
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 16.dp)
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    color = IceCyan,
-                                                    strokeWidth = 2.5.dp,
-                                                    modifier = Modifier.size(26.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    item(
-                                        key = "phone_about_version_footer",
-                                        contentType = "about_footer"
-                                    ) {
-                                        VidTubeAboutVersionFooter()
                                     }
                                 }
                             }

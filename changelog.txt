@@ -1,2 +1,3 @@
-- Hardened the Gradle APK export task to clear app/build/outputs/apk/ and remove all duplicate or intermediate APKs automatically after exporting exported_apk/VidTube-latest.apk
-- Verified strictly one APK (exported_apk/VidTube-latest.apk) remains across the entire project directory with persistent v1+v2+v3 signing intact
+- Upgraded the Music section with merged signed-in YouTube Music cookie personalization and rotating Explore/New Releases recommendations.
+- Added dynamic Music recommendations seeded from local played songs, liked tracks, playlists, and signed-in History/Liked Mixes with automatic duplicate and previous-refresh filtering.
+- Added pull-to-refresh seed rotation and seamless infinite scroll pagination across the Music feed and mood filters.

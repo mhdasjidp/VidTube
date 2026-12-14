@@ -21,6 +21,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class VideoFeedCategory(
     val label: String,
@@ -256,22 +257,88 @@ object YouTubeFeedRepository {
     private const val WEB_CLIENT_VERSION = "2.20241126.01.00"
 
     private const val MUSIC_ORIGIN = "https://music.youtube.com"
+    private const val MUSIC_MOBILE_ORIGIN = "https://m.youtube.com"
     private const val MUSIC_BROWSE_ENDPOINT =
         "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val MUSIC_NEXT_ENDPOINT =
         "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
     private const val WEB_REMIX_CLIENT_NAME = "WEB_REMIX"
     private const val WEB_REMIX_CLIENT_ID = "67"
-    private const val WEB_REMIX_CLIENT_VERSION = "1.20241201.01.00"
+    private const val WEB_REMIX_CLIENT_VERSION = "1.20250501.01.00"
     private const val MUSIC_HOME_BROWSE_ID = "FEmusic_home"
+    private const val MUSIC_EXPLORE_BROWSE_ID = "FEmusic_explore"
+    private const val MUSIC_NEW_RELEASES_BROWSE_ID = "FEmusic_new_releases"
+    private const val MUSIC_CHARTS_BROWSE_ID = "FEmusic_charts"
     private const val MUSIC_HUB_FALLBACK_BROWSE_ID = "UC-9-kyTW8ZkZNDHQJ6FgpwQ"
-    private const val MUSIC_FALLBACK_SEARCH_QUERY = "official audio songs"
     private const val MUSIC_CONT_PREFIX_BROWSE = "yt_music_browse:"
     private const val MUSIC_CONT_PREFIX_SEARCH = "yt_music_search:"
+    private const val MUSIC_CONT_PREFIX_ROTATE = "yt_music_rotate:"
+    private const val MUSIC_CONT_PREFIX_FALLBACK_MOOD = "yt_music_mood:"
+    private const val MAX_MUSIC_ROTATE_PAGES = 25
     private const val MIN_MUSIC_PRIMARY_TRACKS = 6
     private const val MIN_MUSIC_UP_NEXT_TRACKS = 4
     private const val MIN_SONG_DURATION_SECONDS = 45
     private const val MAX_SONG_DURATION_SECONDS = 600
+
+    private val MUSIC_EXPLORE_ROTATION_BROWSE_IDS = listOf(
+        MUSIC_EXPLORE_BROWSE_ID,
+        MUSIC_NEW_RELEASES_BROWSE_ID,
+        MUSIC_CHARTS_BROWSE_ID
+    )
+
+    private val MUSIC_DISCOVERY_QUERIES = listOf(
+        "new music releases official audio",
+        "trending songs official audio",
+        "indie pop songs official audio",
+        "chill r&b soul songs official audio",
+        "hip hop rap songs official audio",
+        "electronic dance melodic songs official audio",
+        "acoustic guitar indie songs official audio",
+        "bollywood hindi new songs official audio",
+        "alternative rock songs official audio",
+        "lofi chill beats songs official audio",
+        "global top hits songs official audio",
+        "late night drive synthpop songs official audio",
+        "afrobeats amapiano songs official audio",
+        "pop hits official music video",
+        "dream pop bedroom indie songs official audio",
+        "classic hits remastered official audio",
+        "soul funk groove songs official audio",
+        "kpop new releases official audio",
+        "latin pop reggaeton songs official audio",
+        "feel good upbeat songs official audio"
+    )
+
+    private val MUSIC_FALLBACK_MOOD_QUERY_POOLS: Map<String, List<String>> = mapOf(
+        "trending" to listOf(
+            "trending official audio songs",
+            "new music friday official audio",
+            "global top songs official audio",
+            "viral hits songs official audio",
+            "chart topping pop songs official audio"
+        ),
+        "chill" to listOf(
+            "chill acoustic lofi songs official audio",
+            "mellow indie folk songs official audio",
+            "soft r&b chill songs official audio",
+            "ambient downtempo chill songs official audio",
+            "coffeehouse acoustic songs official audio"
+        ),
+        "workout" to listOf(
+            "workout gym upbeat songs official audio",
+            "high energy hip hop workout official audio",
+            "electronic workout dance songs official audio",
+            "running cardio motivation songs official audio",
+            "rock gym pump up songs official audio"
+        ),
+        "focus" to listOf(
+            "focus instrumental ambient music songs",
+            "deep focus piano study tracks official audio",
+            "lofi study beats instrumental songs",
+            "cinematic ambient instrumental tracks",
+            "minimal electronic focus music songs"
+        )
+    )
 
     private val STRICT_VIDEO_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
     private val DURATION_TOKEN_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?$""")
@@ -319,6 +386,11 @@ object YouTubeFeedRepository {
             Result.failure(t)
         }
 
+    private val musicRotationCounter = AtomicInteger(0)
+    private val musicHistoryLock = Any()
+    private val lastShownMusicFeedIds = HashSet<String>()
+    private val shownInCurrentMusicSessionIds = HashSet<String>()
+
     fun clearCache() {
         feedCache.clear()
         relatedCache.clear()
@@ -328,6 +400,11 @@ object YouTubeFeedRepository {
         channelAvatarNegativeCache.clear()
         cachedSubscribedChannels = emptyList()
         cachedSubscribedChannelsTimestampMs = 0L
+        synchronized(musicHistoryLock) {
+            lastShownMusicFeedIds.clear()
+            shownInCurrentMusicSessionIds.clear()
+        }
+        MusicTasteStore.resetRotationMemory()
     }
 
     /**
@@ -2887,125 +2964,237 @@ object YouTubeFeedRepository {
     /**
      * Pure-Kotlin Song-Only Music Feed Parser (`WEB_REMIX` primary + YouTube Music hub / song search fallback).
      *
-     * - Primary source: `https://music.youtube.com/youtubei/v1/browse` with InnerTube `WEB_REMIX` context
-     *   (`clientName = "WEB_REMIX"`, `clientVersion = "1.20241201.01.00"`, `browseId = "FEmusic_home"`),
-     *   optional `params = moodParams`, and session cookies when signed in.
-     * - Fallback source: if `WEB_REMIX` yields fewer than 6 filtered songs on an initial load, falls back
-     *   to standard InnerTube `browseId = "UC-9-kyTW8ZkZNDHQJ6FgpwQ"` (YouTube Music hub) and/or
-     *   song-filtered search (`"official audio songs"`).
-     * - Enforces strict song-only filtering (skips Shorts, live streams, playlists/albums without a direct
-     *   11-char `videoId`, durations `< 45s` or `> 10:00`, and non-music titles) and deduplicates by
-     *   `videoId` on [Dispatchers.Default].
+     * - Primary source (signed-in personalization first): `https://music.youtube.com/youtubei/v1/browse`
+     *   with InnerTube `WEB_REMIX` context (`FEmusic_home` + rotating `FEmusic_explore` / `FEmusic_new_releases` /
+     *   `FEmusic_charts`), attaching merged session cookies & `SAPISIDHASH` when signed in.
+     * - Local History & Liked seeding: rotates across recent songs from [MusicTasteStore], current session
+     *   history, [LocalPlaylistStore], and cached/fetched signed-in History (`FEhistory`) & Liked (`VLLL`)
+     *   tracks, pulling YouTube Music Mix (`RDAMVM<videoId>`) / standard Mix (`RD<videoId>`) recommendations.
+     * - Rotating discovery & deduplication: mixes in rotated discovery queries across varied genres/moods,
+     *   shuffles candidate pools, filters out duplicates and tracks shown in the immediately previous refresh,
+     *   and emits seamless continuation tokens so scrolling down loads fresh music indefinitely.
      */
     suspend fun fetchMusicSongs(
         continuation: String? = null,
-        moodParams: String? = null
+        moodParams: String? = null,
+        forceRefresh: Boolean = false,
+        sessionSeedVideoIds: List<String> = emptyList()
     ): Result<MusicSongsPage> = withContext(Dispatchers.IO) {
         runSuspendCatching {
             val trimmedCont = continuation?.trim().orEmpty()
             val trimmedMood = moodParams?.trim().orEmpty()
 
-            val rawItems = mutableListOf<VideoItem>()
+            if (trimmedCont.isNotEmpty()) {
+                return@runSuspendCatching fetchMusicSongsContinuationPage(
+                    trimmedCont = trimmedCont,
+                    sessionSeedVideoIds = sessionSeedVideoIds
+                )
+            }
+
+            val rotationStep = musicRotationCounter.incrementAndGet()
+            val previousRefreshIds = synchronized(musicHistoryLock) {
+                shownInCurrentMusicSessionIds.clear()
+                HashSet(lastShownMusicFeedIds)
+            }
+            val isSignedIn = YouTubeAuthManager.isSignedIn()
+            val candidateSeeds = collectCandidateMusicSeedIds(
+                sessionSeedVideoIds = sessionSeedVideoIds,
+                allowNetworkSeedBootstrap = isSignedIn
+            )
+            val pickedSeeds = if (trimmedMood.isBlank()) {
+                MusicTasteStore.pickRotatedSeeds(extraSeedIds = candidateSeeds, count = 2)
+            } else {
+                emptyList()
+            }
+
+            val secondaryBrowseId = MUSIC_EXPLORE_ROTATION_BROWSE_IDS[
+                Math.floorMod(rotationStep - 1, MUSIC_EXPLORE_ROTATION_BROWSE_IDS.size)
+            ]
+            val discoveryQueryCount = when {
+                trimmedMood.isNotBlank() -> 0
+                pickedSeeds.isEmpty() -> 2
+                else -> 1
+            }
+            val discoveryQueries = pickRotatedDiscoveryQueries(
+                rotationStep = rotationStep,
+                count = discoveryQueryCount
+            )
+
             var moodChips: List<MusicMoodChip> = emptyList()
-            var nextContinuation: String? = null
+            var primaryContinuation: String? = null
             var fallbackError: Throwable? = null
 
-            when {
-                trimmedCont.startsWith(MUSIC_CONT_PREFIX_BROWSE) -> {
-                    val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_BROWSE)
-                    val browsePage = executeBrowseRequest(browseId = null, continuationToken = rawToken)
-                    rawItems.addAll(browsePage.items.map(::normalizeFallbackMusicTrack))
-                    nextContinuation = browsePage.continuationToken
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { "$MUSIC_CONT_PREFIX_BROWSE$it" }
+            val primarySongs = mutableListOf<VideoItem>()
+            val seededSongs = mutableListOf<VideoItem>()
+            val discoverySongs = mutableListOf<VideoItem>()
+
+            coroutineScope {
+                val primaryDeferred = async {
+                    runSuspendCatching {
+                        executeMusicWebRemixBrowseRequest(
+                            browseId = MUSIC_HOME_BROWSE_ID,
+                            moodParams = trimmedMood.takeIf { it.isNotBlank() },
+                            continuationToken = null
+                        )
+                    }
                 }
-
-                trimmedCont.startsWith(MUSIC_CONT_PREFIX_SEARCH) -> {
-                    val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_SEARCH)
-                    val searchPage = executeSearchRequest(query = null, continuationToken = rawToken)
-                    rawItems.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
-                    nextContinuation = searchPage.continuationToken
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { "$MUSIC_CONT_PREFIX_SEARCH$it" }
-                }
-
-                trimmedCont.isNotEmpty() -> {
-                    val primaryContPage = executeMusicWebRemixBrowseRequest(
-                        moodParams = null,
-                        continuationToken = trimmedCont
-                    )
-                    rawItems.addAll(primaryContPage.items)
-                    moodChips = primaryContPage.moodChips
-                    nextContinuation = primaryContPage.continuationToken
-                }
-
-                else -> {
-                    val primaryPage = executeMusicWebRemixBrowseRequest(
-                        moodParams = trimmedMood.takeIf { it.isNotBlank() },
-                        continuationToken = null
-                    )
-                    rawItems.addAll(primaryPage.items)
-                    moodChips = primaryPage.moodChips
-                    nextContinuation = primaryPage.continuationToken
-
-                    val filteredPrimaryCount = rawItems
-                        .asSequence()
-                        .filter { isStrictMusicSongItem(it) }
-                        .distinctBy { it.videoId }
-                        .count()
-
-                    if (filteredPrimaryCount < MIN_MUSIC_PRIMARY_TRACKS) {
+                val secondaryDeferred = if (trimmedMood.isBlank()) {
+                    async {
                         runSuspendCatching {
-                            executeBrowseRequest(
-                                browseId = MUSIC_HUB_FALLBACK_BROWSE_ID,
+                            executeMusicWebRemixBrowseRequest(
+                                browseId = secondaryBrowseId,
+                                moodParams = null,
                                 continuationToken = null
                             )
-                        }.onSuccess { hubPage ->
-                            val normalizedHub = hubPage.items.map(::normalizeFallbackMusicTrack)
-                            rawItems.addAll(normalizedHub)
-                            if (nextContinuation.isNullOrBlank() && !hubPage.continuationToken.isNullOrBlank()) {
-                                nextContinuation = "$MUSIC_CONT_PREFIX_BROWSE${hubPage.continuationToken}"
-                            }
-                        }.onFailure { err ->
-                            fallbackError = err
-                        }
-
-                        val afterHubCount = rawItems
-                            .asSequence()
-                            .filter { isStrictMusicSongItem(it) }
-                            .distinctBy { it.videoId }
-                            .count()
-
-                        if (afterHubCount < MIN_MUSIC_PRIMARY_TRACKS) {
-                            runSuspendCatching {
-                                executeSearchRequest(
-                                    query = MUSIC_FALLBACK_SEARCH_QUERY,
-                                    continuationToken = null
-                                )
-                            }.onSuccess { searchPage ->
-                                val normalizedSearch = searchPage.items.map(::normalizeFallbackMusicTrack)
-                                rawItems.addAll(normalizedSearch)
-                                if (nextContinuation.isNullOrBlank() && !searchPage.continuationToken.isNullOrBlank()) {
-                                    nextContinuation = "$MUSIC_CONT_PREFIX_SEARCH${searchPage.continuationToken}"
-                                }
-                            }.onFailure { err ->
-                                fallbackError = err
-                            }
                         }
                     }
+                } else {
+                    null
+                }
+                val seedMixDeferreds = pickedSeeds.map { seedId ->
+                    async {
+                        runSuspendCatching {
+                            fetchMusicSeedMix(seedId)
+                        }.getOrDefault(emptyList())
+                    }
+                }
+                val discoveryDeferreds = discoveryQueries.map { query ->
+                    async {
+                        runSuspendCatching {
+                            executeSearchRequest(query = query, continuationToken = null)
+                                .items
+                                .map(::normalizeFallbackMusicTrack)
+                        }.getOrDefault(emptyList())
+                    }
+                }
+
+                primaryDeferred.await()
+                    .onSuccess { page ->
+                        primarySongs.addAll(page.items)
+                        moodChips = page.moodChips
+                        primaryContinuation = page.continuationToken
+                    }
+                    .onFailure { err ->
+                        fallbackError = err
+                    }
+
+                secondaryDeferred?.await()?.onSuccess { secPage ->
+                    discoverySongs.addAll(secPage.items)
+                }
+
+                seedMixDeferreds.awaitAll().forEach { mixItems ->
+                    seededSongs.addAll(mixItems)
+                }
+
+                discoveryDeferreds.awaitAll().forEach { queryItems ->
+                    discoverySongs.addAll(queryItems)
                 }
             }
 
-            if (rawItems.isEmpty()) {
+            // If a specific mood or sparse network yielded very few tracks, fall back cleanly
+            val preliminaryCount = (primarySongs.size + seededSongs.size + discoverySongs.size)
+            if (preliminaryCount < MIN_MUSIC_PRIMARY_TRACKS) {
+                runSuspendCatching {
+                    executeBrowseRequest(
+                        browseId = MUSIC_HUB_FALLBACK_BROWSE_ID,
+                        continuationToken = null
+                    )
+                }.onSuccess { hubPage ->
+                    discoverySongs.addAll(hubPage.items.map(::normalizeFallbackMusicTrack))
+                    if (primaryContinuation.isNullOrBlank() && !hubPage.continuationToken.isNullOrBlank()) {
+                        primaryContinuation = "$MUSIC_CONT_PREFIX_BROWSE${hubPage.continuationToken}"
+                    }
+                }.onFailure { err ->
+                    fallbackError = err
+                }
+            }
+
+            if (primarySongs.isEmpty() && seededSongs.isEmpty() && discoverySongs.isEmpty()) {
+                val emergencyQuery = pickRotatedDiscoveryQueries(rotationStep + 7, 1).first()
+                runSuspendCatching {
+                    executeSearchRequest(query = emergencyQuery, continuationToken = null)
+                }.onSuccess { searchPage ->
+                    discoverySongs.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
+                    if (primaryContinuation.isNullOrBlank() && !searchPage.continuationToken.isNullOrBlank()) {
+                        primaryContinuation = "$MUSIC_CONT_PREFIX_SEARCH${searchPage.continuationToken}"
+                    }
+                }.onFailure { err ->
+                    fallbackError = err
+                }
+            }
+
+            if (primarySongs.isEmpty() && seededSongs.isEmpty() && discoverySongs.isEmpty()) {
                 fallbackError?.let { throw it }
             }
 
             withContext(Dispatchers.Default) {
-                val filteredSongs = rawItems
+                val filteredPrimary = primarySongs
                     .asSequence()
                     .filter { isStrictMusicSongItem(it) }
                     .distinctBy { it.videoId }
                     .toList()
+                val filteredSeeded = seededSongs
+                    .asSequence()
+                    .filter { isStrictMusicSongItem(it) }
+                    .distinctBy { it.videoId }
+                    .toList()
+                val filteredDiscovery = discoverySongs
+                    .asSequence()
+                    .filter { isStrictMusicSongItem(it) }
+                    .distinctBy { it.videoId }
+                    .toList()
+
+                // Combine personalized (signed-in home + History/Liked Mixes) with rotated discovery
+                val personalizedPool = LinkedHashMap<String, VideoItem>()
+                val shouldShufflePrimary = forceRefresh || rotationStep > 1 || !isSignedIn
+                val primaryOrdered = if (shouldShufflePrimary) filteredPrimary.shuffled() else filteredPrimary
+                val seededOrdered = filteredSeeded.shuffled()
+
+                // Interleave signed-in home & History/Liked Mix tracks so both shine near the top
+                val maxPers = maxOf(primaryOrdered.size, seededOrdered.size)
+                for (i in 0 until maxPers) {
+                    if (i < primaryOrdered.size) {
+                        val item = primaryOrdered[i]
+                        personalizedPool.putIfAbsent(item.videoId, item)
+                    }
+                    if (i < seededOrdered.size) {
+                        val item = seededOrdered[i]
+                        personalizedPool.putIfAbsent(item.videoId, item)
+                    }
+                }
+
+                val discoveryPool = filteredDiscovery
+                    .filter { it.videoId !in personalizedPool }
+                    .shuffled()
+
+                val mergedInterleaved = interleaveMusicPools(
+                    primary = personalizedPool.values.toList(),
+                    secondary = discoveryPool
+                )
+
+                // Prioritize tracks not shown in the immediately previous refresh
+                val unseenTracks = if (previousRefreshIds.isNotEmpty()) {
+                    mergedInterleaved.filter { it.videoId !in previousRefreshIds }
+                } else {
+                    mergedInterleaved
+                }
+                val finalSongs = if (unseenTracks.size >= 12 || previousRefreshIds.isEmpty()) {
+                    unseenTracks
+                } else {
+                    val unseenIds = unseenTracks.mapTo(HashSet()) { it.videoId }
+                    val recycledTail = mergedInterleaved
+                        .filter { it.videoId !in unseenIds }
+                        .shuffled()
+                    unseenTracks + recycledTail
+                }
+
+                synchronized(musicHistoryLock) {
+                    lastShownMusicFeedIds.clear()
+                    finalSongs.forEach { song ->
+                        lastShownMusicFeedIds.add(song.videoId)
+                        shownInCurrentMusicSessionIds.add(song.videoId)
+                    }
+                }
 
                 val uniqueMoodChips = moodChips
                     .asSequence()
@@ -3013,13 +3202,506 @@ object YouTubeFeedRepository {
                     .distinctBy { it.params }
                     .toList()
 
+                val resolvedContinuation = primaryContinuation
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "$MUSIC_CONT_PREFIX_ROTATE$rotationStep"
+
                 MusicSongsPage(
-                    items = filteredSongs,
+                    items = finalSongs,
                     moodChips = uniqueMoodChips,
-                    continuationToken = nextContinuation
+                    continuationToken = resolvedContinuation
                 )
             }
         }
+    }
+
+    /**
+     * Rotated, deduplicated fetcher for fallback Music mood chips (`Trending`, `Chill`, `Workout`, `Focus`)
+     * when YouTube Music `WEB_REMIX` dynamic mood chips are unavailable.
+     */
+    suspend fun fetchFallbackMoodMusicSongs(
+        moodKey: String,
+        continuation: String? = null,
+        forceRefresh: Boolean = false
+    ): Result<VideoFeedPage> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val normalizedKey = resolveFallbackMoodPoolKey(moodKey)
+            val queryPool = MUSIC_FALLBACK_MOOD_QUERY_POOLS[normalizedKey]
+                ?: listOf(moodKey.trim().ifBlank { MUSIC_DISCOVERY_QUERIES.first() })
+            val trimmedCont = continuation?.trim().orEmpty()
+
+            val rawItems = mutableListOf<VideoItem>()
+            var nextContinuation: String? = null
+
+            if (trimmedCont.startsWith(MUSIC_CONT_PREFIX_FALLBACK_MOOD)) {
+                val step = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_FALLBACK_MOOD)
+                    .substringAfter(':')
+                    .toIntOrNull()
+                    ?: musicRotationCounter.incrementAndGet()
+                val query = queryPool[Math.floorMod(step, queryPool.size)]
+                val searchPage = executeSearchRequest(query = query, continuationToken = null)
+                rawItems.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
+                nextContinuation = if (step < MAX_MUSIC_ROTATE_PAGES) {
+                    "$MUSIC_CONT_PREFIX_FALLBACK_MOOD$normalizedKey:${step + 1}"
+                } else {
+                    null
+                }
+            } else if (trimmedCont.isNotEmpty()) {
+                val searchPage = executeSearchRequest(query = null, continuationToken = trimmedCont)
+                rawItems.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
+                nextContinuation = searchPage.continuationToken?.takeIf { it.isNotBlank() }
+                    ?: "$MUSIC_CONT_PREFIX_FALLBACK_MOOD$normalizedKey:${musicRotationCounter.incrementAndGet()}"
+            } else {
+                val rotationStep = musicRotationCounter.incrementAndGet()
+                val previousRefreshIds = synchronized(musicHistoryLock) {
+                    shownInCurrentMusicSessionIds.clear()
+                    HashSet(lastShownMusicFeedIds)
+                }
+                val firstQuery = queryPool[Math.floorMod(rotationStep - 1, queryPool.size)]
+                val secondQuery = queryPool[Math.floorMod(rotationStep, queryPool.size)]
+
+                coroutineScope {
+                    val firstDeferred = async {
+                        runSuspendCatching {
+                            executeSearchRequest(query = firstQuery, continuationToken = null)
+                        }.getOrNull()
+                    }
+                    val secondDeferred = if (secondQuery != firstQuery) {
+                        async {
+                            runSuspendCatching {
+                                executeSearchRequest(query = secondQuery, continuationToken = null)
+                            }.getOrNull()
+                        }
+                    } else {
+                        null
+                    }
+                    val firstPage = firstDeferred.await()
+                    val secondPage = secondDeferred?.await()
+                    firstPage?.items?.let { rawItems.addAll(it.map(::normalizeFallbackMusicTrack)) }
+                    secondPage?.items?.let { rawItems.addAll(it.map(::normalizeFallbackMusicTrack)) }
+                    nextContinuation = firstPage?.continuationToken?.takeIf { it.isNotBlank() }
+                        ?: "$MUSIC_CONT_PREFIX_FALLBACK_MOOD$normalizedKey:${rotationStep + 1}"
+                }
+
+                return@runSuspendCatching withContext(Dispatchers.Default) {
+                    val strictSongs = rawItems
+                        .asSequence()
+                        .filter { isStrictMusicSongItem(it) }
+                        .distinctBy { it.videoId }
+                        .toList()
+                        .let { if (forceRefresh || rotationStep > 1) it.shuffled() else it }
+
+                    val unseen = if (previousRefreshIds.isNotEmpty()) {
+                        strictSongs.filter { it.videoId !in previousRefreshIds }
+                    } else {
+                        strictSongs
+                    }
+                    val finalSongs = if (unseen.size >= 10 || previousRefreshIds.isEmpty()) {
+                        unseen
+                    } else {
+                        val unseenIds = unseen.mapTo(HashSet()) { it.videoId }
+                        unseen + strictSongs.filter { it.videoId !in unseenIds }.shuffled()
+                    }
+
+                    synchronized(musicHistoryLock) {
+                        lastShownMusicFeedIds.clear()
+                        finalSongs.forEach {
+                            lastShownMusicFeedIds.add(it.videoId)
+                            shownInCurrentMusicSessionIds.add(it.videoId)
+                        }
+                    }
+
+                    VideoFeedPage(items = finalSongs, continuationToken = nextContinuation)
+                }
+            }
+
+            withContext(Dispatchers.Default) {
+                val alreadyShown = synchronized(musicHistoryLock) {
+                    HashSet(shownInCurrentMusicSessionIds)
+                }
+                val filtered = rawItems
+                    .asSequence()
+                    .filter { isStrictMusicSongItem(it) && it.videoId !in alreadyShown }
+                    .distinctBy { it.videoId }
+                    .toList()
+                    .shuffled()
+                synchronized(musicHistoryLock) {
+                    filtered.forEach { shownInCurrentMusicSessionIds.add(it.videoId) }
+                }
+                VideoFeedPage(items = filtered, continuationToken = nextContinuation)
+            }
+        }
+    }
+
+    private suspend fun fetchMusicSongsContinuationPage(
+        trimmedCont: String,
+        sessionSeedVideoIds: List<String>
+    ): MusicSongsPage {
+        val rawItems = mutableListOf<VideoItem>()
+        var moodChips: List<MusicMoodChip> = emptyList()
+        var nextContinuation: String? = null
+
+        when {
+            trimmedCont.startsWith(MUSIC_CONT_PREFIX_ROTATE) -> {
+                val step = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_ROTATE)
+                    .toIntOrNull()
+                    ?: musicRotationCounter.incrementAndGet()
+                val nextStep = step + 1
+                val candidateSeeds = collectCandidateMusicSeedIds(
+                    sessionSeedVideoIds = sessionSeedVideoIds,
+                    allowNetworkSeedBootstrap = false
+                )
+                val seedForPage = MusicTasteStore.pickRotatedSeeds(
+                    extraSeedIds = candidateSeeds,
+                    count = 1
+                ).firstOrNull()
+                val queryForPage = pickRotatedDiscoveryQueries(rotationStep = nextStep, count = 1).first()
+                val extraBrowseId = if (nextStep % 3 == 0) {
+                    MUSIC_EXPLORE_ROTATION_BROWSE_IDS[
+                        Math.floorMod(nextStep / 3, MUSIC_EXPLORE_ROTATION_BROWSE_IDS.size)
+                    ]
+                } else {
+                    null
+                }
+
+                coroutineScope {
+                    val seedDeferred = seedForPage?.let { seedId ->
+                        async {
+                            runSuspendCatching { fetchMusicSeedMix(seedId) }.getOrDefault(emptyList())
+                        }
+                    }
+                    val searchDeferred = async {
+                        runSuspendCatching {
+                            executeSearchRequest(query = queryForPage, continuationToken = null)
+                                .items
+                                .map(::normalizeFallbackMusicTrack)
+                        }.getOrDefault(emptyList())
+                    }
+                    val browseDeferred = extraBrowseId?.let { browseId ->
+                        async {
+                            runSuspendCatching {
+                                executeMusicWebRemixBrowseRequest(
+                                    browseId = browseId,
+                                    moodParams = null,
+                                    continuationToken = null
+                                ).items
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+
+                    seedDeferred?.await()?.let { rawItems.addAll(it) }
+                    rawItems.addAll(searchDeferred.await())
+                    browseDeferred?.await()?.let { rawItems.addAll(it) }
+                }
+                nextContinuation = if (nextStep < MAX_MUSIC_ROTATE_PAGES) {
+                    "$MUSIC_CONT_PREFIX_ROTATE$nextStep"
+                } else {
+                    null
+                }
+            }
+
+            trimmedCont.startsWith(MUSIC_CONT_PREFIX_BROWSE) -> {
+                val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_BROWSE)
+                val browsePage = executeBrowseRequest(browseId = null, continuationToken = rawToken)
+                rawItems.addAll(browsePage.items.map(::normalizeFallbackMusicTrack))
+                nextContinuation = browsePage.continuationToken
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "$MUSIC_CONT_PREFIX_BROWSE$it" }
+            }
+
+            trimmedCont.startsWith(MUSIC_CONT_PREFIX_SEARCH) -> {
+                val rawToken = trimmedCont.removePrefix(MUSIC_CONT_PREFIX_SEARCH)
+                val searchPage = executeSearchRequest(query = null, continuationToken = rawToken)
+                rawItems.addAll(searchPage.items.map(::normalizeFallbackMusicTrack))
+                nextContinuation = searchPage.continuationToken
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "$MUSIC_CONT_PREFIX_SEARCH$it" }
+            }
+
+            else -> {
+                val primaryContPage = executeMusicWebRemixBrowseRequest(
+                    browseId = MUSIC_HOME_BROWSE_ID,
+                    moodParams = null,
+                    continuationToken = trimmedCont
+                )
+                rawItems.addAll(primaryContPage.items)
+                moodChips = primaryContPage.moodChips
+                nextContinuation = primaryContPage.continuationToken
+            }
+        }
+
+        val alreadyShown = synchronized(musicHistoryLock) {
+            HashSet(shownInCurrentMusicSessionIds)
+        }
+        var filteredSongs = withContext(Dispatchers.Default) {
+            rawItems
+                .asSequence()
+                .filter { isStrictMusicSongItem(it) && it.videoId !in alreadyShown }
+                .distinctBy { it.videoId }
+                .toList()
+        }
+
+        // If native continuation ran dry or returned only duplicates, seamlessly bridge into rotated discovery/mix
+        if (filteredSongs.size < 4 && !trimmedCont.startsWith(MUSIC_CONT_PREFIX_ROTATE)) {
+            val bridgeStep = musicRotationCounter.incrementAndGet()
+            val candidateSeeds = collectCandidateMusicSeedIds(
+                sessionSeedVideoIds = sessionSeedVideoIds,
+                allowNetworkSeedBootstrap = false
+            )
+            val bridgeSeed = MusicTasteStore.pickRotatedSeeds(extraSeedIds = candidateSeeds, count = 1).firstOrNull()
+            val bridgeQuery = pickRotatedDiscoveryQueries(rotationStep = bridgeStep + 3, count = 1).first()
+            val extraRaw = mutableListOf<VideoItem>()
+            coroutineScope {
+                val mixDef = bridgeSeed?.let { id ->
+                    async { runSuspendCatching { fetchMusicSeedMix(id) }.getOrDefault(emptyList()) }
+                }
+                val queryDef = async {
+                    runSuspendCatching {
+                        executeSearchRequest(query = bridgeQuery, continuationToken = null)
+                            .items
+                            .map(::normalizeFallbackMusicTrack)
+                    }.getOrDefault(emptyList())
+                }
+                mixDef?.await()?.let { extraRaw.addAll(it) }
+                extraRaw.addAll(queryDef.await())
+            }
+            val extraFiltered = withContext(Dispatchers.Default) {
+                val existing = filteredSongs.mapTo(HashSet()) { it.videoId }
+                extraRaw
+                    .asSequence()
+                    .filter { isStrictMusicSongItem(it) && it.videoId !in alreadyShown && it.videoId !in existing }
+                    .distinctBy { it.videoId }
+                    .toList()
+                    .shuffled()
+            }
+            filteredSongs = filteredSongs + extraFiltered
+            if (nextContinuation.isNullOrBlank()) {
+                nextContinuation = "$MUSIC_CONT_PREFIX_ROTATE$bridgeStep"
+            }
+        } else if (trimmedCont.startsWith(MUSIC_CONT_PREFIX_ROTATE)) {
+            filteredSongs = filteredSongs.shuffled()
+        }
+
+        if (nextContinuation.isNullOrBlank() && filteredSongs.isNotEmpty()) {
+            nextContinuation = "$MUSIC_CONT_PREFIX_ROTATE${musicRotationCounter.incrementAndGet()}"
+        }
+
+        synchronized(musicHistoryLock) {
+            filteredSongs.forEach { shownInCurrentMusicSessionIds.add(it.videoId) }
+        }
+
+        val uniqueMoodChips = moodChips
+            .asSequence()
+            .filter { it.label.isNotBlank() && it.params.isNotBlank() }
+            .distinctBy { it.params }
+            .toList()
+
+        return MusicSongsPage(
+            items = filteredSongs,
+            moodChips = uniqueMoodChips,
+            continuationToken = nextContinuation
+        )
+    }
+
+    private suspend fun collectCandidateMusicSeedIds(
+        sessionSeedVideoIds: List<String>,
+        allowNetworkSeedBootstrap: Boolean
+    ): List<String> {
+        val pool = LinkedHashSet<String>()
+
+        // 1. Local persisted Music taste (played songs + locally liked songs)
+        MusicTasteStore.getAllLocalSeedIds().forEach { id ->
+            if (STRICT_VIDEO_ID_REGEX.matches(id)) pool.add(id)
+        }
+
+        // 2. Current in-memory playback session history
+        sessionSeedVideoIds.forEach { raw ->
+            val clean = raw.trim()
+            if (STRICT_VIDEO_ID_REGEX.matches(clean)) pool.add(clean)
+        }
+
+        // 3. User's Local Playlists (explicitly marked music tracks first, then song-like items)
+        val localPlaylists = LocalPlaylistStore.playlists.value
+        for (playlist in localPlaylists) {
+            playlist.musicVideoIds.forEach { id ->
+                if (STRICT_VIDEO_ID_REGEX.matches(id)) pool.add(id)
+            }
+            playlist.items.forEach { item ->
+                if (STRICT_VIDEO_ID_REGEX.matches(item.videoId) && isStrictMusicSongItem(item)) {
+                    pool.add(item.videoId)
+                }
+            }
+        }
+
+        // 4. Cached signed-in YouTube Liked (VLLL) and History (FEhistory) music tracks
+        val likedCacheKey = "signed|${VideoFeedCategory.LIKED.name}|"
+        val historyCacheKey = "signed|${VideoFeedCategory.HISTORY.name}|"
+        listOf(likedCacheKey, historyCacheKey).forEach { key ->
+            feedCache[key]?.page?.items.orEmpty().forEach { item ->
+                if (STRICT_VIDEO_ID_REGEX.matches(item.videoId) && isStrictMusicSongItem(item)) {
+                    pool.add(item.videoId)
+                }
+            }
+        }
+
+        // 5. If signed in and we still have very few seeds, lightly bootstrap from VLLL / FEhistory
+        if (allowNetworkSeedBootstrap && pool.size < 4 && YouTubeAuthManager.isSignedIn()) {
+            coroutineScope {
+                val likedDeferred = async {
+                    runSuspendCatching {
+                        executeBrowseRequest(browseId = VideoFeedCategory.LIKED.browseId, continuationToken = null)
+                    }.getOrNull()
+                }
+                val historyDeferred = async {
+                    runSuspendCatching {
+                        executeBrowseRequest(browseId = VideoFeedCategory.HISTORY.browseId, continuationToken = null)
+                    }.getOrNull()
+                }
+                val likedPage = likedDeferred.await()
+                val historyPage = historyDeferred.await()
+                if (likedPage != null && likedPage.items.isNotEmpty()) {
+                    feedCache.putIfAbsent(likedCacheKey, CachedPage(likedPage))
+                    likedPage.items.forEach { item ->
+                        if (STRICT_VIDEO_ID_REGEX.matches(item.videoId) && isStrictMusicSongItem(item)) {
+                            pool.add(item.videoId)
+                        }
+                    }
+                }
+                if (historyPage != null && historyPage.items.isNotEmpty()) {
+                    feedCache.putIfAbsent(historyCacheKey, CachedPage(historyPage))
+                    historyPage.items.forEach { item ->
+                        if (STRICT_VIDEO_ID_REGEX.matches(item.videoId) && isStrictMusicSongItem(item)) {
+                            pool.add(item.videoId)
+                        }
+                    }
+                }
+            }
+        }
+
+        return pool.toList()
+    }
+
+    private suspend fun fetchMusicSeedMix(seedVideoId: String): List<VideoItem> {
+        val cleanId = seedVideoId.trim()
+        if (!STRICT_VIDEO_ID_REGEX.matches(cleanId)) return emptyList()
+
+        val collected = mutableListOf<VideoItem>()
+
+        // 1. Primary: YouTube Music WEB_REMIX song radio Mix (RDAMVM<videoId>)
+        val webRemixPayload = JSONObject().apply {
+            put("context", buildWebRemixContextJson())
+            put("videoId", cleanId)
+            put("playlistId", "RDAMVM$cleanId")
+            put("isAudioOnly", true)
+            put("enablePersistentPlaylistPanel", true)
+        }
+        val webRemixRoot = postMusicInnerTubeJson(
+            payload = webRemixPayload,
+            endpoint = MUSIC_NEXT_ENDPOINT
+        )
+        if (webRemixRoot != null) {
+            collected.addAll(
+                parseMusicUpNextFromWebRemixJson(
+                    root = webRemixRoot,
+                    excludeVideoId = cleanId
+                )
+            )
+        }
+
+        // 2. Fallback: Standard YouTube Mix (RD<videoId>) via /youtubei/v1/next
+        if (collected.size < MIN_MUSIC_UP_NEXT_TRACKS) {
+            val standardMixPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("videoId", cleanId)
+                put("playlistId", "RD$cleanId")
+            }
+            val mixRoot = runSuspendCatching {
+                postInnerTubeJson(NEXT_ENDPOINT, standardMixPayload)
+            }.getOrNull()
+            if (mixRoot != null) {
+                collected.addAll(
+                    parseMusicUpNextFromWebRemixJson(
+                        root = mixRoot,
+                        excludeVideoId = cleanId
+                    )
+                )
+                collected.addAll(
+                    parseVideoFeedPageFromJson(mixRoot).items
+                        .map(::normalizeFallbackMusicTrack)
+                )
+            }
+        }
+
+        // 3. Secondary fallback: Standard related/Up-Next endpoint filtered to songs
+        if (collected.size < MIN_MUSIC_UP_NEXT_TRACKS) {
+            val related = runSuspendCatching {
+                executeNextRequest(cleanId)
+            }.getOrDefault(emptyList())
+            collected.addAll(related.map(::normalizeFallbackMusicTrack))
+        }
+
+        return withContext(Dispatchers.Default) {
+            collected
+                .asSequence()
+                .filter { it.videoId != cleanId && isStrictMusicSongItem(it) }
+                .distinctBy { it.videoId }
+                .toList()
+        }
+    }
+
+    private fun pickRotatedDiscoveryQueries(rotationStep: Int, count: Int): List<String> {
+        if (count <= 0 || MUSIC_DISCOVERY_QUERIES.isEmpty()) return emptyList()
+        val size = MUSIC_DISCOVERY_QUERIES.size
+        // Stride by a coprime step (7) against size 20 so consecutive refreshes span completely different genres
+        val startIndex = Math.floorMod((rotationStep - 1) * 7, size)
+        val picked = ArrayList<String>(count)
+        for (i in 0 until count.coerceAtMost(size)) {
+            val idx = Math.floorMod(startIndex + i * 3, size)
+            picked.add(MUSIC_DISCOVERY_QUERIES[idx])
+        }
+        return picked
+    }
+
+    private fun resolveFallbackMoodPoolKey(moodKey: String): String {
+        val lower = moodKey.lowercase(Locale.US)
+        return when {
+            lower.contains("trend") -> "trending"
+            lower.contains("chill") || lower.contains("lofi") || lower.contains("acoustic") -> "chill"
+            lower.contains("workout") || lower.contains("gym") -> "workout"
+            lower.contains("focus") || lower.contains("ambient") || lower.contains("study") -> "focus"
+            else -> lower.trim()
+        }
+    }
+
+    private fun interleaveMusicPools(
+        primary: List<VideoItem>,
+        secondary: List<VideoItem>
+    ): List<VideoItem> {
+        if (primary.isEmpty()) return secondary
+        if (secondary.isEmpty()) return primary
+        val merged = ArrayList<VideoItem>(primary.size + secondary.size)
+        val seen = HashSet<String>(primary.size + secondary.size)
+        var pIdx = 0
+        var sIdx = 0
+        while (pIdx < primary.size || sIdx < secondary.size) {
+            repeat(2) {
+                while (pIdx < primary.size) {
+                    val item = primary[pIdx++]
+                    if (seen.add(item.videoId)) {
+                        merged.add(item)
+                        break
+                    }
+                }
+            }
+            while (sIdx < secondary.size) {
+                val item = secondary[sIdx++]
+                if (seen.add(item.videoId)) {
+                    merged.add(item)
+                    break
+                }
+            }
+        }
+        return merged
     }
 
     private fun buildWebRemixContextJson(): JSONObject {
@@ -3037,22 +3719,23 @@ object YouTubeFeedRepository {
     }
 
     private fun buildMusicAuthHeaders(): Map<String, String> {
-        if (!YouTubeAuthManager.state.value.isSignedIn) return emptyMap()
-        val rawCookies = runCatching {
-            CookieManager.getInstance().getCookie(MUSIC_ORIGIN)
-                ?.takeIf { it.isNotBlank() }
-                ?: CookieManager.getInstance().getCookie(YOUTUBE_ORIGIN).orEmpty()
-        }.getOrDefault("")
-        if (rawCookies.isBlank()) return emptyMap()
+        val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return emptyMap()
 
+        // Merge cookies from www.youtube.com, m.youtube.com, and music.youtube.com so a partial
+        // music.youtube.com cookie jar (e.g. only VISITOR_INFO1_LIVE) never hides SAPISID/SID auth cookies.
         val cookieMap = LinkedHashMap<String, String>()
-        rawCookies.split(';').forEach { pair ->
-            val eqIdx = pair.indexOf('=')
-            if (eqIdx > 0) {
-                val k = pair.substring(0, eqIdx).trim()
-                val v = pair.substring(eqIdx + 1).trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) {
-                    cookieMap[k] = v
+        listOf(YOUTUBE_ORIGIN, MUSIC_MOBILE_ORIGIN, MUSIC_ORIGIN).forEach { origin ->
+            val raw = runCatching { cookieManager.getCookie(origin).orEmpty() }.getOrDefault("")
+            if (raw.isNotBlank()) {
+                raw.split(';').forEach { pair ->
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx > 0) {
+                        val k = pair.substring(0, eqIdx).trim()
+                        val v = pair.substring(eqIdx + 1).trim()
+                        if (k.isNotEmpty() && v.isNotEmpty()) {
+                            cookieMap[k] = v
+                        }
+                    }
                 }
             }
         }
@@ -3060,7 +3743,12 @@ object YouTubeFeedRepository {
         val sapisid = cookieMap["SAPISID"]
             ?: cookieMap["__Secure-3PAPISID"]
             ?: cookieMap["__Secure-1PAPISID"]
-            ?: return mapOf("Cookie" to rawCookies)
+
+        if (!YouTubeAuthManager.isSignedIn() && sapisid == null) return emptyMap()
+        if (cookieMap.isEmpty()) return emptyMap()
+
+        val mergedCookieHeader = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        if (sapisid == null) return mapOf("Cookie" to mergedCookieHeader)
 
         val epochSeconds = System.currentTimeMillis() / 1000L
         val digestInput = "$epochSeconds $sapisid $MUSIC_ORIGIN"
@@ -3073,10 +3761,10 @@ object YouTubeFeedRepository {
                 }
             }
         }.getOrDefault("")
-        if (sha1Hex.isBlank()) return mapOf("Cookie" to rawCookies)
+        if (sha1Hex.isBlank()) return mapOf("Cookie" to mergedCookieHeader)
 
         return mapOf(
-            "Cookie" to rawCookies,
+            "Cookie" to mergedCookieHeader,
             "Authorization" to "SAPISIDHASH ${epochSeconds}_$sha1Hex",
             "Origin" to MUSIC_ORIGIN,
             "X-Origin" to MUSIC_ORIGIN,
@@ -3388,6 +4076,7 @@ object YouTubeFeedRepository {
     }
 
     private fun executeMusicWebRemixBrowseRequest(
+        browseId: String = MUSIC_HOME_BROWSE_ID,
         moodParams: String?,
         continuationToken: String?
     ): MusicSongsPage {
@@ -3396,7 +4085,7 @@ object YouTubeFeedRepository {
             if (!continuationToken.isNullOrBlank()) {
                 put("continuation", continuationToken)
             } else {
-                put("browseId", MUSIC_HOME_BROWSE_ID)
+                put("browseId", browseId)
                 if (!moodParams.isNullOrBlank()) {
                     put("params", moodParams)
                 }
