@@ -1315,8 +1315,11 @@ fun VideosHubScreen(
                 .takeLast(50)
         }
         val stream = YouTubeStreamExtractor.buildFromFeedItem(item)
+        val isSwitchingToDifferentVideo =
+            NativeYouTubePlayerEngine.state.value.videoId != item.videoId
         val desiredOverrideQuality = when {
             audioOnly -> YouTubeQualityOption.AUDIO_ONLY
+            isSwitchingToDifferentVideo -> YouTubeQualityOption.Q_360P
             NativeYouTubePlayerEngine.state.value.selectedQuality == YouTubeQualityOption.AUDIO_ONLY ->
                 NativeYouTubePlayerEngine.getLastNonAudioQuality()
             else -> null

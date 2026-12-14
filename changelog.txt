@@ -1,2 +1,2 @@
-- Enabled expandable video descriptions on the Watch screen via tapping the video title or "...more" below the title, with clickable links, clickable timestamps that seek directly in the player, and smooth collapse without interrupting playback
-- Preserved screen-lock quality locking, Return YouTube Dislike counts, live stream controls/DVR scrubbing, smooth Music startup, 360p default quality locking, and seamless PiP-exit playback
+- Reset playback quality automatically to 360p (with the quality button showing 360p) whenever any new video starts or auto-plays, keeping manual quality changes (720p, 1080p, Auto, etc.) scoped strictly to the current video
+- Preserved silent zero-cut quality switches, PiP and screen-lock quality locking, expandable Watch screen descriptions, Return YouTube Dislike counts, live stream controls/DVR scrubbing, and smooth Music startup

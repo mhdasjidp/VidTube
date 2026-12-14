@@ -583,18 +583,17 @@ object NativeYouTubePlayerEngine {
         appContext = app
         val sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = sp
-        val savedQualityRaw = sp.getString(KEY_PREFERRED_QUALITY, YouTubeQualityOption.Q_360P.name)
-        val restoredQuality = YouTubeQualityOption.fromStoredName(savedQualityRaw)
-            .let { if (it == YouTubeQualityOption.AUDIO_ONLY) YouTubeQualityOption.Q_360P else it }
-        lastNonAudioQuality = restoredQuality
+        // Always start every new session/video fresh at 360p by default (manual changes are per-video only)
+        val initialQuality = YouTubeQualityOption.Q_360P
+        lastNonAudioQuality = initialQuality
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
         val savedAudioFade = sp.getBoolean(KEY_AUDIO_FADE_ENABLED, true)
         val savedBackgroundDataSaver = sp.getBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, true)
         val savedPlayerGestures = sp.getBoolean(KEY_PLAYER_GESTURES_ENABLED, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
-            selectedQuality = restoredQuality,
-            resolvedQualityBadge = restoredQuality.shortBadge,
+            selectedQuality = initialQuality,
+            resolvedQualityBadge = initialQuality.shortBadge,
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
@@ -4025,7 +4024,7 @@ object NativeYouTubePlayerEngine {
             tabId = tabId,
             stream = nextStream,
             coolEcoMode = lastCoolEcoMode,
-            overrideQuality = if (current.isAudioOnlyMode) YouTubeQualityOption.AUDIO_ONLY else current.selectedQuality
+            overrideQuality = if (current.isAudioOnlyMode) YouTubeQualityOption.AUDIO_ONLY else YouTubeQualityOption.Q_360P
         )
         commitPendingWebViewLoad(
             context = ctx,
@@ -4080,7 +4079,13 @@ object NativeYouTubePlayerEngine {
         cancelPendingWarmStartLoad()
         cancelFirstFrameSafetyTimeout()
         isDirectWatchFallbackActive = false
-        playExtractedStream(context, tabId, stream, coolEcoMode)
+        playExtractedStream(
+            context = context,
+            tabId = tabId,
+            stream = stream,
+            coolEcoMode = coolEcoMode,
+            overrideQuality = if (current.isAudioOnlyMode) YouTubeQualityOption.AUDIO_ONLY else current.selectedQuality
+        )
     }
 
     fun reconnectLiveStream(context: Context, coolEcoMode: Boolean) {
@@ -4099,7 +4104,13 @@ object NativeYouTubePlayerEngine {
         cancelPendingWarmStartLoad()
         cancelFirstFrameSafetyTimeout()
         isDirectWatchFallbackActive = false
-        playExtractedStream(context, tabId, stream, coolEcoMode)
+        playExtractedStream(
+            context = context,
+            tabId = tabId,
+            stream = stream,
+            coolEcoMode = coolEcoMode,
+            overrideQuality = if (current.isAudioOnlyMode) YouTubeQualityOption.AUDIO_ONLY else current.selectedQuality
+        )
     }
 
     fun seekToLiveEdge() {
@@ -4530,17 +4541,23 @@ object NativeYouTubePlayerEngine {
             userExplicitlyPaused = false
             ensureAwakeAndVisible()
         }
-        val desiredQuality = overrideQuality ?: _state.value.selectedQuality
+        val isSameVideo = currentLoadedVideoId == stream.videoId &&
+            (isIframeShellLoaded || isDirectWatchFallbackActive) &&
+            _state.value.isVideoReadyForDisplay &&
+            !_state.value.hasFatalPlaybackError
+
+        // Every new video starts fresh at 360p by default unless explicitly launched with an override
+        // (e.g. Audio-Only mode or retrying the same stream); manual quality changes apply to the current video only.
+        val desiredQuality = when {
+            overrideQuality != null -> overrideQuality
+            isSameVideo -> _state.value.selectedQuality
+            else -> YouTubeQualityOption.Q_360P
+        }
         val isAudioOnly = desiredQuality == YouTubeQualityOption.AUDIO_ONLY
         if (!isAudioOnly) {
             lastNonAudioQuality = desiredQuality
         }
         val isLiveStream = stream.isLive
-
-        val isSameVideo = currentLoadedVideoId == stream.videoId &&
-            (isIframeShellLoaded || isDirectWatchFallbackActive) &&
-            _state.value.isVideoReadyForDisplay &&
-            !_state.value.hasFatalPlaybackError
 
         val qualityBadge = when {
             isAudioOnly -> "Audio"
@@ -6588,6 +6605,9 @@ object NativeYouTubePlayerEngine {
         val webView = playerWebView ?: return
         val current = _state.value
         if (current.stream == null || (!isIframeShellLoaded && !isDirectWatchFallbackActive)) return
+        // Skip redundant JS quality command while a new video is still transitioning/loading
+        // (commitPendingWebViewLoad already passes the exact target quality for the new load).
+        if (!current.isVideoReadyForDisplay) return
         // Preserve locked PiP / screen-lock quality until a new video or manual quality change
         if (exitingFromPip || isScreenLockQualityLocked || isScreenLockedState) {
             return
@@ -6670,8 +6690,8 @@ object NativeYouTubePlayerEngine {
         }
 
         if (!isAudioOnly) {
+            // Keep manual quality selection scoped strictly to the current video (do not persist across future videos)
             lastNonAudioQuality = option
-            prefs?.edit()?.putString(KEY_PREFERRED_QUALITY, option.name)?.apply()
         }
 
         // Respect explicit user quality selection without letting a prior data-saver snapshot overwrite it
@@ -7719,10 +7739,11 @@ object NativeYouTubePlayerEngine {
         }
 
         resetLiveAnchorState()
+        lastNonAudioQuality = YouTubeQualityOption.Q_360P
         _progressState.value = PlaybackProgressState()
         _state.value = NativePlayerUiState(
-            selectedQuality = current.selectedQuality,
-            resolvedQualityBadge = current.selectedQuality.shortBadge,
+            selectedQuality = YouTubeQualityOption.Q_360P,
+            resolvedQualityBadge = YouTubeQualityOption.Q_360P.shortBadge,
             playbackSpeed = current.playbackSpeed,
             isMuted = false,
             captionsEnabled = false,
