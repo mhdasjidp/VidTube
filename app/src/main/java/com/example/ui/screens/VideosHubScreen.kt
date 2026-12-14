@@ -2562,6 +2562,181 @@ fun VideosHubScreen(
             )
         }
 
+        // 6b. Compact Floating Update Ready / Failed Banner (only when popup is hidden and not in fullscreen/PiP)
+        val bannerPopupState = updateUiState.popupState
+        val showUpdateStatusBanner = !isPipFullBleed &&
+            !isPlayerFullscreen &&
+            !updateUiState.isPopupVisible &&
+            !updateUiState.isStatusBannerDismissed &&
+            (bannerPopupState is UpdatePopupState.ReadyToInstall || bannerPopupState is UpdatePopupState.DownloadError)
+
+        AnimatedVisibility(
+            visible = showUpdateStatusBanner,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp, start = 14.dp, end = 14.dp)
+        ) {
+            val colorScheme = MaterialTheme.colorScheme
+            when (bannerPopupState) {
+                is UpdatePopupState.ReadyToInstall -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colorScheme.surface,
+                        border = BorderStroke(1.dp, ShieldEmerald.copy(alpha = 0.55f)),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 460.dp)
+                            .testTag("vidtube_update_ready_banner")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = ShieldEmerald,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update Ready (v${bannerPopupState.info.versionName})",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Tap Install to launch the Android installer",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    UpdateChecker.installDownloadedApkOrPromptPermission(
+                                        context,
+                                        bannerPopupState.info,
+                                        bannerPopupState.apkFile
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFE60000),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.testTag("vidtube_update_banner_install_button")
+                            ) {
+                                Text(
+                                    text = "Install",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                                )
+                            }
+                            IconButton(
+                                onClick = { UpdateChecker.dismissStatusBanner() },
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .testTag("vidtube_update_banner_dismiss_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss update banner",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is UpdatePopupState.DownloadError -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colorScheme.surface,
+                        border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.6f)),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 460.dp)
+                            .testTag("vidtube_update_failed_banner")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = WarningAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update Download Failed",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Tap Retry to resume downloading v${bannerPopupState.info.versionName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    UpdateChecker.downloadAndInstallUpdate(context, bannerPopupState.info)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFE60000),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.testTag("vidtube_update_banner_retry_button")
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                                )
+                            }
+                            IconButton(
+                                onClick = { UpdateChecker.dismissStatusBanner() },
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .testTag("vidtube_update_failed_banner_dismiss_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss download error banner",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+
         // 7. In-Tree Self-Update Modal Overlay Popup (GPU fadeIn + scaleIn spring animation)
         AnimatedVisibility(
             visible = !isPipFullBleed && updateUiState.isPopupVisible,
@@ -2588,7 +2763,7 @@ fun VideosHubScreen(
                     UpdateChecker.downloadAndInstallUpdate(context, info)
                 },
                 onCancelDownload = {
-                    UpdateChecker.cancelDownload()
+                    UpdateChecker.cancelDownload(context)
                 },
                 onOpenUnknownSourcesSettings = {
                     UpdateChecker.openUnknownSourcesSettings(context)
@@ -6045,7 +6220,33 @@ private fun VidTubeUpdatePopupOverlay(
                                 ),
                                 color = colorScheme.onSurfaceVariant
                             )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Continues safely in the background with a live progress notification while you watch or browse.",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
                             Spacer(modifier = Modifier.height(16.dp))
+                            Button(
+                                onClick = onDismiss,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = crimsonPrimary,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("vidtube_update_background_button")
+                            ) {
+                                Text(
+                                    text = "Download in Background",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onCancelDownload,
                                 shape = RoundedCornerShape(12.dp),
@@ -6055,10 +6256,84 @@ private fun VidTubeUpdatePopupOverlay(
                                     .testTag("vidtube_update_cancel_download_button")
                             ) {
                                 Text(
-                                    text = "Cancel",
+                                    text = "Cancel Download",
                                     color = colorScheme.onSurface,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.ReadyToInstall -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_ready")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = ShieldEmerald,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Update Ready (v${popupState.info.versionName})",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp
+                                ),
+                                color = colorScheme.onSurface,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Download complete. Tap Install Update to launch the Android installer.",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_ready_later_button")
+                                ) {
+                                    Text(
+                                        text = "Later",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        onInstallDownloadedApk(popupState.info, popupState.apkFile)
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .testTag("vidtube_update_install_ready_button")
+                                ) {
+                                    Text(
+                                        text = "Install Update",
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
                             }
                         }
                     }
@@ -6120,6 +6395,79 @@ private fun VidTubeUpdatePopupOverlay(
                                 ) {
                                     Text(
                                         text = "Install Now",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is UpdatePopupState.DownloadError -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vidtube_update_state_download_error")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = WarningAmber,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Text(
+                                    text = "Update Download Failed",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = popupState.message,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(18.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vidtube_update_download_error_close_button")
+                                ) {
+                                    Text(
+                                        text = "Close",
+                                        color = colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = { onStartUpdate(popupState.info) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = crimsonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .testTag("vidtube_update_retry_download_button")
+                                ) {
+                                    Text(
+                                        text = "Retry Download",
                                         fontWeight = FontWeight.Bold
                                     )
                                 }

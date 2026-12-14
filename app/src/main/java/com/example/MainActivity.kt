@@ -86,6 +86,7 @@ import com.example.ui.theme.IceCyan
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 import com.example.update.UpdateChecker
+import com.example.update.UpdateDownloadService
 import com.example.update.VidTubeMessagingService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
@@ -410,7 +411,18 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleUpdateNotificationIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(VidTubeMessagingService.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(UpdateDownloadService.EXTRA_INSTALL_READY_UPDATE, false)) {
+            intent.removeExtra(UpdateDownloadService.EXTRA_INSTALL_READY_UPDATE)
+            UpdateChecker.installReadyUpdateIfAvailable(this)
+            return
+        }
+        if (intent.getBooleanExtra(UpdateDownloadService.EXTRA_OPEN_UPDATE_PROGRESS, false)) {
+            intent.removeExtra(UpdateDownloadService.EXTRA_OPEN_UPDATE_PROGRESS)
+            UpdateChecker.openUpdatePopup()
+            return
+        }
+        if (intent.getBooleanExtra(VidTubeMessagingService.EXTRA_OPEN_UPDATE_DIALOG, false)) {
             intent.removeExtra(VidTubeMessagingService.EXTRA_OPEN_UPDATE_DIALOG)
             UpdateChecker.openUpdatePopup()
         }
@@ -608,6 +620,7 @@ class MainActivity : FragmentActivity() {
         _isInPictureInPictureModeFlow.value = isInPictureInPictureMode
         _isTransitioningToPipFlow.value = false
         if (isInPictureInPictureMode) {
+            UpdateChecker.setHostForeground(inForeground = false)
             wasInPipModeBeforeStop = true
             exitingFromPip = false
             wasPlayingBeforePipExit = false
@@ -647,6 +660,8 @@ class MainActivity : FragmentActivity() {
             _isInPictureInPictureModeFlow.value = false
             NativeYouTubePlayerEngine.setInPipMode(false)
         }
+        val isResumedFullApp = !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode)
+        UpdateChecker.setHostForeground(inForeground = isResumedFullApp)
         syncPipParams()
         val pipExitQualityLocked = exitingFromPip || NativeYouTubePlayerEngine.isExitingFromPipQualityLocked()
         val screenLockQualityLocked = NativeYouTubePlayerEngine.isScreenLockQualityLocked()
@@ -663,6 +678,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        UpdateChecker.setHostForeground(inForeground = false)
         val currentlyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
         // Detect exiting PiP to background EVEN when Android invokes onStop() before onPictureInPictureModeChanged(false).
         // Never step down to 144p Background Data Saver when exiting PiP for background playback.
