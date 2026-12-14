@@ -19,7 +19,8 @@ data class ChannelTarget(
 
 enum class ChannelPageTab(val label: String) {
     VIDEOS("Videos"),
-    LIVE("Live")
+    LIVE("Live"),
+    PLAYLISTS("Playlists")
 }
 
 @Immutable
@@ -35,13 +36,41 @@ data class ChannelHeaderInfo(
     val isVerified: Boolean = false,
     val isSubscribed: Boolean = false,
     val videosTabParams: String? = null,
-    val liveTabParams: String? = null
+    val liveTabParams: String? = null,
+    val playlistsTabParams: String? = null
+)
+
+@Immutable
+data class ChannelPlaylistItem(
+    val playlistId: String,
+    val title: String,
+    val thumbnailUrl: String,
+    val videoCountText: String = "",
+    val updatedText: String = "",
+    val channelName: String = ""
+)
+
+@Immutable
+data class ChannelPlaylistsPage(
+    val items: List<ChannelPlaylistItem>,
+    val continuationToken: String? = null
+)
+
+@Immutable
+data class ChannelPlaylistDetailPage(
+    val playlistId: String,
+    val title: String,
+    val subtitle: String = "",
+    val thumbnailUrl: String = "",
+    val videos: List<VideoFeedItem>,
+    val continuationToken: String? = null
 )
 
 @Immutable
 data class ChannelPageData(
     val header: ChannelHeaderInfo,
     val videos: List<VideoFeedItem>,
+    val playlists: List<ChannelPlaylistItem> = emptyList(),
     val continuationToken: String? = null,
     val hasLiveTab: Boolean = false
 )
@@ -67,6 +96,7 @@ object YouTubeChannelRepository {
 
     private const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
     private const val DEFAULT_CHANNEL_LIVE_PARAMS = "EgdzdHJlYW1z8gYECgJ6AA%3D%3D"
+    private const val DEFAULT_CHANNEL_PLAYLISTS_PARAMS = "EglwbGF5bGlzdHPyBgQKAkIA"
     private const val CHANNEL_CACHE_TTL_MS = 3L * 60L * 1000L
 
     private data class CachedChannelPage(
@@ -74,9 +104,15 @@ object YouTubeChannelRepository {
         val timestampMs: Long = System.currentTimeMillis()
     )
 
+    private data class CachedPlaylistDetail(
+        val data: ChannelPlaylistDetailPage,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
     private val videoToChannelIdCache = ConcurrentHashMap<String, String>()
     private val nameToChannelIdCache = ConcurrentHashMap<String, String>()
     private val channelPageCache = ConcurrentHashMap<String, CachedChannelPage>()
+    private val playlistDetailCache = ConcurrentHashMap<String, CachedPlaylistDetail>()
 
     private inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
         try {
@@ -89,6 +125,7 @@ object YouTubeChannelRepository {
 
     fun clearCache() {
         channelPageCache.clear()
+        playlistDetailCache.clear()
     }
 
     /**
@@ -173,9 +210,13 @@ object YouTubeChannelRepository {
 
             if (!forceRefresh) {
                 channelPageCache[cacheKey]?.let { cached ->
-                    if (System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS &&
+                    val isFresh = System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS
+                    val hasUsableContent = if (tab == ChannelPageTab.PLAYLISTS) {
+                        true
+                    } else {
                         cached.data.videos.isNotEmpty()
-                    ) {
+                    }
+                    if (isFresh && hasUsableContent) {
                         return@runSuspendCatching cached.data
                     }
                 }
@@ -184,6 +225,7 @@ object YouTubeChannelRepository {
             val tabParams = explicitTabParams?.takeIf { it.isNotBlank() } ?: when (tab) {
                 ChannelPageTab.VIDEOS -> DEFAULT_CHANNEL_VIDEOS_PARAMS
                 ChannelPageTab.LIVE -> DEFAULT_CHANNEL_LIVE_PARAMS
+                ChannelPageTab.PLAYLISTS -> DEFAULT_CHANNEL_PLAYLISTS_PARAMS
             }
 
             val primaryPayload = JSONObject().apply {
@@ -192,6 +234,30 @@ object YouTubeChannelRepository {
                 put("params", tabParams)
             }
             var root = YouTubeFeedRepository.postInnerTubeJson(BROWSE_ENDPOINT, primaryPayload)
+
+            if (tab == ChannelPageTab.PLAYLISTS) {
+                val responseRoot = root ?: throw IllegalStateException("Unable to load channel playlists right now.")
+                val header = parseChannelHeaderInfo(
+                    root = responseRoot,
+                    resolvedChannelId = resolvedId,
+                    fallbackName = target.channelName,
+                    fallbackAvatarUrl = target.avatarUrl
+                )
+                val playlistsPage = parseChannelPlaylistsPageFromJson(
+                    root = responseRoot,
+                    fallbackChannelName = header.title
+                )
+                val pageData = ChannelPageData(
+                    header = header,
+                    videos = emptyList(),
+                    playlists = playlistsPage.items,
+                    continuationToken = playlistsPage.continuationToken,
+                    hasLiveTab = !header.liveTabParams.isNullOrBlank()
+                )
+                channelPageCache[cacheKey] = CachedChannelPage(pageData)
+                return@runSuspendCatching pageData
+            }
+
             var parsedFeed = root?.let { YouTubeFeedRepository.parseVideoFeedPageFromJson(it) }
                 ?: VideoFeedPage(emptyList(), null)
 
@@ -219,6 +285,7 @@ object YouTubeChannelRepository {
             val pageData = ChannelPageData(
                 header = header,
                 videos = enrichedVideos,
+                playlists = emptyList(),
                 continuationToken = parsedFeed.continuationToken,
                 hasLiveTab = !header.liveTabParams.isNullOrBlank()
             )
@@ -248,6 +315,124 @@ object YouTubeChannelRepository {
                 items = enrichChannelVideos(parsed.items, header),
                 continuationToken = parsed.continuationToken
             )
+        }
+    }
+
+    /**
+     * Fetches the next page of playlists for a channel's Playlists tab using its continuation token.
+     */
+    suspend fun fetchChannelPlaylistsContinuation(
+        continuationToken: String,
+        header: ChannelHeaderInfo
+    ): Result<ChannelPlaylistsPage> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val cleanToken = continuationToken.trim()
+            if (cleanToken.isEmpty()) return@runSuspendCatching ChannelPlaylistsPage(emptyList(), null)
+            val payload = JSONObject().apply {
+                put("context", YouTubeFeedRepository.buildWebContextJson())
+                put("continuation", cleanToken)
+            }
+            val root = YouTubeFeedRepository.postInnerTubeJson(BROWSE_ENDPOINT, payload)
+                ?: return@runSuspendCatching ChannelPlaylistsPage(emptyList(), null)
+            parseChannelPlaylistsPageFromJson(root = root, fallbackChannelName = header.title)
+        }
+    }
+
+    /**
+     * Fetches the videos inside a public YouTube playlist (`VL<playlistId>`) along with pagination
+     * continuation tokens for infinite scroll inside the in-tree Channel Playlist view.
+     */
+    suspend fun fetchPlaylistVideos(
+        playlist: ChannelPlaylistItem,
+        continuationToken: String? = null,
+        fallbackChannelHeader: ChannelHeaderInfo? = null,
+        forceRefresh: Boolean = false
+    ): Result<ChannelPlaylistDetailPage> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val cleanPlaylistId = playlist.playlistId.trim().removePrefix("VL")
+            require(cleanPlaylistId.isNotEmpty()) { "Invalid playlist ID." }
+
+            val cleanToken = continuationToken?.trim().orEmpty()
+            val cacheKey = "pl:$cleanPlaylistId"
+            if (cleanToken.isEmpty() && !forceRefresh) {
+                playlistDetailCache[cacheKey]?.let { cached ->
+                    if (System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS &&
+                        cached.data.videos.isNotEmpty()
+                    ) {
+                        return@runSuspendCatching cached.data
+                    }
+                }
+            }
+
+            val payload = JSONObject().apply {
+                put("context", YouTubeFeedRepository.buildWebContextJson())
+                if (cleanToken.isNotEmpty()) {
+                    put("continuation", cleanToken)
+                } else {
+                    put("browseId", "VL$cleanPlaylistId")
+                }
+            }
+
+            val root = YouTubeFeedRepository.postInnerTubeJson(BROWSE_ENDPOINT, payload)
+                ?: throw IllegalStateException("Unable to load playlist right now.")
+
+            val parsedFeed = YouTubeFeedRepository.parseVideoFeedPageFromJson(root)
+            var videos = parsedFeed.items
+            var nextToken = parsedFeed.continuationToken
+
+            // Fallback: if VL<playlistId> browse returned no videos on initial load, query InnerTube next(playlistId)
+            if (cleanToken.isEmpty() && videos.isEmpty()) {
+                val nextPayload = JSONObject().apply {
+                    put("context", YouTubeFeedRepository.buildWebContextJson())
+                    put("playlistId", cleanPlaylistId)
+                }
+                val nextRoot = runSuspendCatching {
+                    YouTubeFeedRepository.postInnerTubeJson(NEXT_ENDPOINT, nextPayload)
+                }.getOrNull()
+                if (nextRoot != null) {
+                    val panelVideos = YouTubeFeedRepository.parseMusicUpNextFromWebRemixJson(
+                        root = nextRoot,
+                        excludeVideoId = ""
+                    )
+                    videos = if (panelVideos.isNotEmpty()) {
+                        panelVideos
+                    } else {
+                        YouTubeFeedRepository.parseVideoFeedPageFromJson(nextRoot).items
+                    }
+                }
+            }
+
+            val enrichedVideos = enrichPlaylistVideos(
+                items = videos,
+                fallbackChannelName = playlist.channelName.ifBlank { fallbackChannelHeader?.title.orEmpty() },
+                fallbackChannelId = fallbackChannelHeader?.channelId.orEmpty(),
+                fallbackChannelAvatarUrl = fallbackChannelHeader?.avatarUrl.orEmpty()
+            )
+
+            val resolvedTitle = extractPlaylistHeaderTitle(root).ifBlank { playlist.title }
+            val resolvedSubtitle = extractPlaylistHeaderSubtitle(root)
+                .ifBlank {
+                    listOf(
+                        playlist.channelName.ifBlank { fallbackChannelHeader?.title.orEmpty() },
+                        playlist.videoCountText
+                    ).filter { it.isNotBlank() }.joinToString("  •  ")
+                }
+            val resolvedThumb = playlist.thumbnailUrl.ifBlank {
+                enrichedVideos.firstOrNull()?.thumbnailUrl.orEmpty()
+            }
+
+            val detail = ChannelPlaylistDetailPage(
+                playlistId = cleanPlaylistId,
+                title = resolvedTitle,
+                subtitle = resolvedSubtitle,
+                thumbnailUrl = resolvedThumb,
+                videos = enrichedVideos,
+                continuationToken = nextToken
+            )
+            if (cleanToken.isEmpty() && enrichedVideos.isNotEmpty()) {
+                playlistDetailCache[cacheKey] = CachedPlaylistDetail(detail)
+            }
+            detail
         }
     }
 
@@ -450,9 +635,10 @@ object YouTubeChannelRepository {
         // 4. Subscription state detection (works for both subscribeButtonRenderer and subscribeButtonViewModel)
         isSubscribed = detectSubscribedState(root)
 
-        // 5. Discover actual Videos & Live tab params from `twoColumnBrowseResultsRenderer.tabs`
+        // 5. Discover actual Videos, Live & Playlists tab params from `twoColumnBrowseResultsRenderer.tabs`
         var videosTabParams: String? = null
         var liveTabParams: String? = null
+        var playlistsTabParams: String? = null
         val tabs = root.optJSONObject("contents")
             ?.optJSONObject("twoColumnBrowseResultsRenderer")
             ?.optJSONArray("tabs")
@@ -460,16 +646,21 @@ object YouTubeChannelRepository {
             for (i in 0 until tabs.length()) {
                 val tabRenderer = tabs.optJSONObject(i)?.optJSONObject("tabRenderer") ?: continue
                 val tabTitle = tabRenderer.optString("title").trim()
-                val params = tabRenderer.optJSONObject("endpoint")
+                val browseEndpoint = tabRenderer.optJSONObject("endpoint")
                     ?.optJSONObject("browseEndpoint")
-                    ?.optString("params")
-                    .orEmpty()
-                    .trim()
+                val params = browseEndpoint?.optString("params").orEmpty().trim()
+                val canonicalUrl = browseEndpoint?.optString("canonicalBaseUrl").orEmpty().trim()
                 if (params.isBlank()) continue
                 when {
-                    tabTitle.equals("Videos", ignoreCase = true) -> videosTabParams = params
-                    tabTitle.equals("Live", ignoreCase = true) || tabTitle.equals("Streams", ignoreCase = true) ->
+                    tabTitle.equals("Videos", ignoreCase = true) || canonicalUrl.endsWith("/videos", ignoreCase = true) ->
+                        videosTabParams = params
+                    tabTitle.equals("Live", ignoreCase = true) ||
+                        tabTitle.equals("Streams", ignoreCase = true) ||
+                        canonicalUrl.endsWith("/streams", ignoreCase = true) ->
                         liveTabParams = params
+                    tabTitle.equals("Playlists", ignoreCase = true) ||
+                        canonicalUrl.endsWith("/playlists", ignoreCase = true) ->
+                        playlistsTabParams = params
                 }
             }
         }
@@ -486,8 +677,336 @@ object YouTubeChannelRepository {
             isVerified = isVerified,
             isSubscribed = isSubscribed,
             videosTabParams = videosTabParams,
-            liveTabParams = liveTabParams
+            liveTabParams = liveTabParams,
+            playlistsTabParams = playlistsTabParams
         )
+    }
+
+    private fun enrichPlaylistVideos(
+        items: List<VideoFeedItem>,
+        fallbackChannelName: String,
+        fallbackChannelId: String,
+        fallbackChannelAvatarUrl: String
+    ): List<VideoFeedItem> {
+        return items
+            .distinctBy { it.videoId }
+            .map { video ->
+                val resolvedName = if (video.channelName.isBlank() ||
+                    video.channelName.equals("YouTube Channel", ignoreCase = true) ||
+                    video.channelName.equals("YouTube", ignoreCase = true)
+                ) {
+                    fallbackChannelName.ifBlank { video.channelName }
+                } else {
+                    video.channelName
+                }
+                val matchesChannel = fallbackChannelName.isNotBlank() &&
+                    resolvedName.equals(fallbackChannelName, ignoreCase = true)
+                video.copy(
+                    channelId = video.channelId.ifBlank { if (matchesChannel) fallbackChannelId else "" },
+                    channelName = resolvedName,
+                    channelAvatarUrl = video.channelAvatarUrl.ifBlank {
+                        if (matchesChannel) fallbackChannelAvatarUrl else ""
+                    }
+                )
+            }
+    }
+
+    private fun parseChannelPlaylistsPageFromJson(
+        root: JSONObject,
+        fallbackChannelName: String
+    ): ChannelPlaylistsPage {
+        val collected = LinkedHashMap<String, ChannelPlaylistItem>()
+        var continuationToken: String? = null
+
+        // Focus on the selected tab's content when present so other tabs' shelves don't pollute results
+        val walkRoot: Any = extractSelectedChannelTabContent(root) ?: root
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 28) return
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("gridPlaylistRenderer")?.let { gpr ->
+                        parseClassicPlaylistRenderer(gpr, fallbackChannelName)?.let { item ->
+                            collected.putIfAbsent(item.playlistId, item)
+                        }
+                        return
+                    }
+                    node.optJSONObject("playlistRenderer")?.let { pr ->
+                        parseClassicPlaylistRenderer(pr, fallbackChannelName)?.let { item ->
+                            collected.putIfAbsent(item.playlistId, item)
+                        }
+                        return
+                    }
+                    node.optJSONObject("lockupViewModel")?.let { lvm ->
+                        parsePlaylistLockupViewModel(lvm, fallbackChannelName)?.let { item ->
+                            collected.putIfAbsent(item.playlistId, item)
+                        }
+                        return
+                    }
+                    if (continuationToken == null) {
+                        node.optJSONObject("continuationItemRenderer")
+                            ?.optJSONObject("continuationEndpoint")
+                            ?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { continuationToken = it }
+
+                        node.optJSONObject("nextContinuationData")
+                            ?.optString("continuation")
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { continuationToken = it }
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        if (key == "header" || key == "metadata" || key == "topbar" || key == "microformat") continue
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(walkRoot, 0)
+        return ChannelPlaylistsPage(
+            items = collected.values.toList(),
+            continuationToken = continuationToken
+        )
+    }
+
+    private fun extractSelectedChannelTabContent(root: JSONObject): JSONObject? {
+        val tabs = root.optJSONObject("contents")
+            ?.optJSONObject("twoColumnBrowseResultsRenderer")
+            ?.optJSONArray("tabs") ?: return null
+        for (i in 0 until tabs.length()) {
+            val tabRenderer = tabs.optJSONObject(i)?.optJSONObject("tabRenderer") ?: continue
+            if (tabRenderer.optBoolean("selected", false)) {
+                val content = tabRenderer.optJSONObject("content")
+                if (content != null) return content
+            }
+        }
+        return null
+    }
+
+    private fun parseClassicPlaylistRenderer(
+        obj: JSONObject,
+        fallbackChannelName: String
+    ): ChannelPlaylistItem? {
+        val playlistId = obj.optString("playlistId").trim().removePrefix("VL")
+        if (playlistId.isBlank()) return null
+
+        val title = YouTubeFeedRepository.extractText(obj.optJSONObject("title")).trim()
+        if (title.isBlank()) return null
+
+        val thumbUrl = extractBestThumbnailUrl(
+            obj.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                ?: obj.optJSONArray("thumbnails")?.optJSONObject(0)?.optJSONArray("thumbnails")
+        )
+
+        val rawCount = YouTubeFeedRepository.extractText(obj.optJSONObject("videoCountText")).trim()
+            .ifBlank { YouTubeFeedRepository.extractText(obj.optJSONObject("videoCountShortText")).trim() }
+            .ifBlank { obj.optString("videoCount").trim() }
+        val videoCountText = normalizePlaylistVideoCount(rawCount)
+
+        val updatedText = YouTubeFeedRepository.extractText(obj.optJSONObject("publishedTimeText")).trim()
+        val channelName = YouTubeFeedRepository.extractText(obj.optJSONObject("shortBylineText")).trim()
+            .ifBlank { YouTubeFeedRepository.extractText(obj.optJSONObject("longBylineText")).trim() }
+            .ifBlank { fallbackChannelName }
+
+        return ChannelPlaylistItem(
+            playlistId = playlistId,
+            title = title,
+            thumbnailUrl = thumbUrl,
+            videoCountText = videoCountText,
+            updatedText = updatedText,
+            channelName = channelName
+        )
+    }
+
+    private fun parsePlaylistLockupViewModel(
+        lvm: JSONObject,
+        fallbackChannelName: String
+    ): ChannelPlaylistItem? {
+        val contentType = lvm.optString("contentType").trim()
+        val contentId = lvm.optString("contentId").trim()
+        val onTapCommand = lvm.optJSONObject("rendererContext")
+            ?.optJSONObject("commandContext")
+            ?.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+
+        val browseId = onTapCommand?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty().trim()
+        val watchPlaylistId = onTapCommand?.optJSONObject("watchEndpoint")?.optString("playlistId").orEmpty().trim()
+
+        val isPlaylistLockup = contentType.contains("PLAYLIST", ignoreCase = true) ||
+            contentType.contains("PODCAST", ignoreCase = true) ||
+            browseId.startsWith("VL") ||
+            watchPlaylistId.isNotBlank() ||
+            contentId.startsWith("PL") ||
+            contentId.startsWith("OLAK") ||
+            contentId.startsWith("UU")
+        if (!isPlaylistLockup) return null
+
+        val playlistId = when {
+            watchPlaylistId.isNotBlank() -> watchPlaylistId
+            browseId.startsWith("VL") && browseId.length > 2 -> browseId.removePrefix("VL")
+            contentId.isNotBlank() -> contentId.removePrefix("VL")
+            else -> ""
+        }
+        if (playlistId.isBlank()) return null
+
+        val metadataVm = lvm.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel")
+        val title = metadataVm?.optJSONObject("title")?.optString("content").orEmpty().trim()
+        if (title.isBlank()) return null
+
+        val contentImage = lvm.optJSONObject("contentImage")
+        val primaryThumbVm = contentImage
+            ?.optJSONObject("collectionThumbnailViewModel")
+            ?.optJSONObject("primaryThumbnail")
+            ?.optJSONObject("thumbnailViewModel")
+            ?: contentImage?.optJSONObject("thumbnailViewModel")
+
+        val thumbUrl = extractBestThumbnailUrl(
+            primaryThumbVm?.optJSONObject("image")?.optJSONArray("sources")
+        )
+
+        var videoCountText = ""
+        val overlays = primaryThumbVm?.optJSONArray("overlays")
+        if (overlays != null) {
+            for (i in 0 until overlays.length()) {
+                val badges = overlays.optJSONObject(i)
+                    ?.optJSONObject("thumbnailOverlayBadgeViewModel")
+                    ?.optJSONArray("thumbnailBadges") ?: continue
+                for (j in 0 until badges.length()) {
+                    val badgeText = badges.optJSONObject(j)
+                        ?.optJSONObject("thumbnailBadgeViewModel")
+                        ?.optString("text")
+                        .orEmpty()
+                        .trim()
+                    if (badgeText.isNotBlank()) {
+                        videoCountText = normalizePlaylistVideoCount(badgeText)
+                        break
+                    }
+                }
+                if (videoCountText.isNotBlank()) break
+            }
+        }
+
+        var updatedText = ""
+        var channelName = ""
+        val metaRows = metadataVm
+            ?.optJSONObject("metadata")
+            ?.optJSONObject("contentMetadataViewModel")
+            ?.optJSONArray("metadataRows")
+        if (metaRows != null) {
+            for (i in 0 until metaRows.length()) {
+                val parts = metaRows.optJSONObject(i)?.optJSONArray("metadataParts") ?: continue
+                for (j in 0 until parts.length()) {
+                    val text = parts.optJSONObject(j)
+                        ?.optJSONObject("text")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                    if (text.isBlank() ||
+                        text.equals("View full playlist", ignoreCase = true) ||
+                        text.equals("Playlist", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+                    when {
+                        videoCountText.isBlank() &&
+                            (text.contains("video", ignoreCase = true) || text.contains("episode", ignoreCase = true)) ->
+                            videoCountText = normalizePlaylistVideoCount(text)
+                        updatedText.isBlank() &&
+                            (text.contains("updated", ignoreCase = true) || text.contains("ago", ignoreCase = true)) ->
+                            updatedText = text
+                        channelName.isBlank() && i == 0 && j == 0 && !text.contains("playlist", ignoreCase = true) ->
+                            channelName = text
+                    }
+                }
+            }
+        }
+
+        return ChannelPlaylistItem(
+            playlistId = playlistId,
+            title = title,
+            thumbnailUrl = thumbUrl,
+            videoCountText = videoCountText,
+            updatedText = updatedText,
+            channelName = channelName.ifBlank { fallbackChannelName }
+        )
+    }
+
+    private fun normalizePlaylistVideoCount(raw: String): String {
+        val clean = raw.trim()
+        if (clean.isBlank()) return ""
+        val numericOnly = clean.replace(",", "").toIntOrNull()
+        return when {
+            numericOnly == 1 -> "1 video"
+            numericOnly != null -> "$clean videos"
+            else -> clean
+        }
+    }
+
+    private fun extractPlaylistHeaderTitle(root: JSONObject): String {
+        val header = root.optJSONObject("header") ?: return ""
+        header.optJSONObject("playlistHeaderRenderer")?.let { phr ->
+            val t = YouTubeFeedRepository.extractText(phr.optJSONObject("title")).trim()
+            if (t.isNotBlank()) return t
+        }
+        val vmTitle = header.optJSONObject("pageHeaderRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("pageHeaderViewModel")
+            ?.optJSONObject("title")
+            ?.optJSONObject("dynamicTextViewModel")
+            ?.optJSONObject("text")
+            ?.optString("content")
+            .orEmpty()
+            .trim()
+        if (vmTitle.isNotBlank()) return vmTitle
+        return root.optJSONObject("metadata")
+            ?.optJSONObject("playlistMetadataRenderer")
+            ?.optString("title")
+            .orEmpty()
+            .trim()
+    }
+
+    private fun extractPlaylistHeaderSubtitle(root: JSONObject): String {
+        val header = root.optJSONObject("header") ?: return ""
+        header.optJSONObject("playlistHeaderRenderer")?.let { phr ->
+            val owner = YouTubeFeedRepository.extractText(phr.optJSONObject("ownerText")).trim()
+            val numVideos = YouTubeFeedRepository.extractText(phr.optJSONObject("numVideosText")).trim()
+            val combined = listOf(owner, numVideos).filter { it.isNotBlank() }.joinToString("  •  ")
+            if (combined.isNotBlank()) return combined
+        }
+        val metaRows = header.optJSONObject("pageHeaderRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("pageHeaderViewModel")
+            ?.optJSONObject("metadata")
+            ?.optJSONObject("contentMetadataViewModel")
+            ?.optJSONArray("metadataRows")
+        if (metaRows != null) {
+            val collected = mutableListOf<String>()
+            for (i in 0 until metaRows.length()) {
+                val parts = metaRows.optJSONObject(i)?.optJSONArray("metadataParts") ?: continue
+                for (j in 0 until parts.length()) {
+                    val part = parts.optJSONObject(j)
+                        ?.optJSONObject("text")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                    if (part.isNotBlank() && collected.size < 3) {
+                        collected.add(part)
+                    }
+                }
+            }
+            if (collected.isNotEmpty()) return collected.joinToString("  •  ")
+        }
+        return ""
     }
 
     private fun detectSubscribedState(root: JSONObject): Boolean {

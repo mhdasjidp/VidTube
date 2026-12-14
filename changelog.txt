@@ -1,3 +1,2 @@
-- Upgraded the Music section with merged signed-in YouTube Music cookie personalization and rotating Explore/New Releases recommendations.
-- Added dynamic Music recommendations seeded from local played songs, liked tracks, playlists, and signed-in History/Liked Mixes with automatic duplicate and previous-refresh filtering.
-- Added pull-to-refresh seed rotation and seamless infinite scroll pagination across the Music feed and mood filters.
+- Added a Playlists tab alongside Videos and Live on Channel pages with infinite scroll pagination and empty-state handling.
+- Added an in-tree Channel Playlist view showing all playlist videos with Play All, Shuffle, and seamless queue playback in VidTube's player.

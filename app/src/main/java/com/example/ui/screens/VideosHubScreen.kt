@@ -1472,6 +1472,33 @@ fun VideosHubScreen(
         )
     }
 
+    fun playChannelPlaylist(
+        playlistTitle: String,
+        items: List<VideoFeedItem>,
+        startIndex: Int = 0,
+        shuffle: Boolean = false
+    ) {
+        if (items.isEmpty()) return
+        val orderedPool = if (shuffle) {
+            items.shuffled()
+        } else {
+            val safeIdx = startIndex.coerceIn(0, items.lastIndex)
+            items.drop(safeIdx) + items.take(safeIdx)
+        }
+        isShuffleEnabled = shuffle
+        playedVideoIdsInSession = emptySet()
+        playNextQueue = emptyList()
+        startNativeVideoPlayback(
+            item = orderedPool.first(),
+            audioOnly = false,
+            overridePlaylistPool = orderedPool,
+            overrideMusicSession = false
+        )
+        onShowStatusNotice(
+            if (shuffle) "Shuffling \"$playlistTitle\"" else "Playing \"$playlistTitle\""
+        )
+    }
+
     DisposableEffect(Unit) {
         NativeYouTubePlayerEngine.onInterceptedYouTubeUrlListener = { interceptedVideoId ->
             val matchedItem = feedItems.firstOrNull { it.videoId == interceptedVideoId }
@@ -2369,6 +2396,23 @@ fun VideosHubScreen(
                                     }
                             }
                         }
+                    },
+                    isBlockedByUpperOverlay = isPlayerFullscreen ||
+                        authState.isSignInWebViewVisible ||
+                        updateUiState.isPopupVisible ||
+                        saveToPlaylistTarget != null ||
+                        authState.isAccountCardVisible ||
+                        isAllChannelsOverlayOpen ||
+                        isCommentsPanelOpen ||
+                        isWatchSheetExpanded ||
+                        isPlayerMostlyExpanded,
+                    onPlayPlaylist = { plTitle, plVideos, startIdx, shuffle ->
+                        playChannelPlaylist(
+                            playlistTitle = plTitle,
+                            items = plVideos,
+                            startIndex = startIdx,
+                            shuffle = shuffle
+                        )
                     }
                 )
             }
