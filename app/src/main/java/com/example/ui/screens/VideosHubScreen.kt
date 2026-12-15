@@ -107,8 +107,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
@@ -213,12 +211,8 @@ import com.example.browser.ChannelTarget
 import com.example.browser.CommentSortOrder
 import com.example.browser.LocalPlaylist
 import com.example.browser.LocalPlaylistStore
-import com.example.browser.ActiveOfflineDownload
 import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
-import com.example.browser.OfflineDownloadManager
-import com.example.browser.OfflineDownloadPhase
-import com.example.browser.OfflineVideoItem
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
@@ -240,9 +234,6 @@ import com.example.ui.components.CommentRepliesUiState
 import com.example.ui.components.GuestWatchLaterNoticeView
 import com.example.ui.components.MyPlaylistsSectionView
 import com.example.ui.components.NativeYouTubePlayerEngine
-import com.example.ui.components.OfflineDownloadQualityPickerOverlay
-import com.example.ui.components.OfflineDownloadsSectionView
-import com.example.ui.components.OfflineLocalVideoPlayerOverlay
 import com.example.ui.components.SaveToPlaylistOverlay
 import com.example.ui.components.VidTubeAllSubscribedChannelsOverlay
 import com.example.ui.components.VidTubeChannelPageScreen
@@ -348,7 +339,6 @@ fun VideosHubScreen(
     val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
     val watchedProgressMap by WatchProgressStore.progressFractions.collectAsStateWithLifecycle()
     val localPlaylists by LocalPlaylistStore.playlists.collectAsStateWithLifecycle()
-    val offlineDownloadsState by OfflineDownloadManager.state.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
     val authState by YouTubeAuthManager.state.collectAsStateWithLifecycle()
     val handleOpenInBrowser: (String) -> Unit = { url ->
@@ -363,8 +353,6 @@ fun VideosHubScreen(
     var watchLaterSubTab by remember { mutableStateOf(WatchLaterSubTab.WATCH_LATER) }
     var selectedLocalPlaylistId by remember { mutableStateOf<String?>(null) }
     var saveToPlaylistTarget by remember { mutableStateOf<Pair<VideoFeedItem, Boolean>?>(null) }
-    var downloadPickerTarget by remember { mutableStateOf<VideoFeedItem?>(null) }
-    var activeOfflinePlaybackItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
 
@@ -532,7 +520,6 @@ fun VideosHubScreen(
     LaunchedEffect(Unit) {
         WatchProgressStore.initialize(context)
         LocalPlaylistStore.initialize(context)
-        OfflineDownloadManager.initialize(context)
         MusicTasteStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
@@ -1910,15 +1897,9 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (activeOfflinePlaybackItem != null || downloadPickerTarget != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
-            activeOfflinePlaybackItem != null -> {
-                activeOfflinePlaybackItem = null
-            }
-            downloadPickerTarget != null -> {
-                downloadPickerTarget = null
-            }
             updateUiState.isPopupVisible -> {
                 UpdateChecker.closeUpdatePopup()
             }
@@ -2086,9 +2067,6 @@ fun VideosHubScreen(
                     val isShowingMyPlaylists = selectedCategory == VideoFeedCategory.WATCH_LATER &&
                         activeSearchQuery.isEmpty() &&
                         watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS
-                    val isShowingOfflineDownloads = selectedCategory == VideoFeedCategory.WATCH_LATER &&
-                        activeSearchQuery.isEmpty() &&
-                        watchLaterSubTab == WatchLaterSubTab.OFFLINE
                     val isShowingGuestWatchLaterNotice = selectedCategory == VideoFeedCategory.WATCH_LATER &&
                         activeSearchQuery.isEmpty() &&
                         watchLaterSubTab == WatchLaterSubTab.WATCH_LATER &&
@@ -2130,30 +2108,6 @@ fun VideosHubScreen(
                                 playLocalPlaylist(playlist = playlist, startIndex = startIdx, shuffle = shuffle)
                             },
                             onEnqueuePlayNext = { nextVideo -> enqueuePlayNext(nextVideo) },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(top = headerHeightDp)
-                        )
-                    } else if (isShowingOfflineDownloads) {
-                        OfflineDownloadsSectionView(
-                            state = offlineDownloadsState,
-                            gridColumns = gridColumns,
-                            bottomPaddingDp = if (activeWatchItem != null && !isWatchSheetExpanded) 96 else 24,
-                            onPlayOffline = { offlineItem ->
-                                if (NativeYouTubePlayerEngine.state.value.isPlaying) {
-                                    NativeYouTubePlayerEngine.togglePlayPause()
-                                }
-                                activeOfflinePlaybackItem = offlineItem
-                            },
-                            onDeleteOffline = { vid ->
-                                if (OfflineDownloadManager.deleteDownloadedVideo(vid)) {
-                                    onShowStatusNotice("Deleted offline video")
-                                }
-                            },
-                            onCancelDownload = { vid ->
-                                OfflineDownloadManager.cancelDownload(vid)
-                                onShowStatusNotice("Download canceled")
-                            },
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(top = headerHeightDp)
@@ -2703,16 +2657,15 @@ fun VideosHubScreen(
                         }
                     }
 
-                    // 2c. Clean 3-pill segmented header at the top of the Watch Later / Library tab (`Watch Later` | `My Playlists` | `Offline`)
+                    // 2c. Clean 2-pill segmented header at the top of the Watch Later tab (`Watch Later` | `My Playlists`)
                     if (selectedCategory == VideoFeedCategory.WATCH_LATER && activeSearchQuery.isEmpty()) {
                         WatchLaterSegmentedHeader(
                             selectedTab = watchLaterSubTab,
                             playlistsCount = localPlaylists.size,
-                            offlineDownloadsCount = offlineDownloadsState.savedVideos.size + offlineDownloadsState.activeDownloads.size,
                             onSelectTab = { nextTab ->
                                 resetHeaderToVisible()
                                 watchLaterSubTab = nextTab
-                                if (nextTab != WatchLaterSubTab.MY_PLAYLISTS) {
+                                if (nextTab == WatchLaterSubTab.WATCH_LATER) {
                                     selectedLocalPlaylistId = null
                                 }
                             }
@@ -2838,15 +2791,6 @@ fun VideosHubScreen(
                 },
                 onSaveToPlaylist = { targetVideo ->
                     saveToPlaylistTarget = targetVideo to isMusicSession
-                },
-                savedOfflineItem = offlineDownloadsState.savedVideos.firstOrNull { it.videoId == currentVideo.videoId },
-                activeOfflineDownload = offlineDownloadsState.activeDownloads[currentVideo.videoId],
-                onRequestDownload = { targetVideo ->
-                    if (targetVideo.isLive || targetVideo.durationText.equals("LIVE", ignoreCase = true)) {
-                        onShowStatusNotice("Live streams cannot be downloaded offline")
-                    } else {
-                        downloadPickerTarget = targetVideo
-                    }
                 },
                 isLoadingRelated = isLoadingRelated,
                 authState = authState,
@@ -3019,80 +2963,6 @@ fun VideosHubScreen(
                         }
                     },
                     onDismiss = { saveToPlaylistTarget = null }
-                )
-            }
-        }
-
-        // 4a-ii. In-Tree Offline Download Quality Picker Overlay (720p HD vs 360p Data Saver)
-        AnimatedVisibility(
-            visible = !isPipFullBleed && downloadPickerTarget != null,
-            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
-                scaleIn(
-                    initialScale = 0.94f,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                ),
-            exit = fadeOut(tween(140)) +
-                scaleOut(
-                    targetScale = 0.95f,
-                    animationSpec = tween(140)
-                ),
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(51f)
-        ) {
-            downloadPickerTarget?.let { targetVideo ->
-                OfflineDownloadQualityPickerOverlay(
-                    video = targetVideo,
-                    savedItem = offlineDownloadsState.savedVideos.firstOrNull { it.videoId == targetVideo.videoId },
-                    activeDownload = offlineDownloadsState.activeDownloads[targetVideo.videoId],
-                    lastError = offlineDownloadsState.lastErrorByVideo[targetVideo.videoId],
-                    onSelectQuality = { chosenQuality ->
-                        onShowStatusNotice("Downloading ${chosenQuality.label}…")
-                        OfflineDownloadManager.startDownload(
-                            context = context,
-                            video = targetVideo,
-                            quality = chosenQuality,
-                            onCompleted = { _, message ->
-                                onShowStatusNotice(message)
-                            }
-                        )
-                    },
-                    onCancelDownload = {
-                        OfflineDownloadManager.cancelDownload(targetVideo.videoId)
-                        onShowStatusNotice("Download canceled")
-                    },
-                    onPlayOffline = { offlineItem ->
-                        if (NativeYouTubePlayerEngine.state.value.isPlaying) {
-                            NativeYouTubePlayerEngine.togglePlayPause()
-                        }
-                        activeOfflinePlaybackItem = offlineItem
-                    },
-                    onDeleteOffline = { vid ->
-                        if (OfflineDownloadManager.deleteDownloadedVideo(vid)) {
-                            onShowStatusNotice("Deleted offline video")
-                        }
-                    },
-                    onDismiss = { downloadPickerTarget = null }
-                )
-            }
-        }
-
-        // 4a-iii. In-Tree Offline Local MP4 Player Overlay (zero internet, isolated from BravoNativeYouTubePlayer)
-        AnimatedVisibility(
-            visible = !isPipFullBleed && activeOfflinePlaybackItem != null,
-            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(140)),
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(60f)
-        ) {
-            activeOfflinePlaybackItem?.let { offlineItem ->
-                OfflineLocalVideoPlayerOverlay(
-                    item = offlineItem,
-                    onClose = { activeOfflinePlaybackItem = null }
                 )
             }
         }
@@ -4406,9 +4276,6 @@ private fun NativeVideoWatchOverlay(
     onClearPlayNextQueue: () -> Unit,
     isSavedInLocalPlaylist: Boolean,
     onSaveToPlaylist: (VideoFeedItem) -> Unit,
-    savedOfflineItem: OfflineVideoItem?,
-    activeOfflineDownload: ActiveOfflineDownload?,
-    onRequestDownload: (VideoFeedItem) -> Unit,
     isLoadingRelated: Boolean,
     authState: YouTubeAuthState,
     commentsState: VideoCommentsUiState,
@@ -4953,31 +4820,6 @@ private fun NativeVideoWatchOverlay(
                         active = isSavedInLocalPlaylist,
                         testTag = "watch_save_to_playlist_pill",
                         onClick = { onSaveToPlaylist(item) }
-                    )
-
-                    // 3c. Offline Download Pill (720p HD / 360p Data Saver)
-                    val downloadPillLabel = when {
-                        activeOfflineDownload != null -> {
-                            val pct = (activeOfflineDownload.progress * 100f).roundToInt().coerceIn(0, 100)
-                            when (activeOfflineDownload.phase) {
-                                OfflineDownloadPhase.RESOLVING -> "Preparing…"
-                                OfflineDownloadPhase.MUXING -> "Merging $pct%"
-                                OfflineDownloadPhase.DOWNLOADING -> "Saving $pct%"
-                            }
-                        }
-                        savedOfflineItem != null -> "Downloaded · ${savedOfflineItem.quality.badge}"
-                        else -> "Download"
-                    }
-                    WatchActionPill(
-                        icon = if (savedOfflineItem != null && activeOfflineDownload == null) {
-                            Icons.Rounded.DownloadDone
-                        } else {
-                            Icons.Rounded.Download
-                        },
-                        label = downloadPillLabel,
-                        active = activeOfflineDownload != null || savedOfflineItem != null,
-                        testTag = "watch_download_action_pill",
-                        onClick = { onRequestDownload(item) }
                     )
 
                     // 4. Share Pill
