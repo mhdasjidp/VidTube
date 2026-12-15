@@ -1,9 +1,10 @@
 {
-  "versionCode": 220,
-  "versionName": "1.0.220",
-  "publishedAt": "2026-12-14T12:27:14Z",
+  "versionCode": 222,
+  "versionName": "1.0.222",
+  "publishedAt": "2026-12-15T01:50:45Z",
   "changelog": [
-    "Added a Playlists tab alongside Videos and Live on Channel pages with infinite scroll pagination and empty-state handling.",
-    "Added an in-tree Channel Playlist view showing all playlist videos with Play All, Shuffle, and seamless queue playback in VidTube's player."
+    "Enabled interactive liking and unliking on top-level comments and replies via YouTube session auth with optimistic UI updates and Guest sign-in prompt.",
+    "Fixed pull-to-refresh reliability across Home, Music, Subscriptions, Channel, and Playlist feeds with guaranteed state cleanup and fresh network reloads.",
+    "Removed the redundant top-right refresh button from app headers for a cleaner toolbar layout."
   ]
 }

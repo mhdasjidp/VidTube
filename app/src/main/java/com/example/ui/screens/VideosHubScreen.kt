@@ -407,6 +407,9 @@ fun VideosHubScreen(
     var autoFocusCommentComposer by remember { mutableStateOf(false) }
     var commentsJob by remember { mutableStateOf<Job?>(null) }
     var commentsPaginationJob by remember { mutableStateOf<Job?>(null) }
+    var feedLoadJob by remember { mutableStateOf<Job?>(null) }
+    var feedPaginationJob by remember { mutableStateOf<Job?>(null) }
+    var activeFeedRequestId by remember { mutableStateOf(0L) }
 
     // Subscribed Channels bar & filter state inside the Subscriptions tab
     var subscribedChannels by remember { mutableStateOf<List<SubscribedChannel>>(emptyList()) }
@@ -824,6 +827,11 @@ fun VideosHubScreen(
     ) {
         val moodKey = musicMood?.params.orEmpty()
         val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey"
+        feedLoadJob?.cancel()
+        feedPaginationJob?.cancel()
+        activeFeedRequestId += 1L
+        val requestId = activeFeedRequestId
+
         if (category == VideoFeedCategory.WATCH_LATER && query.isBlank() && !authState.isSignedIn) {
             loadedFeedKey = targetFeedKey
             feedItems = emptyList()
@@ -834,32 +842,44 @@ fun VideosHubScreen(
             feedError = null
             return
         }
+
         val isSwitchingFeed = targetFeedKey != loadedFeedKey
-        coroutineScope.launch {
-            if (isSwitchingFeed) {
-                feedItems = emptyList()
-                continuationToken = null
-                isLoadingMore = false
-                isLoadingInitial = true
-                isPullRefreshing = false
-            } else if (feedItems.isEmpty()) {
-                isLoadingInitial = true
-                isPullRefreshing = false
-            } else if (isPullToRefresh || forceRefresh) {
-                isPullRefreshing = true
-            }
-            feedError = null
+        val shouldBypassCache = forceRefresh || isPullToRefresh
+        // Always clear stale continuation tokens before reloading page 1 so infinite scroll never mixes pages
+        continuationToken = null
+        isLoadingMore = false
+        feedError = null
+
+        if (isSwitchingFeed) {
+            feedItems = emptyList()
+            isLoadingInitial = true
+            isPullRefreshing = false
+        } else if (isPullToRefresh) {
+            // Set synchronously on the onRefresh frame so PullToRefreshBox stays reliably engaged
+            isPullRefreshing = true
+            isLoadingInitial = false
+        } else if (feedItems.isEmpty()) {
+            isLoadingInitial = true
+            isPullRefreshing = false
+        } else if (forceRefresh) {
+            isPullRefreshing = true
+        }
+
+        feedLoadJob = coroutineScope.launch {
             try {
-                if (forceRefresh && authState.isSignedIn && category == VideoFeedCategory.SUBSCRIPTIONS) {
+                if (shouldBypassCache && authState.isSignedIn && category == VideoFeedCategory.SUBSCRIPTIONS) {
                     launch {
                         isLoadingSubscribedChannels = true
-                        YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
-                            .onSuccess { channels ->
-                                subscribedChannels = withContext(Dispatchers.Default) {
-                                    channels.distinctBy { it.channelId }
+                        try {
+                            YouTubeFeedRepository.fetchSubscribedChannels(forceRefresh = true)
+                                .onSuccess { channels ->
+                                    subscribedChannels = withContext(Dispatchers.Default) {
+                                        channels.distinctBy { it.channelId }
+                                    }
                                 }
-                            }
-                        isLoadingSubscribedChannels = false
+                        } finally {
+                            isLoadingSubscribedChannels = false
+                        }
                     }
                 }
                 if (category == VideoFeedCategory.MUSIC && query.isBlank()) {
@@ -871,25 +891,27 @@ fun VideosHubScreen(
                         YouTubeFeedRepository.fetchFallbackMoodMusicSongs(
                             moodKey = moodSearchQuery,
                             continuation = null,
-                            forceRefresh = forceRefresh || isPullToRefresh
+                            forceRefresh = shouldBypassCache
                         )
                     } else {
                         YouTubeFeedRepository.fetchMusicSongs(
                             continuation = null,
                             moodParams = moodKey.takeIf { it.isNotBlank() },
-                            forceRefresh = forceRefresh || isPullToRefresh,
+                            forceRefresh = shouldBypassCache,
                             sessionSeedVideoIds = sessionSeeds
                         ).map { songsPage ->
-                            if (songsPage.moodChips.isNotEmpty()) {
-                                val normalizedMoodChips = withContext(Dispatchers.Default) {
-                                    val dynamic = songsPage.moodChips
-                                        .filterNot { it.label.equals("All", ignoreCase = true) }
-                                        .distinctBy { it.params }
-                                    listOf(MusicMoodChip(label = "All", params = "")) + dynamic
+                            if (requestId == activeFeedRequestId) {
+                                if (songsPage.moodChips.isNotEmpty()) {
+                                    val normalizedMoodChips = withContext(Dispatchers.Default) {
+                                        val dynamic = songsPage.moodChips
+                                            .filterNot { it.label.equals("All", ignoreCase = true) }
+                                            .distinctBy { it.params }
+                                        listOf(MusicMoodChip(label = "All", params = "")) + dynamic
+                                    }
+                                    musicMoodChips = normalizedMoodChips
+                                } else if (musicMoodChips.isEmpty()) {
+                                    musicMoodChips = FALLBACK_MUSIC_MOOD_CHIPS
                                 }
-                                musicMoodChips = normalizedMoodChips
-                            } else if (musicMoodChips.isEmpty()) {
-                                musicMoodChips = FALLBACK_MUSIC_MOOD_CHIPS
                             }
                             VideoFeedPage(
                                 items = songsPage.items,
@@ -897,10 +919,12 @@ fun VideosHubScreen(
                             )
                         }
                     }
+                    if (requestId != activeFeedRequestId) return@launch
                     musicResult.onSuccess { page ->
                         val dedupedItems = withContext(Dispatchers.Default) {
                             page.items.distinctBy { it.videoId }
                         }
+                        if (requestId != activeFeedRequestId) return@onSuccess
                         loadedFeedKey = targetFeedKey
                         feedItems = dedupedItems
                         continuationToken = page.continuationToken
@@ -917,8 +941,11 @@ fun VideosHubScreen(
                             )
                         }
                     }.onFailure {
+                        if (requestId != activeFeedRequestId) return@onFailure
                         if (feedItems.isEmpty()) {
                             feedError = "Unable to load songs. Check your connection and try again."
+                        } else if (isPullToRefresh) {
+                            onShowStatusNotice("Could not refresh music. Check your connection.")
                         }
                     }
                     return@launch
@@ -928,20 +955,22 @@ fun VideosHubScreen(
                         channelId = channelFilter.channelId,
                         videosParams = channelFilter.videosParams,
                         continuationToken = null,
-                        forceRefresh = forceRefresh || isPullToRefresh
+                        forceRefresh = shouldBypassCache
                     )
                 } else {
                     YouTubeFeedRepository.fetchFeed(
                         category = category,
                         searchQuery = query,
                         continuationToken = null,
-                        forceRefresh = forceRefresh || isPullToRefresh
+                        forceRefresh = shouldBypassCache
                     )
                 }
+                if (requestId != activeFeedRequestId) return@launch
                 result.onSuccess { page ->
                     val dedupedItems = withContext(Dispatchers.Default) {
                         page.items.distinctBy { it.videoId }
                     }
+                    if (requestId != activeFeedRequestId) return@onSuccess
                     loadedFeedKey = targetFeedKey
                     feedItems = dedupedItems
                     continuationToken = page.continuationToken
@@ -956,20 +985,25 @@ fun VideosHubScreen(
                         }
                     }
                 }.onFailure {
+                    if (requestId != activeFeedRequestId) return@onFailure
                     if (feedItems.isEmpty()) {
                         feedError = "Unable to load videos. Check your connection and try again."
+                    } else if (isPullToRefresh) {
+                        onShowStatusNotice("Could not refresh feed. Check your connection.")
                     }
                 }
             } finally {
-                isLoadingInitial = false
-                isPullRefreshing = false
+                if (requestId == activeFeedRequestId) {
+                    isLoadingInitial = false
+                    isPullRefreshing = false
+                }
             }
         }
     }
 
     fun loadMorePage() {
         val token = continuationToken
-        if (isLoadingInitial || isLoadingMore || token.isNullOrBlank()) return
+        if (isLoadingInitial || isLoadingMore || isPullRefreshing || token.isNullOrBlank()) return
         val channelFilter = if (selectedCategory == VideoFeedCategory.SUBSCRIPTIONS && activeSearchQuery.isBlank()) {
             selectedSubscribedChannel
         } else {
@@ -981,78 +1015,87 @@ fun VideosHubScreen(
             null
         }
         val expectedFeedKey = loadedFeedKey
-        coroutineScope.launch {
-            isLoadingMore = true
-            val result = when {
-                selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank() -> {
-                    val moodParams = musicMood?.params.orEmpty()
-                    val sessionSeeds = (sessionHistoryStack.map { it.videoId } + playedVideoIdsInSession.toList())
-                        .distinct()
-                    if (moodParams.startsWith("fallback:")) {
-                        val moodSearchQuery = moodParams.removePrefix("fallback:").trim()
-                        YouTubeFeedRepository.fetchFallbackMoodMusicSongs(
-                            moodKey = moodSearchQuery,
-                            continuation = token,
+        val requestId = activeFeedRequestId
+        feedPaginationJob?.cancel()
+        isLoadingMore = true
+        feedPaginationJob = coroutineScope.launch {
+            try {
+                val result = when {
+                    selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isBlank() -> {
+                        val moodParams = musicMood?.params.orEmpty()
+                        val sessionSeeds = (sessionHistoryStack.map { it.videoId } + playedVideoIdsInSession.toList())
+                            .distinct()
+                        if (moodParams.startsWith("fallback:")) {
+                            val moodSearchQuery = moodParams.removePrefix("fallback:").trim()
+                            YouTubeFeedRepository.fetchFallbackMoodMusicSongs(
+                                moodKey = moodSearchQuery,
+                                continuation = token,
+                                forceRefresh = false
+                            )
+                        } else {
+                            YouTubeFeedRepository.fetchMusicSongs(
+                                continuation = token,
+                                moodParams = moodParams.takeIf { it.isNotBlank() },
+                                forceRefresh = false,
+                                sessionSeedVideoIds = sessionSeeds
+                            ).map { songsPage ->
+                                VideoFeedPage(
+                                    items = songsPage.items,
+                                    continuationToken = songsPage.continuationToken
+                                )
+                            }
+                        }
+                    }
+
+                    channelFilter != null -> {
+                        YouTubeFeedRepository.fetchChannelVideos(
+                            channelId = channelFilter.channelId,
+                            videosParams = channelFilter.videosParams,
+                            continuationToken = token,
                             forceRefresh = false
                         )
-                    } else {
-                        YouTubeFeedRepository.fetchMusicSongs(
-                            continuation = token,
-                            moodParams = moodParams.takeIf { it.isNotBlank() },
-                            forceRefresh = false,
-                            sessionSeedVideoIds = sessionSeeds
-                        ).map { songsPage ->
-                            VideoFeedPage(
-                                items = songsPage.items,
-                                continuationToken = songsPage.continuationToken
+                    }
+
+                    else -> {
+                        YouTubeFeedRepository.fetchFeed(
+                            category = selectedCategory,
+                            searchQuery = activeSearchQuery,
+                            continuationToken = token,
+                            forceRefresh = false
+                        )
+                    }
+                }
+                if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@launch
+                result.onSuccess { page ->
+                    if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@onSuccess
+                    if (page.items.isNotEmpty()) {
+                        val currentSnapshot = feedItems
+                        val mergedItems = withContext(Dispatchers.Default) {
+                            val existingIds = HashSet<String>(currentSnapshot.size + page.items.size)
+                            currentSnapshot.forEach { existingIds.add(it.videoId) }
+                            val appended = page.items.filter { existingIds.add(it.videoId) }
+                            if (appended.isEmpty()) currentSnapshot else currentSnapshot + appended
+                        }
+                        if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@onSuccess
+                        feedItems = mergedItems
+                        if (relatedVideos.isEmpty() && !isMusicSession) {
+                            NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
+                        }
+                        if (selectedCategory == VideoFeedCategory.MUSIC) {
+                            launchMusicFeedAvatarResolution(
+                                expectedFeedKey = expectedFeedKey,
+                                itemsToResolve = page.items,
+                                cancelPrevious = false
                             )
                         }
                     }
+                    continuationToken = page.continuationToken
                 }
-
-                channelFilter != null -> {
-                    YouTubeFeedRepository.fetchChannelVideos(
-                        channelId = channelFilter.channelId,
-                        videosParams = channelFilter.videosParams,
-                        continuationToken = token,
-                        forceRefresh = false
-                    )
-                }
-
-                else -> {
-                    YouTubeFeedRepository.fetchFeed(
-                        category = selectedCategory,
-                        searchQuery = activeSearchQuery,
-                        continuationToken = token,
-                        forceRefresh = false
-                    )
+            } finally {
+                if (requestId == activeFeedRequestId) {
+                    isLoadingMore = false
                 }
             }
-            result.onSuccess { page ->
-                if (loadedFeedKey != expectedFeedKey) return@onSuccess
-                if (page.items.isNotEmpty()) {
-                    val currentSnapshot = feedItems
-                    val mergedItems = withContext(Dispatchers.Default) {
-                        val existingIds = HashSet<String>(currentSnapshot.size + page.items.size)
-                        currentSnapshot.forEach { existingIds.add(it.videoId) }
-                        val appended = page.items.filter { existingIds.add(it.videoId) }
-                        if (appended.isEmpty()) currentSnapshot else currentSnapshot + appended
-                    }
-                    feedItems = mergedItems
-                    if (relatedVideos.isEmpty() && !isMusicSession) {
-                        NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
-                    }
-                    if (selectedCategory == VideoFeedCategory.MUSIC) {
-                        launchMusicFeedAvatarResolution(
-                            expectedFeedKey = expectedFeedKey,
-                            itemsToResolve = page.items,
-                            cancelPrevious = false
-                        )
-                    }
-                }
-                continuationToken = page.continuationToken
-            }
-            isLoadingMore = false
         }
     }
 
@@ -1316,6 +1359,101 @@ fun VideosHubScreen(
                     isPostingComment = false,
                     postErrorMessage = err.message ?: "Unable to post reply right now."
                 )
+            }
+        }
+    }
+
+    fun handleToggleCommentLike(
+        comment: YouTubeCommentItem,
+        parentCommentId: String?
+    ) {
+        if (!authState.isSignedIn) {
+            onShowStatusNotice("Sign in via the in-app browser to like comments")
+            return
+        }
+        val currentState = commentsUiState
+        val targetVideoId = currentState.videoId
+        if (comment.commentId in currentState.inFlightCommentLikeIds) return
+
+        val nextLiked = !comment.isLiked
+        val actionToken = if (nextLiked) comment.likeActionToken else comment.unlikeActionToken
+        if (actionToken.isNullOrBlank()) {
+            onShowStatusNotice("Unable to like this comment right now")
+            return
+        }
+
+        val optimisticCountText = YouTubeFeedRepository.computeOptimisticCommentLikeCount(
+            comment = comment,
+            nextLiked = nextLiked
+        )
+
+        fun patchCommentLikeState(
+            state: VideoCommentsUiState,
+            liked: Boolean,
+            countText: String,
+            inFlight: Boolean
+        ): VideoCommentsUiState {
+            val nextInFlight = if (inFlight) {
+                state.inFlightCommentLikeIds + comment.commentId
+            } else {
+                state.inFlightCommentLikeIds - comment.commentId
+            }
+            return if (parentCommentId == null) {
+                state.copy(
+                    comments = state.comments.map { item ->
+                        if (item.commentId == comment.commentId) {
+                            item.copy(isLiked = liked, likeCountText = countText)
+                        } else {
+                            item
+                        }
+                    },
+                    inFlightCommentLikeIds = nextInFlight
+                )
+            } else {
+                val existingThread = state.repliesByCommentId[parentCommentId]
+                val updatedRepliesMap = if (existingThread != null) {
+                    val updatedThread = existingThread.copy(
+                        replies = existingThread.replies.map { reply ->
+                            if (reply.commentId == comment.commentId) {
+                                reply.copy(isLiked = liked, likeCountText = countText)
+                            } else {
+                                reply
+                            }
+                        }
+                    )
+                    state.repliesByCommentId + (parentCommentId to updatedThread)
+                } else {
+                    state.repliesByCommentId
+                }
+                state.copy(
+                    repliesByCommentId = updatedRepliesMap,
+                    inFlightCommentLikeIds = nextInFlight
+                )
+            }
+        }
+
+        commentsUiState = patchCommentLikeState(
+            state = currentState,
+            liked = nextLiked,
+            countText = optimisticCountText,
+            inFlight = true
+        )
+
+        coroutineScope.launch {
+            val result = YouTubeFeedRepository.setCommentLikeStatus(actionToken)
+            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            result.onSuccess {
+                commentsUiState = commentsUiState.copy(
+                    inFlightCommentLikeIds = commentsUiState.inFlightCommentLikeIds - comment.commentId
+                )
+            }.onFailure { err ->
+                commentsUiState = patchCommentLikeState(
+                    state = commentsUiState,
+                    liked = comment.isLiked,
+                    countText = comment.likeCountText,
+                    inFlight = false
+                )
+                onShowStatusNotice(err.message ?: "Could not update comment like")
             }
         }
     }
@@ -1818,9 +1956,6 @@ fun VideosHubScreen(
                         activeSearchQuery = ""
                     }
                 },
-                onRefresh = {
-                    loadFeed(forceRefresh = true)
-                },
                 onBackToBrowser = onBackToBrowser,
                 isStandaloneVideosApp = isStandaloneVideosApp,
                 isDarkTheme = isDarkTheme,
@@ -2103,6 +2238,7 @@ fun VideosHubScreen(
                         else -> {
                             val currentIsLoadingInitial by rememberUpdatedState(isLoadingInitial)
                             val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
+                            val currentIsPullRefreshing by rememberUpdatedState(isPullRefreshing)
                             val currentContinuationToken by rememberUpdatedState(continuationToken)
                             val currentLoadMorePage by rememberUpdatedState(::loadMorePage)
 
@@ -2129,6 +2265,7 @@ fun VideosHubScreen(
                                                 if (nearEnd &&
                                                     !currentIsLoadingInitial &&
                                                     !currentIsLoadingMore &&
+                                                    !currentIsPullRefreshing &&
                                                     !currentContinuationToken.isNullOrBlank()
                                                 ) {
                                                     currentLoadMorePage()
@@ -2245,6 +2382,7 @@ fun VideosHubScreen(
                                                 if (nearEnd &&
                                                     !currentIsLoadingInitial &&
                                                     !currentIsLoadingMore &&
+                                                    !currentIsPullRefreshing &&
                                                     !currentContinuationToken.isNullOrBlank()
                                                 ) {
                                                     currentLoadMorePage()
@@ -2521,6 +2659,9 @@ fun VideosHubScreen(
                 },
                 onSubmitCommentReply = { parentComment, replyText ->
                     handleSubmitCommentReply(parentComment, replyText)
+                },
+                onToggleCommentLike = { targetComment, parentCommentId ->
+                    handleToggleCommentLike(targetComment, parentCommentId)
                 },
                 onClearCommentPostNotice = {
                     if (commentsUiState.postErrorMessage != null || commentsUiState.postSuccessMessage != null) {
@@ -2958,7 +3099,6 @@ private fun VideosHubTopBar(
     onSearchInputChanged: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onClearSearch: () -> Unit,
-    onRefresh: () -> Unit,
     onBackToBrowser: () -> Unit,
     isStandaloneVideosApp: Boolean = false,
     isDarkTheme: Boolean = true,
@@ -3166,25 +3306,6 @@ private fun VideosHubTopBar(
                     )
                 }
             }
-
-            // Refresh Feed Action Button (34.dp circular button with 8.dp separation)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(colorScheme.surfaceContainerHigh)
-                    .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                    .clickable(onClick = onRefresh)
-                    .testTag("videos_refresh_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Refresh VidTube feed",
-                    tint = colorScheme.onSurface,
-                    modifier = Modifier.size(17.dp)
-                )
-            }
         }
     }
 
@@ -3272,26 +3393,6 @@ private fun VideosHubTopBar(
                     modifier = Modifier.weight(1f)
                 ) {
                     SearchFieldPill(modifier = Modifier.fillMaxWidth())
-                }
-
-                if (!isStandaloneVideosApp) {
-                    // Refresh Feed Action Button (Browser flavor row placement)
-                    IconButton(
-                        onClick = onRefresh,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(colorScheme.surfaceContainerHigh)
-                            .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                            .testTag("videos_refresh_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh videos feed",
-                            tint = colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
             }
         }
@@ -3986,6 +4087,7 @@ private fun NativeVideoWatchOverlay(
     onSubmitNewComment: (String) -> Unit,
     onSelectCommentReplyTarget: (YouTubeCommentItem?) -> Unit,
     onSubmitCommentReply: (YouTubeCommentItem, String) -> Unit,
+    onToggleCommentLike: (YouTubeCommentItem, String?) -> Unit,
     onClearCommentPostNotice: () -> Unit,
     onMinimizeToMiniPlayer: () -> Unit,
     onExpandFromMiniPlayer: () -> Unit,
@@ -4684,6 +4786,7 @@ private fun NativeVideoWatchOverlay(
                                 onSelectReplyTarget = onSelectCommentReplyTarget,
                                 onSubmitReply = onSubmitCommentReply,
                                 onClearPostNotice = onClearCommentPostNotice,
+                                onToggleCommentLike = onToggleCommentLike,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -5032,6 +5135,7 @@ private fun NativeVideoWatchOverlay(
                                 onSelectReplyTarget = onSelectCommentReplyTarget,
                                 onSubmitReply = onSubmitCommentReply,
                                 onClearPostNotice = onClearCommentPostNotice,
+                                onToggleCommentLike = onToggleCommentLike,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }

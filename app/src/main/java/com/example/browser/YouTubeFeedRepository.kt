@@ -201,7 +201,12 @@ data class YouTubeCommentItem(
     val repliesContinuationToken: String? = null,
     val createReplyParams: String? = null,
     val isPinned: Boolean = false,
-    val hasCreatorHeart: Boolean = false
+    val hasCreatorHeart: Boolean = false,
+    val isLiked: Boolean = false,
+    val likeCountLikedText: String = "",
+    val likeCountNotLikedText: String = "",
+    val likeActionToken: String? = null,
+    val unlikeActionToken: String? = null
 )
 
 typealias CommentItem = YouTubeCommentItem
@@ -249,6 +254,8 @@ object YouTubeFeedRepository {
         "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false"
     private const val CREATE_COMMENT_REPLY_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/comment/create_comment_reply?prettyPrint=false"
+    private const val PERFORM_COMMENT_ACTION_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/comment/perform_comment_action?prettyPrint=false"
 
     private const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
 
@@ -590,6 +597,63 @@ object YouTubeFeedRepository {
         }
     }
 
+    /**
+     * Likes or unlikes a top-level comment or reply via `youtubei/v1/comment/perform_comment_action`
+     * using the signed-in user's session cookies and `SAPISIDHASH` authorization header.
+     */
+    suspend fun setCommentLikeStatus(
+        actionToken: String?
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val cleanToken = actionToken?.trim().orEmpty()
+            require(cleanToken.isNotEmpty()) { "Unable to update like on this comment right now." }
+            val payload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("actions", JSONArray().put(cleanToken))
+            }
+            val responseRoot = postAuthenticatedInnerTubeWrite(PERFORM_COMMENT_ACTION_ENDPOINT, payload).getOrThrow()
+            val actionResults = responseRoot.optJSONArray("actionResults")
+            if (actionResults != null && actionResults.length() > 0) {
+                val firstStatus = actionResults.optJSONObject(0)?.optString("status").orEmpty()
+                if (firstStatus.contains("FAILED", ignoreCase = true) ||
+                    firstStatus.contains("ERROR", ignoreCase = true)
+                ) {
+                    throw IllegalStateException("Could not update comment like.")
+                }
+            }
+            Unit
+        }
+    }
+
+    /**
+     * Computes the optimistic like-count label for a comment or reply when toggling like state.
+     * Prefers YouTube's pre-formatted `likeCountLiked` / `likeCountNotliked` labels when available.
+     */
+    fun computeOptimisticCommentLikeCount(
+        comment: YouTubeCommentItem,
+        nextLiked: Boolean
+    ): String {
+        if (nextLiked && comment.likeCountLikedText.isNotBlank()) {
+            return comment.likeCountLikedText
+        }
+        if (!nextLiked) {
+            if (comment.likeCountNotLikedText.isNotBlank()) {
+                return comment.likeCountNotLikedText
+            }
+            // If YouTube explicitly gave us liked="1" and notLiked="", unliking returns to empty (0)
+            if (comment.likeCountLikedText == "1" && comment.likeCountNotLikedText.isEmpty()) {
+                return ""
+            }
+        }
+        val currentNumeric = parseCompactCountLong(comment.likeCountText)
+        val nextNumeric = if (nextLiked) {
+            currentNumeric + 1L
+        } else {
+            (currentNumeric - 1L).coerceAtLeast(0L)
+        }
+        return if (nextNumeric <= 0L) "" else formatCompactLikeCount(nextNumeric)
+    }
+
     private fun fetchFreshCreateCommentParams(videoId: String): String? {
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return null
@@ -756,7 +820,9 @@ object YouTubeFeedRepository {
             require(cleanChannelId.isNotEmpty()) { "Invalid channel ID" }
             val cacheKey = "channel:$cleanChannelId"
 
-            if (!forceRefresh && continuationToken.isNullOrBlank()) {
+            if (forceRefresh && continuationToken.isNullOrBlank()) {
+                channelVideosCache.remove(cacheKey)
+            } else if (!forceRefresh && continuationToken.isNullOrBlank()) {
                 channelVideosCache[cacheKey]?.let { cached ->
                     if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                         cached.page.items.isNotEmpty()
@@ -983,7 +1049,9 @@ object YouTubeFeedRepository {
                 "$authPrefix:cat:${effectiveCategory.name}"
             }
 
-            if (!forceRefresh && continuationToken == null) {
+            if (forceRefresh && continuationToken == null) {
+                feedCache.remove(cacheKey)
+            } else if (!forceRefresh && continuationToken == null) {
                 feedCache[cacheKey]?.let { cached ->
                     if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                         cached.page.items.isNotEmpty()
@@ -1623,10 +1691,14 @@ object YouTubeFeedRepository {
         fallbackTopToken: String? = null,
         fallbackNewestToken: String? = null
     ): VideoCommentsPage {
-        // 1. Index all modern `commentEntityPayload` and `engagementToolbarStateEntityPayload` mutations
+        // 1. Index all modern `commentEntityPayload`, `engagementToolbarStateEntityPayload`, and
+        // `engagementToolbarSurfaceEntityPayload` mutations
         val entityByKey = LinkedHashMap<String, JSONObject>()
         val entityByCommentId = LinkedHashMap<String, JSONObject>()
         val heartedStateKeys = HashSet<String>()
+        val likedStateKeys = HashSet<String>()
+        val likeActionTokenByEntityKey = LinkedHashMap<String, String>()
+        val unlikeActionTokenByEntityKey = LinkedHashMap<String, String>()
         val replyParamsByEntityKey = LinkedHashMap<String, String>()
 
         val mutations = root.optJSONObject("frameworkUpdates")
@@ -1640,17 +1712,37 @@ object YouTubeFeedRepository {
                 val payload = mutation.optJSONObject("payload") ?: continue
 
                 payload.optJSONObject("engagementToolbarStateEntityPayload")?.let { toolbarState ->
+                    val stateKey = toolbarState.optString("key").trim().ifEmpty { entityKey }
                     if (toolbarState.optString("heartState")
                             .equals("TOOLBAR_HEART_STATE_HEARTED", ignoreCase = true)
                     ) {
                         if (entityKey.isNotEmpty()) heartedStateKeys.add(entityKey)
+                        if (stateKey.isNotEmpty()) heartedStateKeys.add(stateKey)
+                    }
+                    if (toolbarState.optString("likeState")
+                            .equals("TOOLBAR_LIKE_STATE_LIKED", ignoreCase = true)
+                    ) {
+                        if (entityKey.isNotEmpty()) likedStateKeys.add(entityKey)
+                        if (stateKey.isNotEmpty()) likedStateKeys.add(stateKey)
                     }
                 }
 
                 payload.optJSONObject("engagementToolbarSurfaceEntityPayload")?.let { surface ->
+                    val surfaceKey = surface.optString("key").trim().ifEmpty { entityKey }
                     val rp = findCreateReplyParams(surface)
-                    if (!rp.isNullOrBlank() && entityKey.isNotEmpty()) {
-                        replyParamsByEntityKey[entityKey] = rp
+                    if (!rp.isNullOrBlank()) {
+                        if (entityKey.isNotEmpty()) replyParamsByEntityKey[entityKey] = rp
+                        if (surfaceKey.isNotEmpty()) replyParamsByEntityKey[surfaceKey] = rp
+                    }
+                    val likeTok = extractPerformCommentActionToken(surface.optJSONObject("likeCommand"))
+                    if (!likeTok.isNullOrBlank()) {
+                        if (entityKey.isNotEmpty()) likeActionTokenByEntityKey[entityKey] = likeTok
+                        if (surfaceKey.isNotEmpty()) likeActionTokenByEntityKey[surfaceKey] = likeTok
+                    }
+                    val unlikeTok = extractPerformCommentActionToken(surface.optJSONObject("unlikeCommand"))
+                    if (!unlikeTok.isNullOrBlank()) {
+                        if (entityKey.isNotEmpty()) unlikeActionTokenByEntityKey[entityKey] = unlikeTok
+                        if (surfaceKey.isNotEmpty()) unlikeActionTokenByEntityKey[surfaceKey] = unlikeTok
                     }
                 }
 
@@ -1759,6 +1851,12 @@ object YouTubeFeedRepository {
                             ?: replyParamsByEntityKey[toolbarSurfaceKey]
                             ?: replyParamsByEntityKey[commentKey]
                             ?: replyParamsByEntityKey[commentId]
+                        val resolvedLikeToken = likeActionTokenByEntityKey[toolbarSurfaceKey]
+                            ?: likeActionTokenByEntityKey[commentKey]
+                            ?: likeActionTokenByEntityKey[commentId]
+                        val resolvedUnlikeToken = unlikeActionTokenByEntityKey[toolbarSurfaceKey]
+                            ?: unlikeActionTokenByEntityKey[commentKey]
+                            ?: unlikeActionTokenByEntityKey[commentId]
                         if (cep != null) {
                             parsedComment = buildCommentFromEntityPayload(
                                 cep = cep,
@@ -1767,6 +1865,9 @@ object YouTubeFeedRepository {
                                 overrideReplyText = repliesButtonLabel,
                                 isPinned = threadHasPin || pinnedText.isNotEmpty(),
                                 isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys),
+                                isLikedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, likedStateKeys),
+                                likeActionToken = resolvedLikeToken,
+                                unlikeActionToken = resolvedUnlikeToken,
                                 fallbackReplyParams = resolvedReplyParams
                             )
                         }
@@ -1804,6 +1905,12 @@ object YouTubeFeedRepository {
                     val resolvedReplyParams = replyParamsByEntityKey[toolbarSurfaceKey]
                         ?: replyParamsByEntityKey[commentKey]
                         ?: replyParamsByEntityKey[commentId]
+                    val resolvedLikeToken = likeActionTokenByEntityKey[toolbarSurfaceKey]
+                        ?: likeActionTokenByEntityKey[commentKey]
+                        ?: likeActionTokenByEntityKey[commentId]
+                    val resolvedUnlikeToken = unlikeActionTokenByEntityKey[toolbarSurfaceKey]
+                        ?: unlikeActionTokenByEntityKey[commentKey]
+                        ?: unlikeActionTokenByEntityKey[commentId]
                     if (cep != null) {
                         val parsedReply = buildCommentFromEntityPayload(
                             cep = cep,
@@ -1812,6 +1919,9 @@ object YouTubeFeedRepository {
                             overrideReplyText = "",
                             isPinned = pinnedText.isNotEmpty(),
                             isHeartedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, heartedStateKeys),
+                            isLikedFromState = toolbarStateKey.isNotEmpty() && toolbarStateKeysMatch(toolbarStateKey, likedStateKeys),
+                            likeActionToken = resolvedLikeToken,
+                            unlikeActionToken = resolvedUnlikeToken,
                             fallbackReplyParams = resolvedReplyParams
                         )
                         if (parsedReply != null) {
@@ -1949,8 +2059,33 @@ object YouTubeFeedRepository {
         return null
     }
 
-    private fun toolbarStateKeysMatch(key: String, heartedKeys: Set<String>): Boolean {
-        return key in heartedKeys
+    private fun extractPerformCommentActionToken(node: Any?, depth: Int = 0): String? {
+        if (node == null || depth > 10) return null
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("performCommentActionEndpoint")
+                    ?.optString("action")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { return it }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (key == "prepareAccountCommand") continue
+                    extractPerformCommentActionToken(node.opt(key), depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    extractPerformCommentActionToken(node.opt(i), depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun toolbarStateKeysMatch(key: String, stateKeys: Set<String>): Boolean {
+        return key in stateKeys
     }
 
     private fun buildCommentFromEntityPayload(
@@ -1960,6 +2095,9 @@ object YouTubeFeedRepository {
         overrideReplyText: String,
         isPinned: Boolean,
         isHeartedFromState: Boolean,
+        isLikedFromState: Boolean = false,
+        likeActionToken: String? = null,
+        unlikeActionToken: String? = null,
         fallbackReplyParams: String? = null
     ): YouTubeCommentItem? {
         val properties = cep.optJSONObject("properties")
@@ -1993,9 +2131,18 @@ object YouTubeFeedRepository {
                 }
         )
 
-        val likeCountText = toolbar?.optString("likeCountNotliked").orEmpty().trim()
-            .ifBlank { toolbar?.optString("likeCountLiked").orEmpty().trim() }
-            .ifBlank { toolbar?.optString("likeCountA11y").orEmpty().trim() }
+        val likeCountNotLiked = toolbar?.optString("likeCountNotliked").orEmpty().trim()
+        val likeCountLiked = toolbar?.optString("likeCountLiked").orEmpty().trim()
+        val a11yLikesFallback = toolbar?.optString("likeCountA11y").orEmpty().trim()
+            .takeIf { parseCompactCountLong(it) > 0L }
+            .orEmpty()
+        val likeCountText = if (isLikedFromState) {
+            likeCountLiked.ifBlank { likeCountNotLiked }.ifBlank { a11yLikesFallback }
+        } else {
+            likeCountNotLiked.ifBlank {
+                if (likeCountLiked == "1") "" else a11yLikesFallback
+            }
+        }
 
         val rawReplyCountStr = toolbar?.optString("replyCount").orEmpty().trim()
         val numericReplyCount = parseCompactCount(rawReplyCountStr)
@@ -2033,7 +2180,12 @@ object YouTubeFeedRepository {
             repliesContinuationToken = repliesToken,
             createReplyParams = createReplyParams,
             isPinned = isPinned,
-            hasCreatorHeart = hasHeart
+            hasCreatorHeart = hasHeart,
+            isLiked = isLikedFromState,
+            likeCountLikedText = likeCountLiked,
+            likeCountNotLikedText = likeCountNotLiked,
+            likeActionToken = likeActionToken,
+            unlikeActionToken = unlikeActionToken
         )
     }
 
@@ -2062,9 +2214,13 @@ object YouTubeFeedRepository {
         val publishedTimeText = extractText(renderer.optJSONObject("publishedTimeText")).trim()
         val likeCountText = extractText(renderer.optJSONObject("voteCount")).trim()
         val isPinned = forcePinned || renderer.optJSONObject("pinnedCommentBadge") != null
-        val hasCreatorHeart = renderer.optJSONObject("actionButtons")
+        val actionButtons = renderer.optJSONObject("actionButtons")
             ?.optJSONObject("commentActionButtonsRenderer")
-            ?.optJSONObject("creatorHeart") != null
+        val hasCreatorHeart = actionButtons?.optJSONObject("creatorHeart") != null
+        val likeToggle = actionButtons?.optJSONObject("likeButton")?.optJSONObject("toggleButtonRenderer")
+        val isLiked = likeToggle?.optBoolean("isToggled", false) == true
+        val likeActionToken = extractPerformCommentActionToken(likeToggle?.optJSONObject("defaultServiceEndpoint"))
+        val unlikeActionToken = extractPerformCommentActionToken(likeToggle?.optJSONObject("toggledServiceEndpoint"))
 
         val rawReplyCount = renderer.optInt("replyCount", 0)
             .let { if (it == 0 && !repliesToken.isNullOrBlank()) parseCompactCount(overrideReplyText).coerceAtLeast(1) else it }
@@ -2090,7 +2246,10 @@ object YouTubeFeedRepository {
             repliesContinuationToken = repliesToken,
             createReplyParams = createReplyParams,
             isPinned = isPinned,
-            hasCreatorHeart = hasCreatorHeart
+            hasCreatorHeart = hasCreatorHeart,
+            isLiked = isLiked,
+            likeActionToken = likeActionToken,
+            unlikeActionToken = unlikeActionToken
         )
     }
 

@@ -208,7 +208,9 @@ object YouTubeChannelRepository {
             val authPrefix = if (YouTubeAuthManager.state.value.isSignedIn) "auth" else "guest"
             val cacheKey = "$authPrefix:$resolvedId:${tab.name}"
 
-            if (!forceRefresh) {
+            if (forceRefresh) {
+                channelPageCache.remove(cacheKey)
+            } else {
                 channelPageCache[cacheKey]?.let { cached ->
                     val isFresh = System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS
                     val hasUsableContent = if (tab == ChannelPageTab.PLAYLISTS) {
@@ -354,7 +356,9 @@ object YouTubeChannelRepository {
 
             val cleanToken = continuationToken?.trim().orEmpty()
             val cacheKey = "pl:$cleanPlaylistId"
-            if (cleanToken.isEmpty() && !forceRefresh) {
+            if (cleanToken.isEmpty() && forceRefresh) {
+                playlistDetailCache.remove(cacheKey)
+            } else if (cleanToken.isEmpty() && !forceRefresh) {
                 playlistDetailCache[cacheKey]?.let { cached ->
                     if (System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS &&
                         cached.data.videos.isNotEmpty()

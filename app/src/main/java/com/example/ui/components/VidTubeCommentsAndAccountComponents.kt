@@ -81,6 +81,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
 import androidx.compose.material.icons.rounded.Subscriptions
 import com.example.MainActivity
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -183,7 +184,8 @@ data class VideoCommentsUiState(
     val videoLikeCountText: String = "",
     val videoLikeCountNumeric: Long = 0L,
     val videoLikeStatus: VideoLikeStatus = VideoLikeStatus.INDIFFERENT,
-    val isLikeRequestInFlight: Boolean = false
+    val isLikeRequestInFlight: Boolean = false,
+    val inFlightCommentLikeIds: Set<String> = emptySet()
 )
 
 /**
@@ -1789,12 +1791,16 @@ fun VidTubeInTreeCommentsPanel(
     onSelectReplyTarget: (YouTubeCommentItem?) -> Unit = {},
     onSubmitReply: (YouTubeCommentItem, String) -> Unit = { _, _ -> },
     onClearPostNotice: () -> Unit = {},
+    onToggleCommentLike: (YouTubeCommentItem, String?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var isComposerExpanded by rememberSaveable(commentsState.videoId) { mutableStateOf(false) }
     var draftCommentText by rememberSaveable(commentsState.videoId) { mutableStateOf("") }
     var showGuestCommentSignInPrompt by rememberSaveable(commentsState.videoId) { mutableStateOf(false) }
+    var guestPromptMessage by rememberSaveable(commentsState.videoId) {
+        mutableStateOf("Sign in to post comments and replies")
+    }
     val composerFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(autoFocusComposer, authState.isSignedIn) {
@@ -1803,6 +1809,7 @@ fun VidTubeInTreeCommentsPanel(
             if (authState.isSignedIn) {
                 isComposerExpanded = true
             } else {
+                guestPromptMessage = "Sign in to post comments and replies"
                 showGuestCommentSignInPrompt = true
             }
         }
@@ -1988,7 +1995,7 @@ fun VidTubeInTreeCommentsPanel(
                                         .padding(horizontal = 12.dp, vertical = 9.dp)
                                 ) {
                                     Text(
-                                        text = "Sign in to post comments and replies",
+                                        text = guestPromptMessage,
                                         style = MaterialTheme.typography.labelMedium.copy(
                                             fontWeight = FontWeight.SemiBold,
                                             fontSize = 12.5.sp
@@ -2093,6 +2100,7 @@ fun VidTubeInTreeCommentsPanel(
                                         if (authState.isSignedIn) {
                                             isComposerExpanded = true
                                         } else {
+                                            guestPromptMessage = "Sign in to post comments and replies"
                                             showGuestCommentSignInPrompt = true
                                         }
                                     }
@@ -2459,7 +2467,15 @@ fun VidTubeInTreeCommentsPanel(
                         VidTubeCommentThreadCard(
                             comment = comment,
                             repliesState = repliesState,
+                            inFlightCommentLikeIds = commentsState.inFlightCommentLikeIds,
                             onToggleReplies = { onToggleReplies(comment) },
+                            onToggleLike = { targetComment, parentId ->
+                                if (!authState.isSignedIn) {
+                                    guestPromptMessage = "Sign in to like comments and replies"
+                                    showGuestCommentSignInPrompt = true
+                                }
+                                onToggleCommentLike(targetComment, parentId)
+                            },
                             onReplyClick = {
                                 onClearPostNotice()
                                 if (authState.isSignedIn) {
@@ -2467,6 +2483,7 @@ fun VidTubeInTreeCommentsPanel(
                                     isComposerExpanded = true
                                 } else {
                                     onSelectReplyTarget(comment)
+                                    guestPromptMessage = "Sign in to post comments and replies"
                                     showGuestCommentSignInPrompt = true
                                 }
                             },
@@ -2524,7 +2541,9 @@ fun VidTubeInTreeCommentsPanel(
 private fun VidTubeCommentThreadCard(
     comment: YouTubeCommentItem,
     repliesState: CommentRepliesUiState,
+    inFlightCommentLikeIds: Set<String>,
     onToggleReplies: () -> Unit,
+    onToggleLike: (YouTubeCommentItem, String?) -> Unit,
     onReplyClick: () -> Unit,
     onLoadMoreReplies: (String) -> Unit
 ) {
@@ -2643,26 +2662,48 @@ private fun VidTubeCommentThreadCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        val isCommentLikeInFlight = comment.commentId in inFlightCommentLikeIds
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (comment.isLiked) {
+                                colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                Color.Transparent
+                            },
+                            border = if (comment.isLiked) {
+                                BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.35f))
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isCommentLikeInFlight) {
+                                    onToggleLike(comment, null)
+                                }
+                                .testTag("comment_like_button_${comment.commentId}")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ThumbUp,
-                                contentDescription = "Likes",
-                                tint = colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            if (comment.likeCountText.isNotBlank()) {
-                                Text(
-                                    text = comment.likeCountText,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 11.sp
-                                    ),
-                                    color = colorScheme.onSurfaceVariant
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (comment.isLiked) Icons.Rounded.ThumbUp else Icons.Outlined.ThumbUp,
+                                    contentDescription = if (comment.isLiked) "Unlike comment" else "Like comment",
+                                    tint = if (comment.isLiked) colorScheme.primary else colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
                                 )
+                                if (comment.likeCountText.isNotBlank()) {
+                                    Text(
+                                        text = comment.likeCountText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = if (comment.isLiked) colorScheme.primary else colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
 
@@ -2787,7 +2828,11 @@ private fun VidTubeCommentThreadCard(
                                 .padding(10.dp)
                         ) {
                             repliesState.replies.forEach { reply ->
-                                VidTubeReplyItemRow(reply = reply)
+                                VidTubeReplyItemRow(
+                                    reply = reply,
+                                    isLikeInFlight = reply.commentId in inFlightCommentLikeIds,
+                                    onToggleLike = { onToggleLike(reply, comment.commentId) }
+                                )
                             }
 
                             if (repliesState.isLoading) {
@@ -2839,7 +2884,9 @@ private fun VidTubeCommentThreadCard(
 
 @Composable
 private fun VidTubeReplyItemRow(
-    reply: YouTubeCommentItem
+    reply: YouTubeCommentItem,
+    isLikeInFlight: Boolean,
+    onToggleLike: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var isExpanded by remember(reply.commentId) { mutableStateOf(false) }
@@ -2904,26 +2951,46 @@ private fun VidTubeReplyItemRow(
                         .padding(top = 2.dp)
                 )
             }
-            if (reply.likeCountText.isNotBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(5.dp))
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = if (reply.isLiked) {
+                    colorScheme.primary.copy(alpha = 0.14f)
+                } else {
+                    Color.Transparent
+                },
+                border = if (reply.isLiked) {
+                    BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.35f))
+                } else {
+                    null
+                },
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .clickable(enabled = !isLikeInFlight, onClick = onToggleLike)
+                    .testTag("reply_like_button_${reply.commentId}")
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.ThumbUp,
-                        contentDescription = null,
-                        tint = colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(12.dp)
+                        imageVector = if (reply.isLiked) Icons.Rounded.ThumbUp else Icons.Outlined.ThumbUp,
+                        contentDescription = if (reply.isLiked) "Unlike reply" else "Like reply",
+                        tint = if (reply.isLiked) colorScheme.primary else colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
                     )
-                    Text(
-                        text = reply.likeCountText,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 10.5.sp
-                        ),
-                        color = colorScheme.onSurfaceVariant
-                    )
+                    if (reply.likeCountText.isNotBlank()) {
+                        Text(
+                            text = reply.likeCountText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.5.sp
+                            ),
+                            color = if (reply.isLiked) colorScheme.primary else colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

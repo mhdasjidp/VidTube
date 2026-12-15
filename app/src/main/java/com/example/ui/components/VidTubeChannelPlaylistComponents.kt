@@ -32,13 +32,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -296,6 +297,7 @@ fun ChannelPlaylistShimmerCard(modifier: Modifier = Modifier) {
  * (underneath the Watch Sheet / Mini-Player) so playback stays inside the single permanent
  * `BackgroundAwareWebView` and loads the playlist into the active playback queue.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChannelPlaylistDetailOverlay(
     playlist: ChannelPlaylistItem,
@@ -326,64 +328,99 @@ fun ChannelPlaylistDetailOverlay(
     var videos by remember(playlist.playlistId) { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var continuationToken by remember(playlist.playlistId) { mutableStateOf<String?>(null) }
     var isLoadingInitial by remember(playlist.playlistId) { mutableStateOf(true) }
+    var isPullRefreshing by remember(playlist.playlistId) { mutableStateOf(false) }
     var isLoadingMore by remember(playlist.playlistId) { mutableStateOf(false) }
     var errorMessage by remember(playlist.playlistId) { mutableStateOf<String?>(null) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
     var paginationJob by remember { mutableStateOf<Job?>(null) }
+    var activeLoadRequestId by remember(playlist.playlistId) { mutableStateOf(0L) }
 
     BackHandler(enabled = !isBlockedByUpperOverlay) {
         onBack()
     }
 
-    fun loadPlaylist(forceRefresh: Boolean = false) {
+    fun loadPlaylist(
+        forceRefresh: Boolean = false,
+        isPullToRefresh: Boolean = false
+    ) {
         loadJob?.cancel()
         paginationJob?.cancel()
-        isLoadingInitial = true
+        activeLoadRequestId += 1L
+        val requestId = activeLoadRequestId
+        val shouldBypassCache = forceRefresh || isPullToRefresh
+        val hasExistingVideos = videos.isNotEmpty()
+
+        continuationToken = null
         isLoadingMore = false
         errorMessage = null
 
+        if (isPullToRefresh) {
+            isPullRefreshing = true
+            isLoadingInitial = false
+        } else if (hasExistingVideos && forceRefresh) {
+            isPullRefreshing = true
+            isLoadingInitial = false
+        } else {
+            isLoadingInitial = true
+            isPullRefreshing = false
+        }
+
         loadJob = coroutineScope.launch {
-            YouTubeChannelRepository.fetchPlaylistVideos(
-                playlist = playlist,
-                continuationToken = null,
-                fallbackChannelHeader = channelHeader,
-                forceRefresh = forceRefresh
-            ).onSuccess { detail ->
-                if (detail.title.isNotBlank()) title = detail.title
-                if (detail.subtitle.isNotBlank()) subtitle = detail.subtitle
-                if (detail.thumbnailUrl.isNotBlank()) coverThumbUrl = detail.thumbnailUrl
-                videos = detail.videos
-                continuationToken = detail.continuationToken
-                isLoadingInitial = false
-                errorMessage = null
-            }.onFailure { err ->
-                isLoadingInitial = false
-                errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Unable to load playlist"
+            try {
+                YouTubeChannelRepository.fetchPlaylistVideos(
+                    playlist = playlist,
+                    continuationToken = null,
+                    fallbackChannelHeader = channelHeader,
+                    forceRefresh = shouldBypassCache
+                ).onSuccess { detail ->
+                    if (requestId != activeLoadRequestId) return@onSuccess
+                    if (detail.title.isNotBlank()) title = detail.title
+                    if (detail.subtitle.isNotBlank()) subtitle = detail.subtitle
+                    if (detail.thumbnailUrl.isNotBlank()) coverThumbUrl = detail.thumbnailUrl
+                    videos = detail.videos
+                    continuationToken = detail.continuationToken
+                    errorMessage = null
+                }.onFailure { err ->
+                    if (requestId != activeLoadRequestId) return@onFailure
+                    if (!hasExistingVideos) {
+                        errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Unable to load playlist"
+                    }
+                }
+            } finally {
+                if (requestId == activeLoadRequestId) {
+                    isLoadingInitial = false
+                    isPullRefreshing = false
+                }
             }
         }
     }
 
     fun loadMorePlaylistVideos() {
         val token = continuationToken ?: return
-        if (isLoadingInitial || isLoadingMore) return
+        if (isLoadingInitial || isLoadingMore || isPullRefreshing) return
+        val requestId = activeLoadRequestId
         paginationJob?.cancel()
         isLoadingMore = true
         paginationJob = coroutineScope.launch {
-            YouTubeChannelRepository.fetchPlaylistVideos(
-                playlist = playlist,
-                continuationToken = token,
-                fallbackChannelHeader = channelHeader,
-                forceRefresh = false
-            ).onSuccess { nextPage ->
-                if (nextPage.videos.isNotEmpty()) {
-                    val existing = videos.mapTo(HashSet()) { it.videoId }
-                    val appended = nextPage.videos.filter { existing.add(it.videoId) }
-                    videos = videos + appended
+            try {
+                YouTubeChannelRepository.fetchPlaylistVideos(
+                    playlist = playlist,
+                    continuationToken = token,
+                    fallbackChannelHeader = channelHeader,
+                    forceRefresh = false
+                ).onSuccess { nextPage ->
+                    if (requestId != activeLoadRequestId) return@onSuccess
+                    if (nextPage.videos.isNotEmpty()) {
+                        val existing = videos.mapTo(HashSet()) { it.videoId }
+                        val appended = nextPage.videos.filter { existing.add(it.videoId) }
+                        videos = videos + appended
+                    }
+                    continuationToken = nextPage.continuationToken
                 }
-                continuationToken = nextPage.continuationToken
-                isLoadingMore = false
-            }.onFailure {
-                isLoadingMore = false
+            } finally {
+                if (requestId == activeLoadRequestId) {
+                    isLoadingMore = false
+                }
             }
         }
     }
@@ -451,19 +488,6 @@ fun ChannelPlaylistDetailOverlay(
                 )
 
                 IconButton(
-                    onClick = { loadPlaylist(forceRefresh = true) },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("channel_playlist_refresh_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh playlist",
-                        tint = colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
                     onClick = { sharePlaylist() },
                     modifier = Modifier
                         .size(48.dp)
@@ -484,6 +508,7 @@ fun ChannelPlaylistDetailOverlay(
         val listState = rememberLazyListState()
         val currentIsLoadingInitial by rememberUpdatedState(isLoadingInitial)
         val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
+        val currentIsPullRefreshing by rememberUpdatedState(isPullRefreshing)
         val currentContinuation by rememberUpdatedState(continuationToken)
         val currentLoadMore by rememberUpdatedState(::loadMorePlaylistVideos)
 
@@ -500,6 +525,7 @@ fun ChannelPlaylistDetailOverlay(
                     if (nearEnd &&
                         !currentIsLoadingInitial &&
                         !currentIsLoadingMore &&
+                        !currentIsPullRefreshing &&
                         !currentContinuation.isNullOrBlank()
                     ) {
                         currentLoadMore()
@@ -509,12 +535,15 @@ fun ChannelPlaylistDetailOverlay(
 
         val bottomClearance = if (isMiniPlayerVisible) 96.dp else 28.dp
 
-        Box(
+        PullToRefreshBox(
+            isRefreshing = isPullRefreshing,
+            onRefresh = { loadPlaylist(forceRefresh = true, isPullToRefresh = true) },
             contentAlignment = Alignment.TopCenter,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .testTag("channel_playlist_pull_to_refresh")
         ) {
             LazyColumn(
                 state = listState,

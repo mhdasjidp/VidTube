@@ -50,19 +50,20 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -109,6 +110,7 @@ private val ChannelAccentRed = Color(0xFFE60000)
  * underneath [NativeVideoWatchOverlay] so an active video can stay docked in the floating
  * Mini-Player without ever interrupting playback.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VidTubeChannelPageScreen(
     target: ChannelTarget,
@@ -152,6 +154,7 @@ fun VidTubeChannelPageScreen(
     var continuationToken by remember(target) { mutableStateOf<String?>(null) }
     var hasLiveTab by remember(target) { mutableStateOf(false) }
     var isLoadingInitial by remember(target) { mutableStateOf(true) }
+    var isPullRefreshing by remember(target) { mutableStateOf(false) }
     var isLoadingMore by remember(target) { mutableStateOf(false) }
     var errorMessage by remember(target) { mutableStateOf<String?>(null) }
     var isDescriptionExpanded by remember(target) { mutableStateOf(false) }
@@ -159,16 +162,35 @@ fun VidTubeChannelPageScreen(
     var showGuestSubscribePrompt by remember(target, authState.isSignedIn) { mutableStateOf(false) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
     var paginationJob by remember { mutableStateOf<Job?>(null) }
+    var activeLoadRequestId by remember(target) { mutableStateOf(0L) }
 
     fun loadChannel(
         tab: ChannelPageTab = selectedTab,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        isPullToRefresh: Boolean = false
     ) {
         loadJob?.cancel()
         paginationJob?.cancel()
-        isLoadingInitial = true
+        activeLoadRequestId += 1L
+        val requestId = activeLoadRequestId
+        val shouldBypassCache = forceRefresh || isPullToRefresh
+        val currentTabHasItems = if (tab == ChannelPageTab.PLAYLISTS) playlists.isNotEmpty() else videos.isNotEmpty()
+
+        // Always clear stale continuation token before reloading page 1
+        continuationToken = null
         isLoadingMore = false
         errorMessage = null
+
+        if (isPullToRefresh) {
+            isPullRefreshing = true
+            isLoadingInitial = false
+        } else if (currentTabHasItems && forceRefresh) {
+            isPullRefreshing = true
+            isLoadingInitial = false
+        } else {
+            isLoadingInitial = true
+            isPullRefreshing = false
+        }
 
         val explicitParams = when (tab) {
             ChannelPageTab.VIDEOS -> headerInfo.videosTabParams
@@ -177,71 +199,84 @@ fun VidTubeChannelPageScreen(
         }
 
         loadJob = coroutineScope.launch {
-            val effectiveTarget = target.copy(
-                channelId = headerInfo.channelId.ifBlank { target.channelId }
-            )
-            YouTubeChannelRepository.fetchChannelPage(
-                target = effectiveTarget,
-                tab = tab,
-                explicitTabParams = explicitParams,
-                forceRefresh = forceRefresh
-            ).onSuccess { pageData ->
-                headerInfo = pageData.header
-                if (tab == ChannelPageTab.PLAYLISTS) {
-                    playlists = pageData.playlists
-                } else {
-                    videos = pageData.videos
+            try {
+                val effectiveTarget = target.copy(
+                    channelId = headerInfo.channelId.ifBlank { target.channelId }
+                )
+                YouTubeChannelRepository.fetchChannelPage(
+                    target = effectiveTarget,
+                    tab = tab,
+                    explicitTabParams = explicitParams,
+                    forceRefresh = shouldBypassCache
+                ).onSuccess { pageData ->
+                    if (requestId != activeLoadRequestId) return@onSuccess
+                    headerInfo = pageData.header
+                    if (tab == ChannelPageTab.PLAYLISTS) {
+                        playlists = pageData.playlists
+                    } else {
+                        videos = pageData.videos
+                    }
+                    continuationToken = pageData.continuationToken
+                    if (pageData.hasLiveTab) {
+                        hasLiveTab = true
+                    }
+                    errorMessage = null
+                }.onFailure { err ->
+                    if (requestId != activeLoadRequestId) return@onFailure
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "Unable to load channel"
+                    if (!currentTabHasItems) {
+                        errorMessage = msg
+                    } else if (isPullToRefresh) {
+                        onShowStatusNotice("Could not refresh channel. Check your connection.")
+                    }
                 }
-                continuationToken = pageData.continuationToken
-                if (pageData.hasLiveTab) {
-                    hasLiveTab = true
+            } finally {
+                if (requestId == activeLoadRequestId) {
+                    isLoadingInitial = false
+                    isPullRefreshing = false
                 }
-                isLoadingInitial = false
-                errorMessage = null
-            }.onFailure { err ->
-                isLoadingInitial = false
-                errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Unable to load channel"
             }
         }
     }
 
     fun loadMoreItems() {
         val token = continuationToken ?: return
-        if (isLoadingInitial || isLoadingMore) return
+        if (isLoadingInitial || isLoadingMore || isPullRefreshing) return
         val tabSnapshot = selectedTab
+        val requestId = activeLoadRequestId
         paginationJob?.cancel()
         isLoadingMore = true
         paginationJob = coroutineScope.launch {
-            if (tabSnapshot == ChannelPageTab.PLAYLISTS) {
-                YouTubeChannelRepository.fetchChannelPlaylistsContinuation(
-                    continuationToken = token,
-                    header = headerInfo
-                ).onSuccess { nextPage ->
-                    if (selectedTab != ChannelPageTab.PLAYLISTS) return@onSuccess
-                    if (nextPage.items.isNotEmpty()) {
-                        val existingIds = playlists.mapTo(HashSet()) { it.playlistId }
-                        val appended = nextPage.items.filter { existingIds.add(it.playlistId) }
-                        playlists = playlists + appended
+            try {
+                if (tabSnapshot == ChannelPageTab.PLAYLISTS) {
+                    YouTubeChannelRepository.fetchChannelPlaylistsContinuation(
+                        continuationToken = token,
+                        header = headerInfo
+                    ).onSuccess { nextPage ->
+                        if (requestId != activeLoadRequestId || selectedTab != ChannelPageTab.PLAYLISTS) return@onSuccess
+                        if (nextPage.items.isNotEmpty()) {
+                            val existingIds = playlists.mapTo(HashSet()) { it.playlistId }
+                            val appended = nextPage.items.filter { existingIds.add(it.playlistId) }
+                            playlists = playlists + appended
+                        }
+                        continuationToken = nextPage.continuationToken
                     }
-                    continuationToken = nextPage.continuationToken
-                    isLoadingMore = false
-                }.onFailure {
-                    isLoadingMore = false
+                } else {
+                    YouTubeChannelRepository.fetchChannelContinuation(
+                        continuationToken = token,
+                        header = headerInfo
+                    ).onSuccess { nextPage ->
+                        if (requestId != activeLoadRequestId || selectedTab != tabSnapshot) return@onSuccess
+                        if (nextPage.items.isNotEmpty()) {
+                            val existingIds = videos.mapTo(HashSet()) { it.videoId }
+                            val appended = nextPage.items.filter { existingIds.add(it.videoId) }
+                            videos = videos + appended
+                        }
+                        continuationToken = nextPage.continuationToken
+                    }
                 }
-            } else {
-                YouTubeChannelRepository.fetchChannelContinuation(
-                    continuationToken = token,
-                    header = headerInfo
-                ).onSuccess { nextPage ->
-                    if (selectedTab != tabSnapshot) return@onSuccess
-                    if (nextPage.items.isNotEmpty()) {
-                        val existingIds = videos.mapTo(HashSet()) { it.videoId }
-                        val appended = nextPage.items.filter { existingIds.add(it.videoId) }
-                        videos = videos + appended
-                    }
-                    continuationToken = nextPage.continuationToken
-                    isLoadingMore = false
-                }.onFailure {
+            } finally {
+                if (requestId == activeLoadRequestId) {
                     isLoadingMore = false
                 }
             }
@@ -313,7 +348,7 @@ fun VidTubeChannelPageScreen(
             .fillMaxSize()
             .background(colorScheme.background)
     ) {
-        // 1. Sticky Top Bar (Status bar safe, Back + Title + Refresh + Share)
+        // 1. Sticky Top Bar (Status bar safe, Back + Title + Share)
         Surface(
             color = colorScheme.background,
             tonalElevation = 0.dp,
@@ -354,19 +389,6 @@ fun VidTubeChannelPageScreen(
                 )
 
                 IconButton(
-                    onClick = { loadChannel(tab = selectedTab, forceRefresh = true) },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("channel_page_refresh_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh channel",
-                        tint = colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
                     onClick = { shareChannel() },
                     modifier = Modifier
                         .size(48.dp)
@@ -397,6 +419,7 @@ fun VidTubeChannelPageScreen(
 
             val currentIsLoadingInitial by rememberUpdatedState(isLoadingInitial)
             val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
+            val currentIsPullRefreshing by rememberUpdatedState(isPullRefreshing)
             val currentContinuationToken by rememberUpdatedState(continuationToken)
             val currentLoadMore by rememberUpdatedState(::loadMoreItems)
 
@@ -430,6 +453,19 @@ fun VidTubeChannelPageScreen(
                 )
             }
 
+            PullToRefreshBox(
+                isRefreshing = isPullRefreshing,
+                onRefresh = {
+                    loadChannel(
+                        tab = selectedTab,
+                        forceRefresh = true,
+                        isPullToRefresh = true
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("channel_page_pull_to_refresh")
+            ) {
             if (isTabletGrid) {
                 val gridState = rememberLazyGridState()
                 LaunchedEffect(gridState, gridColumns) {
@@ -445,6 +481,7 @@ fun VidTubeChannelPageScreen(
                             if (nearEnd &&
                                 !currentIsLoadingInitial &&
                                 !currentIsLoadingMore &&
+                                !currentIsPullRefreshing &&
                                 !currentContinuationToken.isNullOrBlank()
                             ) {
                                 currentLoadMore()
@@ -611,6 +648,7 @@ fun VidTubeChannelPageScreen(
                             if (nearEnd &&
                                 !currentIsLoadingInitial &&
                                 !currentIsLoadingMore &&
+                                !currentIsPullRefreshing &&
                                 !currentContinuationToken.isNullOrBlank()
                             ) {
                                 currentLoadMore()
@@ -754,6 +792,7 @@ fun VidTubeChannelPageScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
