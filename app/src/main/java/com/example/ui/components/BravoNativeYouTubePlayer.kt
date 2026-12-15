@@ -46,8 +46,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,6 +94,7 @@ import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -10367,11 +10370,141 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
+    // Fullscreen-only 2-finger pinch-to-zoom state (1.0x Original .. 4.0x, with gentle snap to 1.0x and Zoomed to fill)
+    var fullscreenZoomTarget by remember { mutableFloatStateOf(1.0f) }
+    var isPinchZooming by remember { mutableStateOf(false) }
+    var showZoomBadge by remember { mutableStateOf(false) }
+    var zoomBadgeReleaseTick by remember { mutableLongStateOf(0L) }
+    var fullscreenFillScale by remember { mutableFloatStateOf(1.0f) }
+    var fullscreenHasFillSnap by remember { mutableStateOf(false) }
+    val pinchCanActivateRef = remember { mutableStateOf(false) }
+    val pinchHapticFeedback = LocalHapticFeedback.current
+    val currentIsFullscreenForZoom by rememberUpdatedState(playerState.isFullscreen)
+    val currentFullscreenZoomTarget by rememberUpdatedState(fullscreenZoomTarget)
+
+    // Automatically reset fullscreen zoom whenever exiting fullscreen or switching to another video
+    LaunchedEffect(playerState.isFullscreen, playerState.videoId) {
+        fullscreenZoomTarget = 1.0f
+        isPinchZooming = false
+        showZoomBadge = false
+    }
+
+    // Fade out floating zoom pill badge ~1s after releasing the pinch gesture
+    LaunchedEffect(zoomBadgeReleaseTick, isPinchZooming, showZoomBadge) {
+        if (showZoomBadge && !isPinchZooming) {
+            delay(1000L)
+            if (!isPinchZooming) {
+                showZoomBadge = false
+            }
+        }
+    }
+
+    // Smooth GPU scale: 0ms direct tracking while pinching, responsive spring when snapping on release
+    val animatedZoomScaleState = animateFloatAsState(
+        targetValue = if (playerState.isFullscreen && !isCompactMiniMode && !isFullyMinimized) {
+            fullscreenZoomTarget
+        } else {
+            1.0f
+        },
+        animationSpec = if (isPinchZooming || !playerState.isFullscreen) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            )
+        },
+        label = "bravo_fullscreen_pinch_zoom_scale"
+    )
+
+    // Strictly 2-finger pinch-to-zoom in Fullscreen only; NEVER consumes 1-finger touches so tap/double-tap/swipes stay untouched
+    val fullscreenPinchZoomModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            var event = currentEvent
+            var pinchStarted = false
+            var workingZoom = currentFullscreenZoomTarget
+            var fillScale = 1.0f
+            var hasFillSnap = false
+
+            try {
+                while (true) {
+                    val pressedCount = event.changes.count { it.pressed }
+                    if (pressedCount == 0) {
+                        if (pinchStarted) {
+                            event.changes.forEach { it.consume() }
+                        }
+                        break
+                    }
+
+                    if (!pinchStarted) {
+                        if (pressedCount >= 2 && pinchCanActivateRef.value) {
+                            pinchStarted = true
+                            isPinchZooming = true
+                            showZoomBadge = true
+                            workingZoom = currentFullscreenZoomTarget
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            val viewAspect = w / h
+                            val videoAspect = 16f / 9f
+                            val computedFill = if (viewAspect >= videoAspect) {
+                                viewAspect / videoAspect
+                            } else {
+                                videoAspect / viewAspect
+                            }
+                            hasFillSnap = computedFill in 1.10f..1.65f
+                            fillScale = if (hasFillSnap) computedFill else 1.0f
+                            fullscreenFillScale = fillScale
+                            fullscreenHasFillSnap = hasFillSnap
+                            event.changes.forEach { it.consume() }
+                        }
+                    } else {
+                        if (pressedCount >= 2) {
+                            val zoomFactor = event.calculateZoom()
+                            if (zoomFactor.isFinite() && zoomFactor > 0f && zoomFactor != 1f) {
+                                workingZoom = (workingZoom * zoomFactor).coerceIn(1.0f, 4.0f)
+                                fullscreenZoomTarget = workingZoom
+                                showZoomBadge = true
+                            }
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+
+                    event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                }
+            } finally {
+                if (pinchStarted) {
+                    if (currentIsFullscreenForZoom) {
+                        val snappedZoom = when {
+                            workingZoom < 1.06f -> {
+                                pinchHapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                1.0f
+                            }
+                            hasFillSnap && kotlin.math.abs(workingZoom - fillScale) <= 0.08f -> {
+                                pinchHapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                fillScale
+                            }
+                            else -> workingZoom.coerceIn(1.06f, 4.0f)
+                        }
+                        fullscreenZoomTarget = snappedZoom
+                        isPinchZooming = false
+                        zoomBadgeReleaseTick = SystemClock.uptimeMillis()
+                    } else {
+                        fullscreenZoomTarget = 1.0f
+                        isPinchZooming = false
+                        showZoomBadge = false
+                    }
+                }
+            }
+        }
+    }
+
     val containerModifier = if (playerState.isFullscreen) {
         modifier
             .fillMaxSize()
             .clipToBounds()
             .background(Color.Black)
+            .then(fullscreenPinchZoomModifier)
             .testTag("bravo_native_youtube_player_fullscreen")
     } else {
         modifier
@@ -10424,6 +10557,11 @@ fun BravoNativeYouTubePlayer(
                 .fillMaxSize()
                 .align(Alignment.Center)
                 .zIndex(if (isShortsMode && slotAIsForeground) 0.2f else 0f)
+                .graphicsLayer {
+                    val zoomScale = animatedZoomScaleState.value
+                    scaleX = zoomScale
+                    scaleY = zoomScale
+                }
         )
 
         // 1b. Scoped Secondary Shorts Preload WebView (Slot B) — mounted STRICTLY while Shorts is open,
@@ -10553,6 +10691,26 @@ fun BravoNativeYouTubePlayer(
         var isGestureHudDragging by remember { mutableStateOf(false) }
         var gestureHudReleaseTick by remember { mutableLongStateOf(0L) }
         var isHold2xActive by remember { mutableStateOf(false) }
+
+        // Keep fullscreen pinch-to-zoom eligibility synced without touching existing 1-finger gesture state
+        pinchCanActivateRef.value = playerState.isFullscreen &&
+            !isShortsMode &&
+            !isCompactMiniMode &&
+            !isFullyMinimized &&
+            !isInPipMode &&
+            !playerState.isAudioOnlyMode &&
+            !isDraggingSlider &&
+            activeInTreeMenu == InTreePlayerMenu.NONE &&
+            !isHold2xActive &&
+            activeGestureHudType == 0
+
+        LaunchedEffect(isInPipMode) {
+            if (isInPipMode) {
+                fullscreenZoomTarget = 1.0f
+                isPinchZooming = false
+                showZoomBadge = false
+            }
+        }
 
         // Keep Brightness/Volume HUD pill visible for 600ms after finger release
         LaunchedEffect(gestureHudReleaseTick, isGestureHudDragging) {
@@ -12296,6 +12454,64 @@ fun BravoNativeYouTubePlayer(
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontFamily = JetBrainsMonoFontFamily,
                             fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Top-Center Dark Frosted Fullscreen Pinch-to-Zoom Pill Badge (auto-fades ~1s after release)
+        val zoomBadgeTopPadding by animateDpAsState(
+            targetValue = if (shouldShowFullControls) 52.dp else 14.dp,
+            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+            label = "bravo_fullscreen_zoom_badge_top_padding"
+        )
+        AnimatedVisibility(
+            visible = showZoomBadge &&
+                playerState.isFullscreen &&
+                !isCompactMiniMode &&
+                !isFullyMinimized &&
+                !isInPipMode &&
+                !isShortsMode,
+            enter = fadeIn(tween(110)) + scaleIn(tween(110), initialScale = 0.92f),
+            exit = fadeOut(tween(220)) + scaleOut(tween(220), targetScale = 0.94f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = zoomBadgeTopPadding)
+                .zIndex(30f)
+        ) {
+            val zoomBadgeLabel = when {
+                fullscreenZoomTarget < 1.06f -> "Original"
+                fullscreenHasFillSnap &&
+                    kotlin.math.abs(fullscreenZoomTarget - fullscreenFillScale) <= 0.06f -> "Zoomed to fill"
+                else -> String.format(java.util.Locale.US, "%.1fx", fullscreenZoomTarget)
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = playerPillFill,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("native_yt_fullscreen_zoom_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomIn,
+                        contentDescription = "Video zoom level",
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = zoomBadgeLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         ),
                         color = Color.White,

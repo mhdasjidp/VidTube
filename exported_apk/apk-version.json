@@ -1,8 +1,8 @@
 {
-  "versionCode": 247,
-  "versionName": "1.0.247",
-  "publishedAt": "2026-12-15T08:41:39Z",
+  "versionCode": 248,
+  "versionName": "1.0.248",
+  "publishedAt": "2026-12-15T08:50:26Z",
   "changelog": [
-    "Updated video player controls to auto-hide cleanly after 3 seconds of inactivity even while paused (pausing the timer only while dragging the seekbar or while an in-tree picker menu is open)."
+    "Added smooth fullscreen-only 2-finger pinch-to-zoom (1.0x–4.0x with Original and Zoomed to fill snaps, GPU graphicsLayer scaling, auto-fading top zoom badge, and automatic reset on fullscreen exit or video change)."
   ]
 }
