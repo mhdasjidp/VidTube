@@ -127,8 +127,8 @@ fun VidTubeShortsOverlay(
     onSettledShortChanged: (index: Int, item: ShortFeedItem) -> Unit,
     onHydrateShort: (ShortFeedItem) -> Unit,
     onCloseShorts: () -> Unit,
-    onToggleVideoLike: () -> Unit,
-    onOpenComments: () -> Unit,
+    onToggleVideoLike: (videoId: String) -> Unit,
+    onOpenComments: (videoId: String) -> Unit,
     onCloseComments: () -> Unit,
     onSelectCommentSort: (CommentSortOrder) -> Unit,
     onLoadMoreComments: () -> Unit,
@@ -263,19 +263,25 @@ fun VidTubeShortsOverlay(
                 val currentOnLoadMore by rememberUpdatedState(onLoadMoreShorts)
                 val currentOnHydrate by rememberUpdatedState(onHydrateShort)
 
-                // Switch the single WebView instantly via player.loadVideoById when the settled page changes
+                // Switch the active Shorts slot (A <-> B) when the settled page changes
                 LaunchedEffect(pagerState.settledPage, shorts.getOrNull(pagerState.settledPage)?.videoId) {
                     val idx = pagerState.settledPage
                     val settledItem = currentShorts.getOrNull(idx) ?: return@LaunchedEffect
                     isHold2xActive = false
+                    tapFeedbackPlaying = null
                     NativeYouTubePlayerEngine.endTemporarySpeedBoost()
                     currentOnSettled(idx, settledItem)
 
-                    // Pre-hydrate current + next 2 items so title/channel/avatar/likes are ready before swiping
+                    // Pre-hydrate current + next 2 items and warm Return YouTube Dislike for current + next Short
                     for (offset in 0..2) {
                         val candidate = currentShorts.getOrNull(idx + offset) ?: continue
                         if (candidate.needsMetadataHydration) {
                             currentOnHydrate(candidate)
+                        }
+                        if (offset <= 1 && ReturnYouTubeDislikeRepository.getCachedFormattedDislikes(candidate.videoId) == null) {
+                            coroutineScope.launch {
+                                ReturnYouTubeDislikeRepository.fetchFormattedDislikes(candidate.videoId)
+                            }
                         }
                     }
                 }
@@ -315,14 +321,22 @@ fun VidTubeShortsOverlay(
                         commentsState = if (commentsState.videoId == short.videoId) commentsState else null,
                         authState = authState,
                         onSingleTapPlayPause = {
-                            val willBePlaying = !NativeYouTubePlayerEngine.state.value.isPlaying
-                            NativeYouTubePlayerEngine.togglePlayPause()
-                            tapFeedbackPlaying = willBePlaying
-                            tapFeedbackTick = SystemClock.uptimeMillis()
+                            val currentEngineState = NativeYouTubePlayerEngine.state.value
+                            if (currentEngineState.videoId == short.videoId &&
+                                (currentEngineState.isVideoReadyForDisplay || currentEngineState.isPlaying)
+                            ) {
+                                val willBePlaying = !currentEngineState.isPlaying
+                                NativeYouTubePlayerEngine.togglePlayPause()
+                                tapFeedbackPlaying = willBePlaying
+                                tapFeedbackTick = SystemClock.uptimeMillis()
+                            }
                         },
                         onHold2xChanged = { active ->
                             if (active) {
-                                if (NativeYouTubePlayerEngine.startTemporarySpeedBoost(2.0f)) {
+                                val currentEngineState = NativeYouTubePlayerEngine.state.value
+                                if (currentEngineState.videoId == short.videoId &&
+                                    NativeYouTubePlayerEngine.startTemporarySpeedBoost(2.0f)
+                                ) {
                                     isHold2xActive = true
                                     hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
@@ -331,8 +345,8 @@ fun VidTubeShortsOverlay(
                                 NativeYouTubePlayerEngine.endTemporarySpeedBoost()
                             }
                         },
-                        onToggleVideoLike = onToggleVideoLike,
-                        onOpenComments = onOpenComments,
+                        onToggleVideoLike = { onToggleVideoLike(short.videoId) },
+                        onOpenComments = { onOpenComments(short.videoId) },
                         onShareShort = { onShareShort(short) },
                         onOpenChannel = {
                             onOpenChannel(
@@ -940,7 +954,7 @@ private fun ShortPagerPage(
                 )
             }
 
-            if (short.viewCountText.isNotBlank() && authState.isSignedIn.not()) {
+            if (short.viewCountText.isNotBlank()) {
                 Text(
                     text = short.viewCountText,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),

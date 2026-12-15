@@ -519,6 +519,12 @@ fun VideosHubScreen(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            NativeYouTubePlayerEngine.exitShortsDualSlotSession()
+        }
+    }
+
     LaunchedEffect(Unit) {
         WatchProgressStore.initialize(context)
         LocalPlaylistStore.initialize(context)
@@ -1837,29 +1843,33 @@ fun VideosHubScreen(
         return true
     }
 
-    fun playShortInSingleWebView(short: ShortFeedItem, forceReload: Boolean = false) {
+    fun playShortInSingleWebView(
+        short: ShortFeedItem,
+        forceReload: Boolean = false,
+        explicitIndex: Int? = null
+    ) {
         if (short.videoId.isBlank()) return
         val videoItem = short.toVideoFeedItem()
-        val alreadyActive = !forceReload &&
-            NativeYouTubePlayerEngine.state.value.videoId == short.videoId &&
-            activeWatchItem?.videoId == short.videoId &&
-            !NativeYouTubePlayerEngine.state.value.hasFatalPlaybackError
+        val resolvedIndex = explicitIndex?.takeIf { it in shortsItems.indices }
+            ?: shortsItems.indexOfFirst { it.videoId == short.videoId }
+        val nextShortId = if (resolvedIndex >= 0) {
+            shortsItems.getOrNull(resolvedIndex + 1)?.videoId
+        } else {
+            null
+        }
         activeWatchItem = videoItem
         isExtractionFailedDrm = false
         extractionFailureReason = ""
         isCommentsPanelOpen = false
-        if (!alreadyActive) {
-            val stream = YouTubeStreamExtractor.buildFromFeedItem(videoItem)
-            NativeYouTubePlayerEngine.playExtractedStream(
-                context = context,
-                tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
-                stream = stream,
-                coolEcoMode = coolEcoMode,
-                overrideQuality = YouTubeQualityOption.Q_360P,
-                startSeconds = 0,
-                isMusicSession = false
-            )
-        }
+        val stream = YouTubeStreamExtractor.buildFromFeedItem(videoItem)
+        NativeYouTubePlayerEngine.activateShortWithDualSlot(
+            context = context,
+            tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
+            stream = stream,
+            nextShortVideoId = nextShortId,
+            coolEcoMode = coolEcoMode,
+            forceReload = forceReload
+        )
         if (commentsUiState.videoId != short.videoId) {
             loadInitialCommentsForVideo(videoId = short.videoId, sortOrder = CommentSortOrder.TOP)
         }
@@ -1891,7 +1901,7 @@ fun VideosHubScreen(
         shortsErrorMessage = null
         if (seedShort != null) {
             shortsItems = listOf(seedShort)
-            playShortInSingleWebView(seedShort)
+            playShortInSingleWebView(seedShort, explicitIndex = 0)
             hydrateShortMetadataAsync(seedShort)
         }
         shortsLoadJob = coroutineScope.launch {
@@ -1902,8 +1912,22 @@ fun VideosHubScreen(
                         shortsItems = page.items
                         shortsContinuationToken = page.continuationToken
                         shortsErrorMessage = null
-                        if (isShortsViewerOpen && seedShort == null) {
-                            playShortInSingleWebView(page.items.first())
+                        if (isShortsViewerOpen) {
+                            if (seedShort == null) {
+                                playShortInSingleWebView(page.items.first(), explicitIndex = 0)
+                            } else {
+                                val activeId = activeWatchItem?.videoId ?: seedShort.videoId
+                                val activeIdx = page.items.indexOfFirst { it.videoId == activeId }
+                                val nextShortId = if (activeIdx >= 0) {
+                                    page.items.getOrNull(activeIdx + 1)?.videoId
+                                } else {
+                                    page.items.getOrNull(1)?.videoId
+                                }
+                                NativeYouTubePlayerEngine.preloadNextShortInBackground(
+                                    context = context,
+                                    nextShortVideoId = nextShortId
+                                )
+                            }
                         }
                     } else if (shortsItems.isEmpty()) {
                         shortsErrorMessage = "No Shorts available right now. Check your connection and try again."
@@ -1936,7 +1960,23 @@ fun VideosHubScreen(
                 result.onSuccess { page ->
                     val appended = page.items.filter { it.videoId !in existingIds }
                     if (appended.isNotEmpty()) {
-                        shortsItems = shortsItems + appended
+                        val updatedList = shortsItems + appended
+                        shortsItems = updatedList
+                        if (isShortsViewerOpen) {
+                            val activeId = activeWatchItem?.videoId
+                            val activeIdx = if (!activeId.isNullOrBlank()) {
+                                updatedList.indexOfFirst { it.videoId == activeId }
+                            } else {
+                                -1
+                            }
+                            if (activeIdx >= 0) {
+                                val nextShortId = updatedList.getOrNull(activeIdx + 1)?.videoId
+                                NativeYouTubePlayerEngine.preloadNextShortInBackground(
+                                    context = context,
+                                    nextShortVideoId = nextShortId
+                                )
+                            }
+                        }
                     }
                     shortsContinuationToken = page.continuationToken
                 }
@@ -1959,11 +1999,12 @@ fun VideosHubScreen(
         if (NativeYouTubePlayerEngine.state.value.isFullscreen) {
             NativeYouTubePlayerEngine.setFullscreen(false)
         }
+        NativeYouTubePlayerEngine.enterShortsDualSlotSession(context)
         isShortsViewerOpen = true
         if (seedShort != null || shortsItems.isEmpty()) {
             loadInitialShortsFeed(seedShort = seedShort)
         } else {
-            playShortInSingleWebView(shortsItems.first(), forceReload = true)
+            playShortInSingleWebView(shortsItems.first(), forceReload = true, explicitIndex = 0)
         }
     }
 
@@ -1971,6 +2012,7 @@ fun VideosHubScreen(
         shortsLoadJob?.cancel()
         shortsPaginationJob?.cancel()
         NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+        NativeYouTubePlayerEngine.exitShortsDualSlotSession()
         isCommentsPanelOpen = false
         isShortsViewerOpen = false
 
@@ -1984,20 +2026,26 @@ fun VideosHubScreen(
         preShortsWasAudioOnly = false
 
         if (restoreItem != null && restoreItem.videoId.isNotBlank()) {
-            startNativeVideoPlayback(
-                item = restoreItem,
-                audioOnly = restoreAudioOnly,
-                preserveMusicSession = false,
-                preserveMiniState = false,
-                recordPreviousInHistory = false,
-                overrideMusicSession = restoreMusic
-            )
-            if (forChannelNavigation || !restoreExpanded) {
+            val shouldRestoreMinimized = forChannelNavigation || !restoreExpanded || restoreAudioOnly
+            if (shouldRestoreMinimized) {
                 isWatchSheetExpanded = false
                 coroutineScope.launch {
                     playerExpandFraction.snapTo(0f)
                 }
+            } else {
+                isWatchSheetExpanded = true
+                coroutineScope.launch {
+                    playerExpandFraction.snapTo(1f)
+                }
             }
+            startNativeVideoPlayback(
+                item = restoreItem,
+                audioOnly = restoreAudioOnly,
+                preserveMusicSession = false,
+                preserveMiniState = shouldRestoreMinimized,
+                recordPreviousInHistory = false,
+                overrideMusicSession = restoreMusic
+            )
         } else {
             dismissActivePlayerAnimated()
         }
@@ -2982,26 +3030,29 @@ fun VideosHubScreen(
                         isCommentsPanelOpen = isCommentsPanelOpen,
                         onRetryInitial = { loadInitialShortsFeed() },
                         onLoadMoreShorts = { loadMoreShortsFeed() },
-                        onSettledShortChanged = { _, settledShort ->
-                            playShortInSingleWebView(settledShort)
+                        onSettledShortChanged = { settledIdx, settledShort ->
+                            playShortInSingleWebView(settledShort, explicitIndex = settledIdx)
                         },
                         onHydrateShort = { candidate ->
                             hydrateShortMetadataAsync(candidate)
                         },
                         onCloseShorts = { closeShortsViewer() },
-                        onToggleVideoLike = {
-                            if (currentVideo.videoId.isNotBlank()) {
-                                handleToggleVideoLike(currentVideo.videoId)
+                        onToggleVideoLike = { targetVideoId ->
+                            val resolvedId = targetVideoId.ifBlank { currentVideo.videoId }
+                            if (resolvedId.isNotBlank()) {
+                                handleToggleVideoLike(resolvedId)
                             }
                         },
-                        onOpenComments = {
+                        onOpenComments = { targetVideoId ->
+                            val resolvedId = targetVideoId.ifBlank { currentVideo.videoId }
                             isCommentsPanelOpen = true
-                            if (currentVideo.videoId.isNotBlank() &&
-                                commentsUiState.comments.isEmpty() &&
-                                !commentsUiState.isLoadingInitial &&
-                                !commentsUiState.commentsDisabled
+                            if (resolvedId.isNotBlank() &&
+                                (commentsUiState.videoId != resolvedId ||
+                                    (commentsUiState.comments.isEmpty() &&
+                                        !commentsUiState.isLoadingInitial &&
+                                        !commentsUiState.commentsDisabled))
                             ) {
-                                loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
+                                loadInitialCommentsForVideo(resolvedId, commentsUiState.sortOrder)
                             }
                         },
                         onCloseComments = {

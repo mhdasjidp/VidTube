@@ -14,6 +14,10 @@
     public *;
     @android.webkit.JavascriptInterface *;
 }
+-keep class com.example.ui.components.NativeYouTubePlayerEngine$ShortsSlotBBridge {
+    public *;
+    @android.webkit.JavascriptInterface *;
+}
 -keep class com.example.browser.BackgroundAwareWebView {
     public *;
 }
