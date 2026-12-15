@@ -10348,10 +10348,10 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // Auto-hide controls after 3s while playing in foreground (including Audio-Only mode) when no in-tree menu or slider drag is active
+    // Auto-hide controls after 3s in foreground (whether playing or paused, including Audio-Only mode)
+    // whenever no in-tree menu or slider drag is active
     LaunchedEffect(
         controlsVisible,
-        playerState.isPlaying,
         activeInTreeMenu,
         isDraggingSlider,
         lastInteractionTick,
@@ -10359,7 +10359,6 @@ fun BravoNativeYouTubePlayer(
     ) {
         if (isLifecycleStarted &&
             controlsVisible &&
-            playerState.isPlaying &&
             activeInTreeMenu == InTreePlayerMenu.NONE &&
             !isDraggingSlider
         ) {
@@ -10466,7 +10465,7 @@ fun BravoNativeYouTubePlayer(
         val shouldShowFullControls = !isShortsMode &&
             !isCompactMiniMode &&
             !isFullyMinimized &&
-            (controlsVisible || !playerState.isPlaying || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
+            (controlsVisible || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
             (playerState.isVideoReadyForDisplay || playerState.isPlaying)
         val controlsOverlayAlpha by animateFloatAsState(
             targetValue = if (shouldShowFullControls) 1f else 0f,
