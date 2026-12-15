@@ -10640,9 +10640,9 @@ fun BravoNativeYouTubePlayer(
                     currentIsVideoReady
 
                 val zone = when {
-                    downPos.x < widthF * 0.40f -> 1 // Left 40%: Brightness
-                    downPos.x > widthF * 0.60f -> 2 // Right 40%: Volume
-                    else -> 0 // Center 20%: Portrait minimize / Hold-for-2x / Tap
+                    downPos.x < widthF * 0.25f -> 1 // Outer left 25%: Brightness
+                    downPos.x > widthF * 0.75f -> 2 // Outer right 25%: Volume
+                    else -> 0 // Wide center 50% (0.25f..0.75f): Portrait minimize / Hold-for-2x / Tap
                 }
 
                 val canSwipeBrightnessOrVolume = gesturesActive && !inEdgeGuard && (zone == 1 || zone == 2)

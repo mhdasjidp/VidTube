@@ -1,8 +1,8 @@
 {
-  "versionCode": 244,
-  "versionName": "1.0.244",
-  "publishedAt": "2026-12-15T08:29:14Z",
+  "versionCode": 245,
+  "versionName": "1.0.245",
+  "publishedAt": "2026-12-15T08:35:27Z",
   "changelog": [
-    "Fixed multi-language Audio Track detection across both YT.Player and #movie_player with obfuscated Object.values() fallback, 1s-for-5s PLAYING polling, and cross-iframe postMessage bridging, and added a dedicated Audio Track pill alongside CC, Quality, and Speed in the player controls bar."
+    "Narrowed player brightness and volume vertical-swipe zones to the outer 25% left/right edges so the wide center 50% stays dedicated to swipe-down minimize without accidental brightness/volume triggers."
   ]
 }
