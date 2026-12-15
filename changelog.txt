@@ -1,2 +1,1 @@
-- Upgraded Shorts to a dedicated 2-instance native Media3 ExoPlayer pool with TextureView pre-decoding, strict audio exclusion, and immediate release on exit for 0ms swipes.
-- Added ShortsStreamResolver with multi-client InnerTube direct stream extraction and +1/+2/+3 lookahead prefetching without touching the regular video player.
+- Added multi-language Audio Track switching via the existing WebView JS bridge and an in-tree Audio Track picker inside the player settings panel (shown when multiple audio tracks are available).

@@ -70,8 +70,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
@@ -202,11 +204,20 @@ data class YouTubeCaptionTrack(
         }
 }
 
+@Immutable
+data class YouTubeAudioTrack(
+    val index: Int,
+    val name: String,
+    val id: String = "",
+    val isActive: Boolean = false
+)
+
 enum class InTreePlayerMenu {
     NONE,
     SUBTITLES,
     QUALITY,
-    SPEED
+    SPEED,
+    AUDIO_TRACK
 }
 
 @Immutable
@@ -240,6 +251,7 @@ data class NativePlayerUiState(
     val captionsEnabled: Boolean = false,
     val availableCaptionTracks: List<YouTubeCaptionTrack> = emptyList(),
     val activeCaptionLanguageCode: String? = null,
+    val availableAudioTracks: List<YouTubeAudioTrack> = emptyList(),
     val maxAudioQualityEnabled: Boolean = true,
     val audioFadeEnabled: Boolean = true,
     val backgroundDataSaverEnabled: Boolean = true,
@@ -255,7 +267,12 @@ data class NativePlayerUiState(
     val showReconnectLivePill: Boolean = false,
     val requestedInTreeMenu: InTreePlayerMenu = InTreePlayerMenu.NONE,
     val isInTreeMenuOpen: Boolean = false
-)
+) {
+    val activeAudioTrackLabel: String
+        get() = availableAudioTracks.firstOrNull { it.isActive }?.name
+            ?: availableAudioTracks.firstOrNull()?.name
+            ?: ""
+}
 
 enum class ShortsPlaybackSlot {
     SLOT_A,
@@ -627,6 +644,7 @@ object NativeYouTubePlayerEngine {
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
+            availableAudioTracks = emptyList(),
             maxAudioQualityEnabled = savedMaxAudio,
             audioFadeEnabled = savedAudioFade,
             backgroundDataSaverEnabled = savedBackgroundDataSaver,
@@ -2643,11 +2661,260 @@ object NativeYouTubePlayerEngine {
 
             window.__vidtubeScheduleDecoderWatchdog = scheduleDecoderWatchdog;
 
+            window.__vidtubeAudioTracks = [];
+            var lastAudioTracksReportSig = '';
+            var audioTrackRetryTimers = [];
+
+            function clearAudioTrackRetryTimers() {
+                for (var i = 0; i < audioTrackRetryTimers.length; i++) {
+                    try { clearTimeout(audioTrackRetryTimers[i]); } catch (_) {}
+                }
+                audioTrackRetryTimers = [];
+            }
+
+            function extractAudioTrackInfo(track, fallbackIdx) {
+                var name = '';
+                var id = '';
+                var isDefault = false;
+                if (!track) return { name: '', id: '', isDefault: false };
+                try {
+                    if (typeof track.getLanguageInfo === 'function') {
+                        var langInfo = track.getLanguageInfo();
+                        if (langInfo) {
+                            if (typeof langInfo.name === 'string' && langInfo.name.trim()) {
+                                name = langInfo.name.trim();
+                            }
+                            if (typeof langInfo.id === 'string' && langInfo.id.trim()) {
+                                id = langInfo.id.trim();
+                            }
+                            if (langInfo.isDefault === true) {
+                                isDefault = true;
+                            }
+                        }
+                    }
+                } catch (_) {}
+                try {
+                    if (!name) {
+                        var directName = track.displayName || track.name || track.languageName || '';
+                        if (typeof directName === 'string' && directName.trim()) {
+                            name = directName.trim();
+                        }
+                    }
+                    if (!id && typeof track.id === 'string' && track.id.trim()) {
+                        id = track.id.trim();
+                    }
+                    if (track.isDefault === true || track.audioIsDefault === true) {
+                        isDefault = true;
+                    }
+                } catch (_) {}
+                // Fallback for minified/obfuscated internal YouTube AudioTrack wrapper objects
+                if (!name || !id) {
+                    try {
+                        var keys = Object.keys(track);
+                        for (var k = 0; k < keys.length; k++) {
+                            var val = track[keys[k]];
+                            if (val && typeof val === 'object' && !Array.isArray(val)) {
+                                if (!name) {
+                                    var nestedName = val.name || val.displayName || val.languageName || '';
+                                    if (typeof nestedName === 'string' && nestedName.trim()) {
+                                        name = nestedName.trim();
+                                    }
+                                }
+                                if (!id && typeof val.id === 'string' && val.id.trim()) {
+                                    id = val.id.trim();
+                                }
+                                if (val.isDefault === true || val.audioIsDefault === true) {
+                                    isDefault = true;
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+                if (!name) {
+                    name = id || ('Track ' + (fallbackIdx + 1));
+                }
+                return { name: name, id: id, isDefault: isDefault };
+            }
+
+            function pollAndReportAudioTracks(forceReport) {
+                try {
+                    var player = document.getElementById('movie_player');
+                    if (!player || typeof player.getAvailableAudioTracks !== 'function') {
+                        return 0;
+                    }
+                    var vid = extractVideoKey(getActiveVideo());
+                    if (expectedVideoId && vid && vid !== 'default_video' && vid !== expectedVideoId) {
+                        return 0;
+                    }
+                    var tracks = player.getAvailableAudioTracks();
+                    if (!Array.isArray(tracks) || tracks.length === 0) {
+                        window.__vidtubeAudioTracks = [];
+                        if (forceReport && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                            var emptySig = vid + '|0';
+                            if (emptySig !== lastAudioTracksReportSig) {
+                                lastAudioTracksReportSig = emptySig;
+                                window.BravoPlayerBridge.onAudioTracksUpdated(String(vid || ''), '[]');
+                            }
+                        }
+                        return 0;
+                    }
+
+                    // Preserve exact internal JS track object references required by player.setAudioTrack(track)
+                    window.__vidtubeAudioTracks = tracks;
+
+                    var activeTrack = null;
+                    try {
+                        if (typeof player.getAudioTrack === 'function') {
+                            activeTrack = player.getAudioTrack();
+                        }
+                    } catch (_) {}
+                    var activeMeta = extractAudioTrackInfo(activeTrack, -1);
+
+                    var payload = [];
+                    var matchedActive = false;
+                    for (var i = 0; i < tracks.length; i++) {
+                        var t = tracks[i];
+                        var meta = extractAudioTrackInfo(t, i);
+                        var isActive = false;
+                        if (activeTrack && t === activeTrack) {
+                            isActive = true;
+                        } else if (activeMeta.id && meta.id && activeMeta.id === meta.id) {
+                            isActive = true;
+                        } else if (!activeMeta.id && activeMeta.name && meta.name && activeMeta.name === meta.name) {
+                            isActive = true;
+                        }
+                        if (isActive) matchedActive = true;
+                        payload.push({
+                            index: i,
+                            name: meta.name,
+                            id: meta.id,
+                            isActive: isActive
+                        });
+                    }
+                    if (!matchedActive && payload.length > 0) {
+                        var defIdx = 0;
+                        for (var j = 0; j < tracks.length; j++) {
+                            if (extractAudioTrackInfo(tracks[j], j).isDefault) {
+                                defIdx = j;
+                                break;
+                            }
+                        }
+                        payload[defIdx].isActive = true;
+                    }
+
+                    var json = JSON.stringify(payload);
+                    var sig = vid + '|' + json;
+                    if (forceReport || sig !== lastAudioTracksReportSig) {
+                        lastAudioTracksReportSig = sig;
+                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                            window.BravoPlayerBridge.onAudioTracksUpdated(String(vid || ''), json);
+                        }
+                    }
+                    return tracks.length;
+                } catch (_) {}
+                return 0;
+            }
+
+            function scheduleAudioTrackPolling(resetTracks) {
+                if (resetTracks) {
+                    window.__vidtubeAudioTracks = [];
+                    lastAudioTracksReportSig = '';
+                }
+                clearAudioTrackRetryTimers();
+                var delays = [150, 650, 1500, 2800, 4500];
+                for (var i = 0; i < delays.length; i++) {
+                    (function(delayMs, isLast) {
+                        var tid = setTimeout(function() {
+                            var count = pollAndReportAudioTracks(isLast);
+                            if (count > 1) {
+                                // One confirmation re-check in case active track settles slightly after load
+                                var confirmId = setTimeout(function() {
+                                    pollAndReportAudioTracks(false);
+                                }, 600);
+                                audioTrackRetryTimers.push(confirmId);
+                            }
+                        }, delayMs);
+                        audioTrackRetryTimers.push(tid);
+                    })(delays[i], i === delays.length - 1);
+                }
+            }
+
+            window.__vidtubePollAudioTracks = function() {
+                pollAndReportAudioTracks(true);
+            };
+
+            window.__vidtubeSetAudioTrack = function(index) {
+                var idx = Number(index);
+                if (!isFinite(idx) || idx < 0) return false;
+                idx = Math.floor(idx);
+                var player = document.getElementById('movie_player');
+                var tracks = window.__vidtubeAudioTracks;
+                if (!player || typeof player.setAudioTrack !== 'function') return false;
+                if (!Array.isArray(tracks) || idx >= tracks.length) {
+                    pollAndReportAudioTracks(false);
+                    tracks = window.__vidtubeAudioTracks;
+                }
+                if (!Array.isArray(tracks) || idx >= tracks.length || !tracks[idx]) return false;
+
+                var v = getActiveVideo();
+                var wasPlaying = false;
+                var savedTime = 0;
+                try {
+                    var pst = (typeof player.getPlayerState === 'function') ? player.getPlayerState() : -1;
+                    wasPlaying = (pst === 1 || pst === 3) || (v ? (!v.paused && !v.ended) : false);
+                    if (typeof player.getCurrentTime === 'function') {
+                        savedTime = Number(player.getCurrentTime()) || 0;
+                    } else if (v) {
+                        savedTime = Number(v.currentTime) || 0;
+                    }
+                } catch (_) {}
+
+                try {
+                    player.setAudioTrack(tracks[idx]);
+                } catch (_) {
+                    return false;
+                }
+
+                // Preserve playback position and playing state seamlessly after switching audio track
+                setTimeout(function() {
+                    try {
+                        var p2 = document.getElementById('movie_player');
+                        var v2 = getActiveVideo();
+                        if (savedTime > 0.5 && p2 && typeof p2.getCurrentTime === 'function') {
+                            var nowTime = Number(p2.getCurrentTime()) || 0;
+                            if (nowTime < 0.25 && Math.abs(nowTime - savedTime) > 1.5 && typeof p2.seekTo === 'function') {
+                                p2.seekTo(savedTime, true);
+                            }
+                        }
+                        if (wasPlaying) {
+                            if (p2 && typeof p2.playVideo === 'function') {
+                                var st2 = (typeof p2.getPlayerState === 'function') ? p2.getPlayerState() : -1;
+                                if (st2 !== 1 && st2 !== 3) {
+                                    p2.playVideo();
+                                }
+                            } else if (v2 && v2.paused) {
+                                var playPromise = v2.play();
+                                if (playPromise && typeof playPromise.catch === 'function') {
+                                    playPromise.catch(function() {});
+                                }
+                            }
+                        }
+                        pollAndReportAudioTracks(true);
+                    } catch (_) {}
+                }, 180);
+
+                setTimeout(function() {
+                    pollAndReportAudioTracks(true);
+                }, 650);
+                return true;
+            };
+
             function onVideoPlaying(e) {
                 var t = e && e.target;
                 if (!t || t.tagName !== 'VIDEO') return;
                 checkAndReportFirstDecodedFrame(t);
                 scheduleDecoderWatchdog();
+                scheduleAudioTrackPolling(false);
             }
 
             function onVideoFrameCandidate(e) {
@@ -2656,8 +2923,15 @@ object NativeYouTubePlayerEngine {
                 checkAndReportFirstDecodedFrame(t);
             }
 
+            function onVideoLoadedMetadata(e) {
+                var t = e && e.target;
+                if (!t || t.tagName !== 'VIDEO') return;
+                scheduleAudioTrackPolling(false);
+            }
+
             document.addEventListener('playing', onVideoPlaying, true);
             document.addEventListener('timeupdate', onVideoFrameCandidate, true);
+            document.addEventListener('loadedmetadata', onVideoLoadedMetadata, true);
 
             window.addEventListener('message', function(ev) {
                 if (!ev || !ev.data) return;
@@ -2668,12 +2942,24 @@ object NativeYouTubePlayerEngine {
                     if (data && data.__vidtubeResetFirstFrameKey === true) {
                         expectedVideoId = data.videoId ? String(data.videoId).trim() : '';
                         firstFrameReportedKey = '';
+                        scheduleAudioTrackPolling(true);
                         return;
                     }
                     if (data && data.__vidtubeTriggerDecoderWatchdog === true) {
                         var v = getActiveVideo();
                         checkAndReportFirstDecodedFrame(v, data.videoId);
                         scheduleDecoderWatchdog(data.videoId);
+                        scheduleAudioTrackPolling(false);
+                        return;
+                    }
+                    if (data && data.__vidtubePollAudioTracks === true) {
+                        pollAndReportAudioTracks(true);
+                        return;
+                    }
+                    if (data && data.__vidtubeSetAudioTrackCommand === true) {
+                        if (typeof window.__vidtubeSetAudioTrack === 'function') {
+                            window.__vidtubeSetAudioTrack(data.index);
+                        }
                     }
                 } catch (_) {}
             }, false);
@@ -3917,6 +4203,47 @@ object NativeYouTubePlayerEngine {
         }
 
         @JavascriptInterface
+        fun onAudioTracksUpdated(reportedVideoId: String, tracksJson: String) {
+            mainHandler.post {
+                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
+                val current = _state.value
+                val cleanVid = reportedVideoId.trim()
+                if (cleanVid.isNotEmpty() &&
+                    cleanVid != "default_video" &&
+                    !current.videoId.isNullOrBlank() &&
+                    cleanVid != current.videoId
+                ) {
+                    return@post
+                }
+                val parsedTracks = buildList {
+                    runCatching {
+                        val arr = JSONArray(tracksJson.ifBlank { "[]" })
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val idx = obj.optInt("index", i)
+                            val name = obj.optString("name").trim()
+                            val id = obj.optString("id").trim()
+                            val isActive = obj.optBoolean("isActive", false)
+                            if (idx >= 0 && (name.isNotEmpty() || id.isNotEmpty())) {
+                                add(
+                                    YouTubeAudioTrack(
+                                        index = idx,
+                                        name = name.ifEmpty { id },
+                                        id = id,
+                                        isActive = isActive
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                if (parsedTracks != current.availableAudioTracks) {
+                    _state.value = current.copy(availableAudioTracks = parsedTracks)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onPlayerError(errorCode: Int) {
             mainHandler.post {
                 if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
@@ -4580,6 +4907,7 @@ object NativeYouTubePlayerEngine {
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
+            availableAudioTracks = emptyList(),
             isLive = isLive,
             isDvrEnabled = false,
             isAtLiveEdge = true,
@@ -4831,6 +5159,7 @@ object NativeYouTubePlayerEngine {
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
+            availableAudioTracks = emptyList(),
             isPlaying = false,
             isBuffering = true,
             isVideoReadyForDisplay = false,
@@ -6064,6 +6393,38 @@ object NativeYouTubePlayerEngine {
 
                     window.bravoSetCaptions = window.__vidtubeSetCaptions;
 
+                    window.__vidtubeSetAudioTrack = function(index) {
+                        var idx = Number(index);
+                        if (!isFinite(idx) || idx < 0) return false;
+                        idx = Math.floor(idx);
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify({
+                                __vidtubeSetAudioTrackCommand: true,
+                                index: idx
+                            });
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                            return true;
+                        } catch (_) {}
+                        return false;
+                    };
+
+                    window.__vidtubePollAudioTracks = function() {
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify({ __vidtubePollAudioTracks: true });
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                        } catch (_) {}
+                    };
+
                     window.bravoSetQuality = function(level, skipSeekFlush) {
                         var nextPref = String(level || window.__vidtubePreferredQuality || window.__bravoPreferredQuality || 'medium').trim();
                         if (!nextPref || nextPref === 'null') nextPref = 'medium';
@@ -6902,6 +7263,65 @@ object NativeYouTubePlayerEngine {
                     window.__vidtubeSetCaptions($enabled, $langJs);
                 } else if (typeof window.bravoSetCaptions === 'function') {
                     window.bravoSetCaptions($enabled, $langJs);
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    /**
+     * Switches the active multi-language audio track inside the single `BackgroundAwareWebView`
+     * via `window.__vidtubeSetAudioTrack(index)`, preserving playback state seamlessly.
+     */
+    fun selectAudioTrack(index: Int) {
+        val current = _state.value
+        if (index < 0 || current.availableAudioTracks.none { it.index == index }) return
+        val updatedTracks = current.availableAudioTracks.map { track ->
+            track.copy(isActive = track.index == index)
+        }
+        _state.value = current.copy(availableAudioTracks = updatedTracks)
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                if (typeof window.__vidtubeSetAudioTrack === 'function') {
+                    window.__vidtubeSetAudioTrack($index);
+                } else {
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({ __vidtubeSetAudioTrackCommand: true, index: $index });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                            }
+                        }
+                    } catch (_) {}
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    /**
+     * Requests a fresh non-intrusive poll of `movie_player.getAvailableAudioTracks()`.
+     */
+    fun refreshAudioTracks() {
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                if (typeof window.__vidtubePollAudioTracks === 'function') {
+                    window.__vidtubePollAudioTracks();
+                } else {
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        var msg = JSON.stringify({ __vidtubePollAudioTracks: true });
+                        for (var i = 0; i < frames.length; i++) {
+                            if (frames[i] && frames[i].contentWindow) {
+                                frames[i].contentWindow.postMessage(msg, '*');
+                            }
+                        }
+                    } catch (_) {}
                 }
             })();
             """.trimIndent(),
@@ -7959,6 +8379,7 @@ object NativeYouTubePlayerEngine {
             captionsEnabled = false,
             availableCaptionTracks = emptyList(),
             activeCaptionLanguageCode = null,
+            availableAudioTracks = emptyList(),
             maxAudioQualityEnabled = current.maxAudioQualityEnabled,
             audioFadeEnabled = current.audioFadeEnabled,
             backgroundDataSaverEnabled = current.backgroundDataSaverEnabled,
@@ -9458,6 +9879,15 @@ fun BravoNativeYouTubePlayer(
         lastControlInteractionMs = SystemClock.uptimeMillis()
         lastInteractionTick = System.currentTimeMillis()
         NativeYouTubePlayerEngine.setInTreeMenuOpen(activeInTreeMenu != InTreePlayerMenu.NONE)
+        if (activeInTreeMenu == InTreePlayerMenu.QUALITY || activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
+            NativeYouTubePlayerEngine.refreshAudioTracks()
+        }
+    }
+
+    LaunchedEffect(playerState.videoId) {
+        if (activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
+            activeInTreeMenu = InTreePlayerMenu.NONE
+        }
     }
 
     LaunchedEffect(playerState.requestedInTreeMenu) {
@@ -9526,7 +9956,9 @@ fun BravoNativeYouTubePlayer(
     // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
     BackHandler(enabled = !isShortsMode && (playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE)) {
         markControlInteraction()
-        if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+        if (activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
+            activeInTreeMenu = InTreePlayerMenu.QUALITY
+        } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
             activeInTreeMenu = InTreePlayerMenu.NONE
         } else {
             NativeYouTubePlayerEngine.setFullscreen(false)
@@ -10620,11 +11052,30 @@ fun BravoNativeYouTubePlayer(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
+                                if (activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
+                                    IconButton(
+                                        onClick = {
+                                            markControlInteraction()
+                                            activeInTreeMenu = InTreePlayerMenu.QUALITY
+                                        },
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .testTag("native_yt_audio_track_back_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "Back to settings",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = when (activeInTreeMenu) {
                                         InTreePlayerMenu.SUBTITLES -> "Subtitles (CC)"
                                         InTreePlayerMenu.QUALITY -> "Video Quality"
                                         InTreePlayerMenu.SPEED -> "Playback Speed"
+                                        InTreePlayerMenu.AUDIO_TRACK -> "Audio Track"
                                         InTreePlayerMenu.NONE -> ""
                                     },
                                     style = MaterialTheme.typography.labelLarge.copy(
@@ -10693,6 +11144,7 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
 
+                        if (activeInTreeMenu != InTreePlayerMenu.AUDIO_TRACK) {
                         Spacer(modifier = Modifier.height(6.dp))
                         // In-Tree Tab Switcher: Subtitles | Quality | Speed
                         Row(
@@ -10743,6 +11195,7 @@ fun BravoNativeYouTubePlayer(
                                     }
                                 }
                             }
+                        }
                         }
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -10951,6 +11404,80 @@ fun BravoNativeYouTubePlayer(
                                     Spacer(modifier = Modifier.height(3.dp))
                                     HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
                                     Spacer(modifier = Modifier.height(2.dp))
+
+                                    // Multi-Language Audio Track row (shown ONLY when the video has > 1 available audio track)
+                                    if (playerState.availableAudioTracks.size > 1) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = playerPillFill,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                Color(0xFF38BDF8).copy(alpha = 0.55f)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    markControlInteraction()
+                                                    activeInTreeMenu = InTreePlayerMenu.AUDIO_TRACK
+                                                }
+                                                .testTag("native_yt_audio_track_row")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Language,
+                                                        contentDescription = "Audio Track",
+                                                        tint = Color(0xFF38BDF8),
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Audio Track",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 11.sp
+                                                        ),
+                                                        color = Color.White,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = playerState.activeAudioTrackLabel.ifBlank { "Default" },
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = JetBrainsMonoFontFamily,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            fontSize = 10.sp
+                                                        ),
+                                                        color = Color(0xFFCBD5E1),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.widthIn(max = 135.dp)
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ChevronRight,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFFCBD5E1),
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                    }
 
                                     // Persisted High-Quality Audio (Max Bitrate) setting (default ON) inside in-tree dark frosted overlay
                                     Surface(
@@ -11174,6 +11701,68 @@ fun BravoNativeYouTubePlayer(
                                                     ),
                                                     color = Color.White
                                                 )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            InTreePlayerMenu.AUDIO_TRACK -> {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0xCC11161F), RoundedCornerShape(10.dp))
+                                        .padding(6.dp)
+                                        .testTag("native_yt_audio_track_list")
+                                ) {
+                                    playerState.availableAudioTracks.forEach { track ->
+                                        val isSelected = track.isActive
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (isSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    markControlInteraction()
+                                                    NativeYouTubePlayerEngine.selectAudioTrack(track.index)
+                                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                                }
+                                                .testTag("native_yt_audio_track_option_${track.index}")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                            ) {
+                                                Text(
+                                                    text = track.name,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        fontSize = 11.sp
+                                                    ),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    color = Color.White,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (isSelected) {
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "Active audio track",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
