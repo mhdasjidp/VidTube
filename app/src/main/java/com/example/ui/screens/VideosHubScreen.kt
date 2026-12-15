@@ -23,6 +23,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -4573,6 +4574,12 @@ private fun NativeVideoWatchOverlay(
         } else {
             containerWidth
         }
+        val playerResizeSpringSpec = remember {
+            spring<Dp>(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        }
         val expandedPlayerWidth = leftColumnWidth
         val targetExpandedPlayerHeight = if (playerState.isPortraitVideo) {
             val clampedPortraitAspect = playerState.videoAspectRatio.coerceIn(0.72f, 0.95f)
@@ -4590,9 +4597,58 @@ private fun NativeVideoWatchOverlay(
         }
         val expandedPlayerHeight by animateDpAsState(
             targetValue = targetExpandedPlayerHeight,
-            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            animationSpec = playerResizeSpringSpec,
             label = "watch_adaptive_expanded_player_height"
         )
+        val targetPlayerStageWidth = if (isInPipMode || playerState.isFullscreen) {
+            containerWidth
+        } else {
+            expandedPlayerWidth
+        }
+        val targetPlayerStageHeight = if (isInPipMode || playerState.isFullscreen) {
+            containerHeight
+        } else {
+            targetExpandedPlayerHeight
+        }
+        val animatedPlayerStageWidth by animateDpAsState(
+            targetValue = targetPlayerStageWidth,
+            animationSpec = if (isInPipMode) snap() else playerResizeSpringSpec,
+            label = "watch_player_stage_width"
+        )
+        val animatedPlayerStageHeight by animateDpAsState(
+            targetValue = targetPlayerStageHeight,
+            animationSpec = if (isInPipMode) snap() else playerResizeSpringSpec,
+            label = "watch_player_stage_height"
+        )
+        var isLiveFullscreenSwiping by remember { mutableStateOf(false) }
+        var isLiveSwipingToEnterFullscreen by remember { mutableStateOf(false) }
+        val liveFullscreenSwipeOffsetPx = remember { Animatable(0f) }
+        val maxFullscreenSwipePreviewPx = with(density) { 120.dp.toPx().coerceAtLeast(1f) }
+        LaunchedEffect(isInPipMode) {
+            if (isInPipMode) {
+                isLiveFullscreenSwiping = false
+                liveFullscreenSwipeOffsetPx.snapTo(0f)
+            }
+        }
+        val liveSwipePx = if (isInPipMode) 0f else liveFullscreenSwipeOffsetPx.value
+        val livePreviewExpandDp = if (isLiveSwipingToEnterFullscreen && liveSwipePx < -0.5f) {
+            with(density) { (-liveSwipePx).toDp() }
+        } else {
+            0.dp
+        }
+        val liveExitShrinkDp = if (!isLiveSwipingToEnterFullscreen && liveSwipePx > 0.5f && playerState.isFullscreen) {
+            with(density) { (liveSwipePx * 0.22f).toDp() }
+        } else {
+            0.dp
+        }
+        val activeStageWidth = animatedPlayerStageWidth.coerceIn(1.dp, containerWidth.coerceAtLeast(1.dp))
+        val activeStageHeight = (animatedPlayerStageHeight + livePreviewExpandDp - liveExitShrinkDp)
+            .coerceIn(1.dp, containerHeight.coerceAtLeast(1.dp))
+        val isFullscreenTransitionSettled = playerState.isFullscreen &&
+            !isLiveFullscreenSwiping &&
+            kotlin.math.abs(liveSwipePx) <= 0.5f &&
+            (containerWidth - activeStageWidth) <= 1.dp &&
+            (containerHeight - activeStageHeight) <= 1.dp
         val expandedPlayerLeftX = 0.dp
         val expandedPlayerTopY = 0.dp
 
@@ -5090,8 +5146,15 @@ private fun NativeVideoWatchOverlay(
 
         // Layer 0 (Watch Backdrop + Watch Content Below / Beside Player):
         // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
-        if (!isInPipMode && !playerState.isFullscreen && expandFraction > 0.01f) {
-            val contentAlpha = ((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f)
+        // Stays mounted while fullscreen height animates or live swipe-down is active so the feed never flashes behind the player.
+        val fullscreenBackdropContentAlpha by animateFloatAsState(
+            targetValue = if (playerState.isFullscreen && liveSwipePx <= 0.5f) 0f else 1f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "watch_fullscreen_layer0_alpha"
+        )
+        if (!isInPipMode && (!playerState.isFullscreen || !isFullscreenTransitionSettled) && expandFraction > 0.01f) {
+            val contentAlpha = (((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f) * fullscreenBackdropContentAlpha)
+                .coerceIn(0f, 1f)
             val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
 
             // Subtle backdrop reveal of the home feed behind the watch sheet during swipe-down
@@ -5099,9 +5162,9 @@ private fun NativeVideoWatchOverlay(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = expandFraction }
-                    .background(colorScheme.background)
+                    .background(if (playerState.isFullscreen) Color.Black else colorScheme.background)
                     .clickable(
-                        enabled = expandFraction > 0.5f,
+                        enabled = !playerState.isFullscreen && expandFraction > 0.5f,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) { /* consume background taps while expanded */ }
@@ -5522,36 +5585,20 @@ private fun NativeVideoWatchOverlay(
         // rounded corners while Chromium continues decoding audio at 100% reliability.
         val miniProgress = (1f - expandFraction).coerceIn(0f, 1f)
         val trackedPlayerBounds = playerTargetBoundsState.value
-        val resolvedExpandedWidth = (if (trackedPlayerBounds.width > 0) {
-            with(density) { trackedPlayerBounds.width.toDp() }
-        } else {
-            expandedPlayerWidth
-        }).coerceAtLeast(1.dp)
-        val resolvedExpandedHeight = (if (trackedPlayerBounds.height > 0) {
-            with(density) { trackedPlayerBounds.height.toDp() }
-        } else {
-            expandedPlayerHeight
-        }).coerceAtLeast(1.dp)
-        val expandedPlayerWidthPx = if (trackedPlayerBounds.width > 0) {
-            trackedPlayerBounds.width.toFloat().coerceAtLeast(1f)
-        } else {
-            with(density) { expandedPlayerWidth.toPx().coerceAtLeast(1f) }
-        }
-        val expandedPlayerHeightPx = if (trackedPlayerBounds.height > 0) {
-            trackedPlayerBounds.height.toFloat().coerceAtLeast(1f)
-        } else {
-            with(density) { expandedPlayerHeight.toPx().coerceAtLeast(1f) }
-        }
+        val resolvedExpandedWidth = expandedPlayerWidth.coerceAtLeast(1.dp)
+        val resolvedExpandedHeight = expandedPlayerHeight.coerceAtLeast(1.dp)
+        val expandedPlayerWidthPx = with(density) { resolvedExpandedWidth.toPx().coerceAtLeast(1f) }
+        val expandedPlayerHeightPx = with(density) { resolvedExpandedHeight.toPx().coerceAtLeast(1f) }
         val miniVideoWidthPx = with(density) { miniPlayerVideoWidth.toPx().coerceAtLeast(1f) }
         val miniVideoHeightPx = with(density) { miniPlayerVideoHeight.toPx().coerceAtLeast(1f) }
         val miniOffsetXPx = with(density) { (miniBarLeftX + 6.dp).toPx() }
         val miniOffsetYPx = with(density) { (miniBarTopY + 6.dp).toPx() }
-        val expandedLeftXPx = if (trackedPlayerBounds.width > 0) {
+        val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullscreen) {
             trackedPlayerBounds.left.toFloat()
         } else {
             with(density) { expandedPlayerLeftX.toPx() }
         }
-        val expandedTopYPx = if (trackedPlayerBounds.height > 0) {
+        val expandedTopYPx = if (trackedPlayerBounds.height > 0 && !playerState.isFullscreen) {
             trackedPlayerBounds.top.toFloat()
         } else {
             with(density) { expandedPlayerTopY.toPx() }
@@ -5573,18 +5620,39 @@ private fun NativeVideoWatchOverlay(
         }
 
         val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
+        val liveFullscreenTranslationYPx = when {
+            isLiveSwipingToEnterFullscreen && liveSwipePx < -0.5f -> liveSwipePx * 0.10f
+            !isLiveSwipingToEnterFullscreen && liveSwipePx > 0.5f -> liveSwipePx
+            else -> 0f
+        }
+        val hasLiveFullscreenTranslation = kotlin.math.abs(liveFullscreenTranslationYPx) > 0.5f
         val playerBoxModifier = when {
-            isInPipMode || playerState.isFullscreen -> {
+            isInPipMode || isFullscreenTransitionSettled -> {
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
             }
-            isRestingExpanded -> {
-                // Resting expanded Watch player (phone portrait & tablet 2-column):
+            playerState.isFullscreen || isRestingExpanded -> {
+                // Smoothly spring-animated player stage across standard 16:9 inline, tall portrait inline,
+                // and fullscreen without EVER detaching or recreating BackgroundAwareWebView.
                 // NEVER apply graphicsLayer alpha/clip or 0.dp sizing over the AndroidView hardware surface.
                 Modifier
-                    .offset { IntOffset(expandedLeftXPx.roundToInt(), expandedTopYPx.roundToInt()) }
-                    .size(width = resolvedExpandedWidth, height = resolvedExpandedHeight)
+                    .offset {
+                        IntOffset(
+                            if (playerState.isFullscreen) 0 else expandedLeftXPx.roundToInt(),
+                            if (playerState.isFullscreen) 0 else expandedTopYPx.roundToInt()
+                        )
+                    }
+                    .size(width = activeStageWidth, height = activeStageHeight)
+                    .then(
+                        if (hasLiveFullscreenTranslation) {
+                            Modifier.graphicsLayer {
+                                translationY = liveFullscreenTranslationYPx
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
                     .background(Color.Black)
             }
             else -> {
@@ -5651,6 +5719,32 @@ private fun NativeVideoWatchOverlay(
                 onPortraitVerticalDragEnd = { velocityY ->
                     if (!isInPipMode) {
                         handleVerticalDragEnd(velocityY)
+                    }
+                },
+                onFullscreenSwipeDragDelta = { isEntering, totalDyPx ->
+                    if (!isInPipMode && totalDyPx.isFinite()) {
+                        isLiveFullscreenSwiping = true
+                        isLiveSwipingToEnterFullscreen = isEntering
+                        val damped = if (isEntering) {
+                            (totalDyPx * 0.45f).coerceIn(-maxFullscreenSwipePreviewPx, 0f)
+                        } else {
+                            (totalDyPx * 0.40f).coerceIn(0f, maxFullscreenSwipePreviewPx)
+                        }
+                        coroutineScope.launch {
+                            liveFullscreenSwipeOffsetPx.snapTo(damped)
+                        }
+                    }
+                },
+                onFullscreenSwipeDragEnd = { _, _ ->
+                    isLiveFullscreenSwiping = false
+                    coroutineScope.launch {
+                        liveFullscreenSwipeOffsetPx.animateTo(
+                            targetValue = 0f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
                     }
                 },
                 onCompactMiniPlayerTap = {

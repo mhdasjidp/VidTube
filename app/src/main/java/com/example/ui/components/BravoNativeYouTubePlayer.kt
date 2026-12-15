@@ -58,16 +58,24 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -8729,6 +8737,8 @@ fun BravoNativeYouTubePlayer(
     isFullyMinimized: Boolean = false,
     onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
     onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
+    onFullscreenSwipeDragDelta: ((isEnteringFullscreen: Boolean, totalDyPx: Float) -> Unit)? = null,
+    onFullscreenSwipeDragEnd: ((isEnteringFullscreen: Boolean, committed: Boolean) -> Unit)? = null,
     onCompactMiniPlayerTap: (() -> Unit)? = null,
     showManualPipButton: Boolean = false,
     onEnterPip: (() -> Unit)? = null
@@ -9465,6 +9475,8 @@ fun BravoNativeYouTubePlayer(
         val currentActiveInTreeMenu by rememberUpdatedState(activeInTreeMenu)
         val currentDragDeltaCallback by rememberUpdatedState(onPortraitVerticalDragDelta)
         val currentDragEndCallback by rememberUpdatedState(onPortraitVerticalDragEnd)
+        val currentFullscreenSwipeDeltaCallback by rememberUpdatedState(onFullscreenSwipeDragDelta)
+        val currentFullscreenSwipeEndCallback by rememberUpdatedState(onFullscreenSwipeDragEnd)
         val currentMiniTapCallback by rememberUpdatedState(onCompactMiniPlayerTap)
 
         fun buildPlayerGestureModifier(isControlsOverlayLayer: Boolean): Modifier = Modifier.pointerInput(isControlsOverlayLayer) {
@@ -9653,6 +9665,9 @@ fun BravoNativeYouTubePlayer(
                                     lastSwipeTotalDy = totalDy
                                     change.consume()
                                     velocityTracker.addPosition(change.uptimeMillis, pos)
+                                    if (totalDy.isFinite()) {
+                                        currentFullscreenSwipeDeltaCallback?.invoke(true, totalDy)
+                                    }
                                 } else if (canFullscreenSwipeDownExit && verticalDominates && totalDy > 0f) {
                                     mode = 7
                                     velocityTracker.resetTracking()
@@ -9660,6 +9675,9 @@ fun BravoNativeYouTubePlayer(
                                     lastSwipeTotalDy = totalDy
                                     change.consume()
                                     velocityTracker.addPosition(change.uptimeMillis, pos)
+                                    if (totalDy.isFinite()) {
+                                        currentFullscreenSwipeDeltaCallback?.invoke(false, totalDy)
+                                    }
                                 } else {
                                     mode = 5
                                     break
@@ -9706,6 +9724,7 @@ fun BravoNativeYouTubePlayer(
                             }
                         } else if (mode == 6 || mode == 7) {
                             if (change.isConsumed || (mode == 7 && currentFullscreenZoomTarget > 1.01f)) {
+                                currentFullscreenSwipeEndCallback?.invoke(mode == 6, false)
                                 mode = 5
                                 break
                             }
@@ -9715,6 +9734,9 @@ fun BravoNativeYouTubePlayer(
                             val trackedVel = velocityTracker.calculateVelocity().y
                             if (trackedVel.isFinite()) {
                                 lastVelocityY = trackedVel
+                            }
+                            if (totalDy.isFinite()) {
+                                currentFullscreenSwipeDeltaCallback?.invoke(mode == 6, totalDy)
                             }
                         }
                     }
@@ -9744,13 +9766,14 @@ fun BravoNativeYouTubePlayer(
                             } else {
                                 lastVelocityY
                             }
-                            if (!currentIsFullscreen &&
+                            val shouldEnterFullscreen = !currentIsFullscreen &&
                                 (lastSwipeTotalDy <= -swipeFullscreenDistancePx ||
                                     (finalVel < -500f && lastSwipeTotalDy <= -swipeFullscreenMinFlickPx))
-                            ) {
+                            if (shouldEnterFullscreen) {
                                 markControlInteraction()
                                 NativeYouTubePlayerEngine.setFullscreen(true)
                             }
+                            currentFullscreenSwipeEndCallback?.invoke(true, shouldEnterFullscreen)
                         }
                         7 -> {
                             val trackedVel = velocityTracker.calculateVelocity().y
@@ -9759,14 +9782,15 @@ fun BravoNativeYouTubePlayer(
                             } else {
                                 lastVelocityY
                             }
-                            if (currentIsFullscreen &&
+                            val shouldExitFullscreen = currentIsFullscreen &&
                                 currentFullscreenZoomTarget <= 1.01f &&
                                 (lastSwipeTotalDy >= swipeFullscreenDistancePx ||
                                     (finalVel > 500f && lastSwipeTotalDy >= swipeFullscreenMinFlickPx))
-                            ) {
+                            if (shouldExitFullscreen) {
                                 markControlInteraction()
                                 NativeYouTubePlayerEngine.setFullscreen(false)
                             }
+                            currentFullscreenSwipeEndCallback?.invoke(false, shouldExitFullscreen)
                         }
                     }
                 }
@@ -9798,13 +9822,33 @@ fun BravoNativeYouTubePlayer(
         val playerPanelChipUnselected = Color(0xFF1E2636)
 
         // 4. Native Bravo Video Controls Overlay (subtle translucent scrim when tapped open, transparent when hidden)
+        val isLandscapeFullscreen = playerState.isFullscreen && !playerState.isPortraitVideo
+        val fullscreenTopSafeModifier = if (playerState.isFullscreen) {
+            Modifier.windowInsetsPadding(
+                WindowInsets.statusBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+            )
+        } else {
+            Modifier
+        }
+        val fullscreenBottomSafeModifier = if (playerState.isFullscreen) {
+            Modifier.windowInsetsPadding(
+                WindowInsets.navigationBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+            )
+        } else {
+            Modifier
+        }
+
         if (controlsOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(3f)
                     .graphicsLayer { alpha = controlsOverlayAlpha }
-                    .background(if (shouldShowFullControls) Color(0x55000000) else Color.Transparent)
+                    .background(if (shouldShowFullControls) Color(0x4A000000) else Color.Transparent)
                     .then(
                         if (shouldShowFullControls) {
                             buildPlayerGestureModifier(isControlsOverlayLayer = true)
@@ -9813,54 +9857,67 @@ fun BravoNativeYouTubePlayer(
                         }
                     )
             ) {
-                // Top Control Row:
-                // Left: Compact AD-FREE pill + single-line ellipsized video title ONLY in Landscape Fullscreen
-                // Right: CC (Subtitles), Quality (360p / 1080p / Max), Speed (1x), and compact Web Player pill
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                // Top Control Bar anchored strictly at TopCenter with fullscreen status-bar / cutout safe-area padding
+                // and a smooth top gradient scrim so pills never crowd or collide with camera cutouts.
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0x99000000), Color.Transparent)
+                            )
+                        )
+                        .then(fullscreenTopSafeModifier)
+                        .padding(
+                            start = 10.dp,
+                            end = 10.dp,
+                            top = if (playerState.isFullscreen) 12.dp else 8.dp,
+                            bottom = 10.dp
+                        )
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = if (playerState.isFullscreen) {
-                            Modifier
-                                .weight(1f)
-                                .padding(end = 8.dp)
-                        } else {
-                            Modifier.padding(end = 6.dp)
-                        }
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = playerPillActiveEmerald,
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = if (isLandscapeFullscreen) {
+                                Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
+                            } else {
+                                Modifier.padding(end = 6.dp)
+                            }
                         ) {
-                            Text(
-                                text = "AD-FREE",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 9.sp
-                                ),
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = playerPillActiveEmerald,
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                            ) {
+                                Text(
+                                    text = "AD-FREE",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.sp
+                                    ),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (isLandscapeFullscreen) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = playerState.stream?.title ?: "Loading video…",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        if (playerState.isFullscreen) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = playerState.stream?.title ?: "Loading video…",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -10002,7 +10059,7 @@ fun BravoNativeYouTubePlayer(
                         // Multi-Language Audio Track Selector Pill (shown alongside CC, Quality & Speed when > 1 track)
                         if (playerState.availableAudioTracks.size > 1) {
                             val audioTrackMenuOpen = activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
-                            val audioTrackPillLabel = if (playerState.isFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
+                            val audioTrackPillLabel = if (isLandscapeFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
                                 playerState.activeAudioTrackLabel.split(" ").firstOrNull().orEmpty().take(10).ifBlank { "Audio" }
                             } else {
                                 "Audio"
@@ -10187,7 +10244,7 @@ fun BravoNativeYouTubePlayer(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (playerState.isFullscreen) "Web Player" else "Web",
+                                    text = if (isLandscapeFullscreen) "Web Player" else "Web",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 12.sp
@@ -10197,6 +10254,7 @@ fun BravoNativeYouTubePlayer(
                                 )
                             }
                         }
+                    }
                     }
                 }
 
@@ -10340,32 +10398,48 @@ fun BravoNativeYouTubePlayer(
 
                 // Bottom Bar isolated in a tiny leaf composable so playback progress ticks & scrub drag offsets
                 // NEVER recompose the outer player, Watch sheet, Up Next list, Comments, or feed grids.
-                BravoPlayerBottomSeekbarSection(
-                    isLive = playerState.isLive,
-                    isDvrEnabled = playerState.isDvrEnabled,
-                    isAtLiveEdge = playerState.isAtLiveEdge,
-                    isMuted = playerState.isMuted,
-                    isFullscreen = playerState.isFullscreen,
-                    isDraggingSlider = isDraggingSlider,
-                    lastControlInteractionMs = lastControlInteractionMs,
-                    playerPillFill = playerPillFill,
-                    playerPillBorder = playerPillBorder,
-                    playerPillActiveBlue = playerPillActiveBlue,
-                    playerLiveCrimson = playerLiveCrimson,
-                    playerTrackActive = playerTrackActive,
-                    playerTrackBuffered = playerTrackBuffered,
-                    playerTrackInactive = playerTrackInactive,
-                    onDraggingSliderChanged = { dragging ->
-                        isDraggingSlider = dragging
-                        lastInteractionTick = System.currentTimeMillis()
-                    },
-                    onMarkControlInteraction = markControlInteraction,
-                    onClearInTreeMenu = { activeInTreeMenu = InTreePlayerMenu.NONE },
+                // Anchored strictly at BottomCenter with fullscreen navigation-bar safe-area padding & bottom scrim.
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)
-                )
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color(0xB3000000))
+                            )
+                        )
+                        .then(fullscreenBottomSafeModifier)
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 14.dp,
+                            bottom = if (playerState.isFullscreen) 14.dp else 4.dp
+                        )
+                ) {
+                    BravoPlayerBottomSeekbarSection(
+                        isLive = playerState.isLive,
+                        isDvrEnabled = playerState.isDvrEnabled,
+                        isAtLiveEdge = playerState.isAtLiveEdge,
+                        isMuted = playerState.isMuted,
+                        isFullscreen = playerState.isFullscreen,
+                        isDraggingSlider = isDraggingSlider,
+                        lastControlInteractionMs = lastControlInteractionMs,
+                        playerPillFill = playerPillFill,
+                        playerPillBorder = playerPillBorder,
+                        playerPillActiveBlue = playerPillActiveBlue,
+                        playerLiveCrimson = playerLiveCrimson,
+                        playerTrackActive = playerTrackActive,
+                        playerTrackBuffered = playerTrackBuffered,
+                        playerTrackInactive = playerTrackInactive,
+                        onDraggingSliderChanged = { dragging ->
+                            isDraggingSlider = dragging
+                            lastInteractionTick = System.currentTimeMillis()
+                        },
+                        onMarkControlInteraction = markControlInteraction,
+                        onClearInTreeMenu = { activeInTreeMenu = InTreePlayerMenu.NONE },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
                 // Floating Picture-in-Picture (PiP) button inside the same controls overlay so it fades
                 // in/out in exact lockstep with all other player controls (both while playing and paused)
@@ -10380,7 +10454,8 @@ fun BravoNativeYouTubePlayer(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(top = 38.dp, end = 2.dp)
+                            .then(fullscreenTopSafeModifier)
+                            .padding(top = if (playerState.isFullscreen) 46.dp else 38.dp, end = 2.dp)
                             .size(48.dp)
                             .clickable(
                                 enabled = shouldShowFullControls,
@@ -11359,6 +11434,7 @@ fun BravoNativeYouTubePlayer(
             exit = fadeOut(tween(220)) + scaleOut(tween(220), targetScale = 0.94f),
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .then(fullscreenTopSafeModifier)
                 .padding(top = zoomBadgeTopPadding)
                 .zIndex(30f)
         ) {
@@ -11411,6 +11487,7 @@ fun BravoNativeYouTubePlayer(
             exit = fadeOut(tween(220)) + scaleOut(tween(220), targetScale = 0.95f),
             modifier = Modifier
                 .align(Alignment.TopCenter)
+                .then(fullscreenTopSafeModifier)
                 .padding(top = zoomBadgeTopPadding)
                 .zIndex(30f)
         ) {

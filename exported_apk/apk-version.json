@@ -1,8 +1,9 @@
 {
-  "versionCode": 277,
-  "versionName": "1.0.277",
-  "publishedAt": "2026-12-15T16:42:35Z",
+  "versionCode": 280,
+  "versionName": "1.0.280",
+  "publishedAt": "2026-12-15T17:14:28Z",
   "changelog": [
-    "Added adaptive portrait video sizing (detected via WebView JS bridge) that smoothly expands inline vertical videos up to 68% of screen height, plus center-zone swipe-up to fullscreen, unzoomed fullscreen swipe-down exit, and true edge-to-edge portrait fullscreen for vertical videos."
+    "Added smooth spring-animated transitions across 16:9 inline, tall portrait inline, and fullscreen player heights with live vertical drag tracking on swipe-up/swipe-down fullscreen gestures.",
+    "Fixed portrait video and portrait fullscreen control alignment with dynamic full-height anchoring, top/bottom gradient scrims, and status-bar/cutout/navigation-bar safe-area insets."
   ]
 }
