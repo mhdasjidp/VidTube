@@ -1,8 +1,8 @@
 {
-  "versionCode": 239,
-  "versionName": "1.0.239",
-  "publishedAt": "2026-12-15T06:17:23Z",
+  "versionCode": 240,
+  "versionName": "1.0.240",
+  "publishedAt": "2026-12-15T06:30:29Z",
   "changelog": [
-    "Added multi-language Audio Track switching via the existing WebView JS bridge and an in-tree Audio Track picker inside the player settings panel (shown when multiple audio tracks are available)."
+    "Added YouTube-style quick-return collapsing top header on feed screens with smooth NestedScrollConnection translation, constant list contentPadding, and automatic reset on tab, filter chip, and search changes."
   ]
 }
