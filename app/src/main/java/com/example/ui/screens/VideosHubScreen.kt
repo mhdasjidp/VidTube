@@ -429,8 +429,9 @@ fun VideosHubScreen(
     // Active Channel Page state (renders smoothly beneath Watch/Mini-Player overlay)
     var activeChannelTarget by remember { mutableStateOf<ChannelTarget?>(null) }
 
-    // Native VerticalPager Shorts Viewer state (reuses single permanently mounted BackgroundAwareWebView)
+    // Native VerticalPager Shorts Viewer state (isolated 2-instance Media3 ExoPlayer pool; zero WebView touch)
     var isShortsViewerOpen by remember { mutableStateOf(false) }
+    var activeShortVideoId by remember { mutableStateOf("") }
     var shortsItems by remember { mutableStateOf<List<ShortFeedItem>>(emptyList()) }
     var shortsContinuationToken by remember { mutableStateOf<String?>(null) }
     var isLoadingShortsInitial by remember { mutableStateOf(false) }
@@ -439,10 +440,10 @@ fun VideosHubScreen(
     var shortsLoadJob by remember { mutableStateOf<Job?>(null) }
     var shortsPaginationJob by remember { mutableStateOf<Job?>(null) }
     val hydratingShortIds = remember { mutableSetOf<String>() }
-    var preShortsWatchItem by remember { mutableStateOf<VideoFeedItem?>(null) }
-    var preShortsWasExpanded by remember { mutableStateOf(false) }
-    var preShortsWasMusicSession by remember { mutableStateOf(false) }
-    var preShortsWasAudioOnly by remember { mutableStateOf(false) }
+    var preShortsWasPlaying by remember { mutableStateOf(false) }
+
+    fun currentCommentsTargetVideoId(): String? =
+        if (isShortsViewerOpen) activeShortVideoId.takeIf { it.isNotBlank() } else activeWatchItem?.videoId
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -594,12 +595,12 @@ fun VideosHubScreen(
                 knownTopToken = if (keepSortTokens) prevState.topCommentsToken else null,
                 knownNewestToken = if (keepSortTokens) prevState.newestCommentsToken else null
             )
-            if (activeWatchItem?.videoId != videoId) return@launch
+            if (currentCommentsTargetVideoId() != videoId) return@launch
             result.onSuccess { page ->
                 val dedupedComments = withContext(Dispatchers.Default) {
                     page.comments.distinctBy { it.commentId }
                 }
-                if (activeWatchItem?.videoId != videoId) return@onSuccess
+                if (currentCommentsTargetVideoId() != videoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(
                     isLoadingInitial = false,
                     comments = dedupedComments,
@@ -1141,7 +1142,7 @@ fun VideosHubScreen(
                 knownTopToken = currentState.topCommentsToken,
                 knownNewestToken = currentState.newestCommentsToken
             )
-            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            if (currentCommentsTargetVideoId() != targetVideoId) return@launch
             result.onSuccess { page ->
                 val currentComments = commentsUiState.comments
                 val mergedComments = withContext(Dispatchers.Default) {
@@ -1150,7 +1151,7 @@ fun VideosHubScreen(
                     val appended = page.comments.filter { existingIds.add(it.commentId) }
                     if (appended.isEmpty()) currentComments else currentComments + appended
                 }
-                if (activeWatchItem?.videoId != targetVideoId) return@onSuccess
+                if (currentCommentsTargetVideoId() != targetVideoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(
                     isLoadingMore = false,
                     comments = mergedComments,
@@ -1181,7 +1182,7 @@ fun VideosHubScreen(
         )
         coroutineScope.launch {
             val result = YouTubeFeedRepository.fetchCommentReplies(token)
-            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            if (currentCommentsTargetVideoId() != targetVideoId) return@launch
             result.onSuccess { page ->
                 val dedupedReplies = withContext(Dispatchers.Default) {
                     page.replies.distinctBy { it.commentId }
@@ -1217,7 +1218,7 @@ fun VideosHubScreen(
         )
         coroutineScope.launch {
             val result = YouTubeFeedRepository.fetchCommentReplies(nextToken)
-            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            if (currentCommentsTargetVideoId() != targetVideoId) return@launch
             val latest = commentsUiState.repliesByCommentId[comment.commentId] ?: existing
             result.onSuccess { page ->
                 val mergedReplies = withContext(Dispatchers.Default) {
@@ -1272,13 +1273,13 @@ fun VideosHubScreen(
             )
             result.onSuccess {
                 MusicTasteStore.recordLikedSong(videoId, nextLiked)
-                if (activeWatchItem?.videoId != videoId) return@onSuccess
+                if (currentCommentsTargetVideoId() != videoId) return@onSuccess
                 commentsUiState = commentsUiState.copy(isLikeRequestInFlight = false)
                 onShowStatusNotice(
                     if (nextLiked) "Added to Liked Videos" else "Removed from Liked Videos"
                 )
             }.onFailure { err ->
-                if (activeWatchItem?.videoId != videoId) return@onFailure
+                if (currentCommentsTargetVideoId() != videoId) return@onFailure
                 commentsUiState = commentsUiState.copy(
                     videoLikeStatus = prevState.videoLikeStatus,
                     videoLikeCountNumeric = prevState.videoLikeCountNumeric,
@@ -1304,7 +1305,7 @@ fun VideosHubScreen(
                 videoId = videoId,
                 commentText = trimmed
             )
-            if (activeWatchItem?.videoId != videoId) return@launch
+            if (currentCommentsTargetVideoId() != videoId) return@launch
             result.onSuccess { createdItem ->
                 val displayAuthor = if (createdItem.authorName.equals("You", ignoreCase = true) &&
                     authState.accountTitle.isNotBlank()
@@ -1344,7 +1345,7 @@ fun VideosHubScreen(
                 parentCommentId = parentComment.commentId,
                 commentText = trimmed
             )
-            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            if (currentCommentsTargetVideoId() != targetVideoId) return@launch
             result.onSuccess { createdReply ->
                 val displayAuthor = if (createdReply.authorName.equals("You", ignoreCase = true) &&
                     authState.accountTitle.isNotBlank()
@@ -1467,7 +1468,7 @@ fun VideosHubScreen(
 
         coroutineScope.launch {
             val result = YouTubeFeedRepository.setCommentLikeStatus(actionToken)
-            if (activeWatchItem?.videoId != targetVideoId) return@launch
+            if (currentCommentsTargetVideoId() != targetVideoId) return@launch
             result.onSuccess {
                 commentsUiState = commentsUiState.copy(
                     inFlightCommentLikeIds = commentsUiState.inFlightCommentLikeIds - comment.commentId
@@ -1843,33 +1844,10 @@ fun VideosHubScreen(
         return true
     }
 
-    fun playShortInSingleWebView(
-        short: ShortFeedItem,
-        forceReload: Boolean = false,
-        explicitIndex: Int? = null
-    ) {
+    fun syncActiveShortMetadata(short: ShortFeedItem) {
         if (short.videoId.isBlank()) return
-        val videoItem = short.toVideoFeedItem()
-        val resolvedIndex = explicitIndex?.takeIf { it in shortsItems.indices }
-            ?: shortsItems.indexOfFirst { it.videoId == short.videoId }
-        val nextShortId = if (resolvedIndex >= 0) {
-            shortsItems.getOrNull(resolvedIndex + 1)?.videoId
-        } else {
-            null
-        }
-        activeWatchItem = videoItem
-        isExtractionFailedDrm = false
-        extractionFailureReason = ""
+        activeShortVideoId = short.videoId
         isCommentsPanelOpen = false
-        val stream = YouTubeStreamExtractor.buildFromFeedItem(videoItem)
-        NativeYouTubePlayerEngine.activateShortWithDualSlot(
-            context = context,
-            tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
-            stream = stream,
-            nextShortVideoId = nextShortId,
-            coolEcoMode = coolEcoMode,
-            forceReload = forceReload
-        )
         if (commentsUiState.videoId != short.videoId) {
             loadInitialCommentsForVideo(videoId = short.videoId, sortOrder = CommentSortOrder.TOP)
         }
@@ -1883,9 +1861,6 @@ fun VideosHubScreen(
                 val hydrated = YouTubeShortsRepository.hydrateShortMetadata(short)
                 shortsItems = shortsItems.map { existing ->
                     if (existing.videoId == vid) hydrated else existing
-                }
-                if (isShortsViewerOpen && activeWatchItem?.videoId == vid) {
-                    activeWatchItem = hydrated.toVideoFeedItem()
                 }
             } finally {
                 hydratingShortIds.remove(vid)
@@ -1901,7 +1876,7 @@ fun VideosHubScreen(
         shortsErrorMessage = null
         if (seedShort != null) {
             shortsItems = listOf(seedShort)
-            playShortInSingleWebView(seedShort, explicitIndex = 0)
+            syncActiveShortMetadata(seedShort)
             hydrateShortMetadataAsync(seedShort)
         }
         shortsLoadJob = coroutineScope.launch {
@@ -1912,22 +1887,8 @@ fun VideosHubScreen(
                         shortsItems = page.items
                         shortsContinuationToken = page.continuationToken
                         shortsErrorMessage = null
-                        if (isShortsViewerOpen) {
-                            if (seedShort == null) {
-                                playShortInSingleWebView(page.items.first(), explicitIndex = 0)
-                            } else {
-                                val activeId = activeWatchItem?.videoId ?: seedShort.videoId
-                                val activeIdx = page.items.indexOfFirst { it.videoId == activeId }
-                                val nextShortId = if (activeIdx >= 0) {
-                                    page.items.getOrNull(activeIdx + 1)?.videoId
-                                } else {
-                                    page.items.getOrNull(1)?.videoId
-                                }
-                                NativeYouTubePlayerEngine.preloadNextShortInBackground(
-                                    context = context,
-                                    nextShortVideoId = nextShortId
-                                )
-                            }
+                        if (isShortsViewerOpen && seedShort == null) {
+                            syncActiveShortMetadata(page.items.first())
                         }
                     } else if (shortsItems.isEmpty()) {
                         shortsErrorMessage = "No Shorts available right now. Check your connection and try again."
@@ -1960,23 +1921,7 @@ fun VideosHubScreen(
                 result.onSuccess { page ->
                     val appended = page.items.filter { it.videoId !in existingIds }
                     if (appended.isNotEmpty()) {
-                        val updatedList = shortsItems + appended
-                        shortsItems = updatedList
-                        if (isShortsViewerOpen) {
-                            val activeId = activeWatchItem?.videoId
-                            val activeIdx = if (!activeId.isNullOrBlank()) {
-                                updatedList.indexOfFirst { it.videoId == activeId }
-                            } else {
-                                -1
-                            }
-                            if (activeIdx >= 0) {
-                                val nextShortId = updatedList.getOrNull(activeIdx + 1)?.videoId
-                                NativeYouTubePlayerEngine.preloadNextShortInBackground(
-                                    context = context,
-                                    nextShortVideoId = nextShortId
-                                )
-                            }
-                        }
+                        shortsItems = shortsItems + appended
                     }
                     shortsContinuationToken = page.continuationToken
                 }
@@ -1991,63 +1936,47 @@ fun VideosHubScreen(
         isCommentsPanelOpen = false
         isAllChannelsOverlayOpen = false
         if (!isShortsViewerOpen) {
-            preShortsWatchItem = activeWatchItem
-            preShortsWasExpanded = isWatchSheetExpanded
-            preShortsWasMusicSession = isMusicSession
-            preShortsWasAudioOnly = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode
+            val wasPlayingRegular = activeWatchItem != null && NativeYouTubePlayerEngine.state.value.isPlaying
+            preShortsWasPlaying = wasPlayingRegular
+            if (wasPlayingRegular) {
+                NativeYouTubePlayerEngine.togglePlayPause()
+            }
         }
         if (NativeYouTubePlayerEngine.state.value.isFullscreen) {
             NativeYouTubePlayerEngine.setFullscreen(false)
         }
-        NativeYouTubePlayerEngine.enterShortsDualSlotSession(context)
         isShortsViewerOpen = true
         if (seedShort != null || shortsItems.isEmpty()) {
             loadInitialShortsFeed(seedShort = seedShort)
         } else {
-            playShortInSingleWebView(shortsItems.first(), forceReload = true, explicitIndex = 0)
+            syncActiveShortMetadata(shortsItems.first())
         }
     }
 
     fun closeShortsViewer(forChannelNavigation: Boolean = false) {
         shortsLoadJob?.cancel()
         shortsPaginationJob?.cancel()
-        NativeYouTubePlayerEngine.endTemporarySpeedBoost()
-        NativeYouTubePlayerEngine.exitShortsDualSlotSession()
         isCommentsPanelOpen = false
         isShortsViewerOpen = false
+        activeShortVideoId = ""
 
-        val restoreItem = preShortsWatchItem
-        val restoreExpanded = preShortsWasExpanded
-        val restoreMusic = preShortsWasMusicSession
-        val restoreAudioOnly = preShortsWasAudioOnly
-        preShortsWatchItem = null
-        preShortsWasExpanded = false
-        preShortsWasMusicSession = false
-        preShortsWasAudioOnly = false
+        val shouldResumeRegular = preShortsWasPlaying
+        preShortsWasPlaying = false
 
-        if (restoreItem != null && restoreItem.videoId.isNotBlank()) {
-            val shouldRestoreMinimized = forChannelNavigation || !restoreExpanded || restoreAudioOnly
-            if (shouldRestoreMinimized) {
+        val regularVideo = activeWatchItem
+        if (regularVideo != null && regularVideo.videoId.isNotBlank()) {
+            if (forChannelNavigation && isWatchSheetExpanded) {
                 isWatchSheetExpanded = false
                 coroutineScope.launch {
                     playerExpandFraction.snapTo(0f)
                 }
-            } else {
-                isWatchSheetExpanded = true
-                coroutineScope.launch {
-                    playerExpandFraction.snapTo(1f)
-                }
             }
-            startNativeVideoPlayback(
-                item = restoreItem,
-                audioOnly = restoreAudioOnly,
-                preserveMusicSession = false,
-                preserveMiniState = shouldRestoreMinimized,
-                recordPreviousInHistory = false,
-                overrideMusicSession = restoreMusic
-            )
-        } else {
-            dismissActivePlayerAnimated()
+            if (commentsUiState.videoId != regularVideo.videoId) {
+                loadInitialCommentsForVideo(regularVideo.videoId, CommentSortOrder.TOP)
+            }
+            if (shouldResumeRegular && !NativeYouTubePlayerEngine.state.value.isPlaying) {
+                NativeYouTubePlayerEngine.togglePlayPause()
+            }
         }
     }
 
@@ -2087,30 +2016,24 @@ fun VideosHubScreen(
 
     DisposableEffect(Unit) {
         NativeYouTubePlayerEngine.onVideoEndedListener = {
-            if (currentIsShortsViewerOpen) {
-                NativeYouTubePlayerEngine.replayCurrentFromStart()
-            } else {
+            if (!currentIsShortsViewerOpen) {
                 advancePlaybackQueue(isManualNext = false)
+            } else {
+                false
             }
         }
         MainActivity.onPipNextVideoRequested = {
-            if (currentIsShortsViewerOpen) {
-                NativeYouTubePlayerEngine.replayCurrentFromStart()
-            } else {
+            if (!currentIsShortsViewerOpen) {
                 advancePlaybackQueue(isManualNext = true)
             }
         }
         com.example.MediaPlaybackService.onSkipNextCallback = { _ ->
-            if (currentIsShortsViewerOpen) {
-                NativeYouTubePlayerEngine.replayCurrentFromStart()
-            } else {
+            if (!currentIsShortsViewerOpen) {
                 advancePlaybackQueue(isManualNext = true)
             }
         }
         com.example.MediaPlaybackService.onSkipPreviousCallback = { _ ->
-            if (currentIsShortsViewerOpen) {
-                NativeYouTubePlayerEngine.replayCurrentFromStart()
-            } else {
+            if (!currentIsShortsViewerOpen) {
                 playPreviousOrRestart()
             }
         }
@@ -2847,23 +2770,9 @@ fun VideosHubScreen(
             }
         }
 
-        // 4. Zero-Detach Permanent Watch View, Morphing Mini-Player Sheet & Native VerticalPager Shorts Overlay
-        //    (Single BackgroundAwareWebView / AndroidView stays mounted across Fullscreen, Expanded Watch, Minimized Mini-Player, PiP, and Shorts!)
-        val watchOverlayItem = activeWatchItem ?: if (isShortsViewerOpen) {
-            VideoFeedItem(
-                videoId = "",
-                title = "Shorts",
-                channelName = "",
-                channelAvatarUrl = "",
-                thumbnailUrl = "",
-                durationText = "SHORTS",
-                viewCountText = "",
-                publishedTimeText = ""
-            )
-        } else {
-            null
-        }
-        watchOverlayItem?.let { currentVideo ->
+        // 4. Zero-Detach Permanent Watch View & Morphing Mini-Player Sheet
+        //    (Single BackgroundAwareWebView / AndroidView stays mounted across Fullscreen, Expanded Watch, Minimized Mini-Player, and PiP!)
+        activeWatchItem?.let { currentVideo ->
             NativeVideoWatchOverlay(
                 item = currentVideo,
                 isExpanded = isWatchSheetExpanded,
@@ -3018,124 +2927,124 @@ fun VideosHubScreen(
                 onOpenChannel = { target ->
                     openChannelPage(target)
                 },
-                isShortsOverlayMode = isShortsViewerOpen,
-                shortsOverlayContent = {
-                    VidTubeShortsOverlay(
-                        shorts = shortsItems,
-                        isLoadingInitial = isLoadingShortsInitial,
-                        isLoadingMore = isLoadingShortsMore,
-                        errorMessage = shortsErrorMessage,
-                        authState = authState,
-                        commentsState = commentsUiState,
-                        isCommentsPanelOpen = isCommentsPanelOpen,
-                        onRetryInitial = { loadInitialShortsFeed() },
-                        onLoadMoreShorts = { loadMoreShortsFeed() },
-                        onSettledShortChanged = { settledIdx, settledShort ->
-                            playShortInSingleWebView(settledShort, explicitIndex = settledIdx)
-                        },
-                        onHydrateShort = { candidate ->
-                            hydrateShortMetadataAsync(candidate)
-                        },
-                        onCloseShorts = { closeShortsViewer() },
-                        onToggleVideoLike = { targetVideoId ->
-                            val resolvedId = targetVideoId.ifBlank { currentVideo.videoId }
-                            if (resolvedId.isNotBlank()) {
-                                handleToggleVideoLike(resolvedId)
-                            }
-                        },
-                        onOpenComments = { targetVideoId ->
-                            val resolvedId = targetVideoId.ifBlank { currentVideo.videoId }
-                            isCommentsPanelOpen = true
-                            if (resolvedId.isNotBlank() &&
-                                (commentsUiState.videoId != resolvedId ||
-                                    (commentsUiState.comments.isEmpty() &&
-                                        !commentsUiState.isLoadingInitial &&
-                                        !commentsUiState.commentsDisabled))
-                            ) {
-                                loadInitialCommentsForVideo(resolvedId, commentsUiState.sortOrder)
-                            }
-                        },
-                        onCloseComments = {
-                            isCommentsPanelOpen = false
-                            autoFocusCommentComposer = false
-                        },
-                        onSelectCommentSort = { nextSort ->
-                            if (currentVideo.videoId.isNotBlank()) {
-                                val explicitToken = when (nextSort) {
-                                    CommentSortOrder.TOP -> commentsUiState.topCommentsToken
-                                    CommentSortOrder.NEWEST -> commentsUiState.newestCommentsToken
-                                }
-                                loadInitialCommentsForVideo(
-                                    videoId = currentVideo.videoId,
-                                    sortOrder = nextSort,
-                                    explicitSortToken = explicitToken
-                                )
-                            }
-                        },
-                        onLoadMoreComments = { loadMoreCommentsForActiveVideo() },
-                        onToggleCommentReplies = { comment -> toggleRepliesForComment(comment) },
-                        onLoadMoreCommentReplies = { comment, nextToken ->
-                            loadMoreRepliesForComment(comment, nextToken)
-                        },
-                        onRetryLoadComments = {
-                            if (currentVideo.videoId.isNotBlank()) {
-                                loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
-                            }
-                        },
-                        onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
-                        onSubmitNewComment = { text ->
-                            if (currentVideo.videoId.isNotBlank()) {
-                                handleSubmitNewComment(currentVideo.videoId, text)
-                            }
-                        },
-                        onSelectCommentReplyTarget = { targetComment ->
-                            commentsUiState = commentsUiState.copy(
-                                replyTargetComment = targetComment,
-                                postErrorMessage = null,
-                                postSuccessMessage = null
-                            )
-                        },
-                        onSubmitCommentReply = { parentComment, replyText ->
-                            handleSubmitCommentReply(parentComment, replyText)
-                        },
-                        onToggleCommentLike = { targetComment, parentCommentId ->
-                            handleToggleCommentLike(targetComment, parentCommentId)
-                        },
-                        onClearCommentPostNotice = {
-                            if (commentsUiState.postErrorMessage != null || commentsUiState.postSuccessMessage != null) {
-                                commentsUiState = commentsUiState.copy(
-                                    postErrorMessage = null,
-                                    postSuccessMessage = null
-                                )
-                            }
-                        },
-                        onShareShort = { shortItem ->
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, shortItem.title.ifBlank { "YouTube Short" })
-                                putExtra(
-                                    Intent.EXTRA_TEXT,
-                                    buildString {
-                                        if (shortItem.title.isNotBlank()) {
-                                            append(shortItem.title)
-                                            append("\n")
-                                        }
-                                        append("https://youtube.com/shorts/${shortItem.videoId}")
-                                    }
-                                )
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "Share Short"))
-                            }
-                        },
-                        onOpenChannel = { target ->
-                            closeShortsViewer(forChannelNavigation = true)
-                            openChannelPage(target)
-                        },
-                        onRetryActiveShortPlayback = { shortItem ->
-                            playShortInSingleWebView(shortItem, forceReload = true)
+                isShortsOverlayMode = false,
+                shortsOverlayContent = {}
+            )
+        }
+
+        // 4b. Isolated Full-Screen Native Media3 ExoPlayer Shorts Viewer (2-instance ExoPlayer pool strictly while open)
+        if (isShortsViewerOpen && !isPipFullBleed) {
+            VidTubeShortsOverlay(
+                shorts = shortsItems,
+                isLoadingInitial = isLoadingShortsInitial,
+                isLoadingMore = isLoadingShortsMore,
+                errorMessage = shortsErrorMessage,
+                authState = authState,
+                commentsState = commentsUiState,
+                isCommentsPanelOpen = isCommentsPanelOpen,
+                onRetryInitial = { loadInitialShortsFeed() },
+                onLoadMoreShorts = { loadMoreShortsFeed() },
+                onSettledShortChanged = { _, settledShort ->
+                    syncActiveShortMetadata(settledShort)
+                },
+                onHydrateShort = { candidate ->
+                    hydrateShortMetadataAsync(candidate)
+                },
+                onCloseShorts = { closeShortsViewer() },
+                onToggleVideoLike = { targetVideoId ->
+                    val resolvedId = targetVideoId.ifBlank { activeShortVideoId }
+                    if (resolvedId.isNotBlank()) {
+                        handleToggleVideoLike(resolvedId)
+                    }
+                },
+                onOpenComments = { targetVideoId ->
+                    val resolvedId = targetVideoId.ifBlank { activeShortVideoId }
+                    isCommentsPanelOpen = true
+                    if (resolvedId.isNotBlank() &&
+                        (commentsUiState.videoId != resolvedId ||
+                            (commentsUiState.comments.isEmpty() &&
+                                !commentsUiState.isLoadingInitial &&
+                                !commentsUiState.commentsDisabled))
+                    ) {
+                        loadInitialCommentsForVideo(resolvedId, commentsUiState.sortOrder)
+                    }
+                },
+                onCloseComments = {
+                    isCommentsPanelOpen = false
+                    autoFocusCommentComposer = false
+                },
+                onSelectCommentSort = { nextSort ->
+                    if (activeShortVideoId.isNotBlank()) {
+                        val explicitToken = when (nextSort) {
+                            CommentSortOrder.TOP -> commentsUiState.topCommentsToken
+                            CommentSortOrder.NEWEST -> commentsUiState.newestCommentsToken
                         }
+                        loadInitialCommentsForVideo(
+                            videoId = activeShortVideoId,
+                            sortOrder = nextSort,
+                            explicitSortToken = explicitToken
+                        )
+                    }
+                },
+                onLoadMoreComments = { loadMoreCommentsForActiveVideo() },
+                onToggleCommentReplies = { comment -> toggleRepliesForComment(comment) },
+                onLoadMoreCommentReplies = { comment, nextToken ->
+                    loadMoreRepliesForComment(comment, nextToken)
+                },
+                onRetryLoadComments = {
+                    if (activeShortVideoId.isNotBlank()) {
+                        loadInitialCommentsForVideo(activeShortVideoId, commentsUiState.sortOrder)
+                    }
+                },
+                onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
+                onSubmitNewComment = { text ->
+                    if (activeShortVideoId.isNotBlank()) {
+                        handleSubmitNewComment(activeShortVideoId, text)
+                    }
+                },
+                onSelectCommentReplyTarget = { targetComment ->
+                    commentsUiState = commentsUiState.copy(
+                        replyTargetComment = targetComment,
+                        postErrorMessage = null,
+                        postSuccessMessage = null
                     )
+                },
+                onSubmitCommentReply = { parentComment, replyText ->
+                    handleSubmitCommentReply(parentComment, replyText)
+                },
+                onToggleCommentLike = { targetComment, parentCommentId ->
+                    handleToggleCommentLike(targetComment, parentCommentId)
+                },
+                onClearCommentPostNotice = {
+                    if (commentsUiState.postErrorMessage != null || commentsUiState.postSuccessMessage != null) {
+                        commentsUiState = commentsUiState.copy(
+                            postErrorMessage = null,
+                            postSuccessMessage = null
+                        )
+                    }
+                },
+                onShareShort = { shortItem ->
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, shortItem.title.ifBlank { "YouTube Short" })
+                        putExtra(
+                            Intent.EXTRA_TEXT,
+                            buildString {
+                                if (shortItem.title.isNotBlank()) {
+                                    append(shortItem.title)
+                                    append("\n")
+                                }
+                                append("https://youtube.com/shorts/${shortItem.videoId}")
+                            }
+                        )
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Share Short"))
+                    }
+                },
+                onOpenChannel = { target ->
+                    closeShortsViewer(forChannelNavigation = true)
+                    openChannelPage(target)
                 }
             )
         }

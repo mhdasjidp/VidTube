@@ -63,6 +63,12 @@
     public static final ** CREATOR;
 }
 
+# --- Media3 ExoPlayer (Shorts 2-Instance Native Pool: Progressive, Adaptive, HLS, DASH) ---
+-keep class androidx.media3.exoplayer.hls.HlsMediaSource$Factory { <init>(...); }
+-keep class androidx.media3.exoplayer.dash.DashMediaSource$Factory { <init>(...); }
+-keep class androidx.media3.exoplayer.source.DefaultMediaSourceFactory { *; }
+-keep class androidx.media3.ui.PlayerView { *; }
+
 # --- Suppress Harmless Optional Dependency Warnings (OkHttp / TLS / Play Services) ---
 -dontwarn javax.annotation.**
 -dontwarn org.conscrypt.**

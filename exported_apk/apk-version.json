@@ -1,8 +1,9 @@
 {
-  "versionCode": 233,
-  "versionName": "1.0.233",
-  "publishedAt": "2026-12-15T05:07:14Z",
+  "versionCode": 237,
+  "versionName": "1.0.237",
+  "publishedAt": "2026-12-15T05:50:04Z",
   "changelog": [
-    "Fixed video player z-order so the tap gesture layer and player controls overlay (Play/Pause, seekbar, Quality, Speed, Captions, Fullscreen, PiP) always sit strictly above the WebView surface in portrait and fullscreen modes while preserving 2-slot Shorts playback."
+    "Upgraded Shorts to a dedicated 2-instance native Media3 ExoPlayer pool with TextureView pre-decoding, strict audio exclusion, and immediate release on exit for 0ms swipes.",
+    "Added ShortsStreamResolver with multi-client InnerTube direct stream extraction and +1/+2/+3 lookahead prefetching without touching the regular video player."
   ]
 }

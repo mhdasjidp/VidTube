@@ -1,6 +1,8 @@
 package com.example.ui.components
 
 import android.os.SystemClock
+import android.view.LayoutInflater
+import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -83,19 +85,26 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Size
+import com.example.R
 import com.example.browser.ChannelTarget
 import com.example.browser.CommentSortOrder
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.ShortFeedItem
+import com.example.browser.ShortsStreamResolver
 import com.example.browser.VideoLikeStatus
 import com.example.browser.YouTubeAuthState
 import com.example.browser.YouTubeCommentItem
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
@@ -104,15 +113,18 @@ private val ShortsFrostedBorder = Color.White.copy(alpha = 0.22f)
 private val ShortsCrimsonAccent = Color(0xFFE60000)
 
 /**
- * Full-screen native Compose [VerticalPager] Shorts Viewer layered directly above the single
- * permanently mounted `BackgroundAwareWebView`.
+ * Full-screen native Compose [VerticalPager] Shorts Viewer backed strictly by a scoped
+ * 2-instance native Media3 `ExoPlayer` pool ([ShortsExoPlayerPool]) for true 0ms swaps.
  *
- * - Zero second WebView and zero `m.youtube.com/shorts` loading.
- * - Each page renders a full-screen Coil thumbnail as a `0ms`-snap loading curtain that lifts
- *   the exact frame the underlying WebView reports `isVideoReadyForDisplay == true` for that Short.
+ * - Completely isolated from the regular video player's `BackgroundAwareWebView`.
+ * - Pre-resolves direct playable stream URLs for `currentPage + 1`, `+ 2`, and `+ 3` via
+ *   [ShortsStreamResolver], while `nextPlayer` pre-decodes Short `N + 1` onto its own live
+ *   `TextureView` surface in the background (`volume = 0f`, `playWhenReady = false`).
+ * - Both `ExoPlayer` instances are immediately released the instant the user exits Shorts.
  * - Strictly in-tree Compose overlays (never `ModalBottomSheet`, `DropdownMenu`, or `Popup`)
  *   with dark frosted glass controls (`Color(0xCC11161F)` + `Color.White`).
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun VidTubeShortsOverlay(
     shorts: List<ShortFeedItem>,
@@ -143,21 +155,23 @@ fun VidTubeShortsOverlay(
     onClearCommentPostNotice: () -> Unit,
     onShareShort: (ShortFeedItem) -> Unit,
     onOpenChannel: (ChannelTarget) -> Unit,
-    onRetryActiveShortPlayback: (ShortFeedItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
+
+    val shortsPool = remember(context) { ShortsExoPlayerPool(context, coroutineScope) }
+    val poolState by shortsPool.uiState.collectAsStateWithLifecycle()
 
     var isHold2xActive by remember { mutableStateOf(false) }
     var tapFeedbackPlaying by remember { mutableStateOf<Boolean?>(null) }
     var tapFeedbackTick by remember { mutableLongStateOf(0L) }
 
-    // Ensure temporary 2x boost is always released on unmount or pause
-    DisposableEffect(Unit) {
+    // Immediately stop and release BOTH native ExoPlayer instances when exiting Shorts
+    DisposableEffect(shortsPool) {
         onDispose {
-            NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+            shortsPool.release()
         }
     }
 
@@ -171,8 +185,65 @@ fun VidTubeShortsOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(Color.Black)
             .testTag("vidtube_shorts_overlay")
     ) {
+        // Base Layer: 2 Live TextureView-Backed Media3 PlayerViews (Active + Pre-Decoded Next Slot)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .zIndex(0f)
+        ) {
+            val isSlotAActive = poolState.activeSlot == ShortsPoolSlot.SLOT_A
+
+            AndroidView(
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.view_shorts_texture_player, null, false) as PlayerView).apply {
+                        player = shortsPool.slotAPlayer
+                        useController = false
+                        isClickable = false
+                        isFocusable = false
+                    }
+                },
+                update = { playerView ->
+                    if (playerView.player !== shortsPool.slotAPlayer) {
+                        playerView.player = shortsPool.slotAPlayer
+                    }
+                    playerView.alpha = if (isSlotAActive) 1f else 0f
+                },
+                onRelease = { playerView ->
+                    playerView.player = null
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (isSlotAActive) 0.2f else 0f)
+            )
+
+            AndroidView(
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.view_shorts_texture_player, null, false) as PlayerView).apply {
+                        player = shortsPool.slotBPlayer
+                        useController = false
+                        isClickable = false
+                        isFocusable = false
+                    }
+                },
+                update = { playerView ->
+                    if (playerView.player !== shortsPool.slotBPlayer) {
+                        playerView.player = shortsPool.slotBPlayer
+                    }
+                    playerView.alpha = if (!isSlotAActive) 1f else 0f
+                },
+                onRelease = { playerView ->
+                    playerView.player = null
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (!isSlotAActive) 0.2f else 0f)
+            )
+        }
+
         when {
             shorts.isEmpty() && isLoadingInitial -> {
                 Box(
@@ -180,6 +251,7 @@ fun VidTubeShortsOverlay(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color(0xFF0B0E14))
+                        .zIndex(1f)
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -206,6 +278,7 @@ fun VidTubeShortsOverlay(
                         .fillMaxSize()
                         .background(Color(0xFF0B0E14))
                         .padding(horizontal = 24.dp)
+                        .zIndex(1f)
                 ) {
                     Surface(
                         shape = RoundedCornerShape(18.dp),
@@ -263,13 +336,23 @@ fun VidTubeShortsOverlay(
                 val currentOnLoadMore by rememberUpdatedState(onLoadMoreShorts)
                 val currentOnHydrate by rememberUpdatedState(onHydrateShort)
 
-                // Switch the active Shorts slot (A <-> B) when the settled page changes
+                // Swap active native ExoPlayer slot (0ms if pre-decoded) + prefetch +1, +2, +3
                 LaunchedEffect(pagerState.settledPage, shorts.getOrNull(pagerState.settledPage)?.videoId) {
                     val idx = pagerState.settledPage
                     val settledItem = currentShorts.getOrNull(idx) ?: return@LaunchedEffect
+                    val nextShortId = currentShorts.getOrNull(idx + 1)?.videoId
                     isHold2xActive = false
                     tapFeedbackPlaying = null
-                    NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+                    shortsPool.restoreNormalSpeed()
+                    shortsPool.activateShort(
+                        videoId = settledItem.videoId,
+                        nextVideoId = nextShortId
+                    )
+                    ShortsStreamResolver.prefetchAhead(
+                        shorts = currentShorts,
+                        currentIndex = idx,
+                        scope = coroutineScope
+                    )
                     currentOnSettled(idx, settledItem)
 
                     // Pre-hydrate current + next 2 items and warm Return YouTube Dislike for current + next Short
@@ -283,6 +366,23 @@ fun VidTubeShortsOverlay(
                                 ReturnYouTubeDislikeRepository.fetchFormattedDislikes(candidate.videoId)
                             }
                         }
+                    }
+                }
+
+                // Whenever the feed grows (initial seed expansion or pagination), immediately
+                // pre-prepare N + 1 in nextPlayer and pre-resolve URLs for +1, +2, +3
+                LaunchedEffect(shorts.size, pagerState.settledPage) {
+                    val idx = pagerState.settledPage
+                    if (shorts.isNotEmpty() && idx in shorts.indices) {
+                        val nextShortId = shorts.getOrNull(idx + 1)?.videoId
+                        if (!nextShortId.isNullOrBlank()) {
+                            shortsPool.preloadNextShort(nextShortId)
+                        }
+                        ShortsStreamResolver.prefetchAhead(
+                            shorts = shorts,
+                            currentIndex = idx,
+                            scope = coroutineScope
+                        )
                     }
                 }
 
@@ -300,49 +400,47 @@ fun VidTubeShortsOverlay(
                     key = { index -> shorts.getOrNull(index)?.videoId ?: "short_$index" },
                     modifier = Modifier
                         .fillMaxSize()
+                        .zIndex(1f)
                         .testTag("shorts_vertical_pager")
                 ) { pageIndex ->
                     val short = shorts.getOrNull(pageIndex) ?: return@VerticalPager
                     val isSettledActivePage = (pageIndex == pagerState.settledPage) && !pagerState.isScrollInProgress
                     val isVideoReadyForThisPage = isSettledActivePage &&
-                        playerState.videoId == short.videoId &&
-                        playerState.isVideoReadyForDisplay &&
-                        !playerState.hasFatalPlaybackError
+                        poolState.activeVideoId == short.videoId &&
+                        poolState.isFirstFrameReady &&
+                        !poolState.hasError
                     val hasFatalErrorForThisPage = isSettledActivePage &&
-                        playerState.videoId == short.videoId &&
-                        playerState.hasFatalPlaybackError
+                        poolState.activeVideoId == short.videoId &&
+                        poolState.hasError
 
                     ShortPagerPage(
                         short = short,
                         isSettledActivePage = isSettledActivePage,
                         isVideoReadyForThisPage = isVideoReadyForThisPage,
                         hasFatalErrorForThisPage = hasFatalErrorForThisPage,
-                        isPlaying = playerState.isPlaying,
+                        isPlaying = poolState.isPlaying,
                         commentsState = if (commentsState.videoId == short.videoId) commentsState else null,
                         authState = authState,
                         onSingleTapPlayPause = {
-                            val currentEngineState = NativeYouTubePlayerEngine.state.value
-                            if (currentEngineState.videoId == short.videoId &&
-                                (currentEngineState.isVideoReadyForDisplay || currentEngineState.isPlaying)
-                            ) {
-                                val willBePlaying = !currentEngineState.isPlaying
-                                NativeYouTubePlayerEngine.togglePlayPause()
+                            val currentPoolState = shortsPool.uiState.value
+                            if (currentPoolState.activeVideoId == short.videoId && !currentPoolState.hasError) {
+                                val willBePlaying = shortsPool.togglePlayPause()
                                 tapFeedbackPlaying = willBePlaying
                                 tapFeedbackTick = SystemClock.uptimeMillis()
                             }
                         },
                         onHold2xChanged = { active ->
                             if (active) {
-                                val currentEngineState = NativeYouTubePlayerEngine.state.value
-                                if (currentEngineState.videoId == short.videoId &&
-                                    NativeYouTubePlayerEngine.startTemporarySpeedBoost(2.0f)
+                                val currentPoolState = shortsPool.uiState.value
+                                if (currentPoolState.activeVideoId == short.videoId &&
+                                    shortsPool.startTemporarySpeedBoost(2.0f)
                                 ) {
                                     isHold2xActive = true
                                     hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
                             } else if (isHold2xActive) {
                                 isHold2xActive = false
-                                NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+                                shortsPool.restoreNormalSpeed()
                             }
                         },
                         onToggleVideoLike = { onToggleVideoLike(short.videoId) },
@@ -358,7 +456,15 @@ fun VidTubeShortsOverlay(
                                 )
                             )
                         },
-                        onRetryPlayback = { onRetryActiveShortPlayback(short) },
+                        onRetryPlayback = {
+                            val nextId = currentShorts.getOrNull(pageIndex + 1)?.videoId
+                            ShortsStreamResolver.invalidate(short.videoId)
+                            shortsPool.activateShort(
+                                videoId = short.videoId,
+                                nextVideoId = nextId,
+                                forceReload = true
+                            )
+                        },
                         onSkipToNext = {
                             if (pageIndex + 1 < shorts.size) {
                                 coroutineScope.launch {
@@ -369,12 +475,14 @@ fun VidTubeShortsOverlay(
                     )
                 }
 
-                // Isolated 2.dp bottom playback progress bar (never recomposes VerticalPager on 500ms ticks)
+                // Isolated 2.5.dp bottom playback progress bar (never recomposes VerticalPager on ticks)
                 ShortsPlaybackProgressBar(
+                    progressStateFlow = shortsPool.progressState,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
                         .navigationBarsPadding()
+                        .zIndex(2f)
                 )
             }
         }
@@ -388,6 +496,7 @@ fun VidTubeShortsOverlay(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp)
+                .zIndex(3f)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -468,6 +577,7 @@ fun VidTubeShortsOverlay(
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 66.dp)
+                .zIndex(4f)
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -505,7 +615,9 @@ fun VidTubeShortsOverlay(
             visible = tapFeedbackPlaying != null && !isCommentsPanelOpen,
             enter = fadeIn(tween(100)) + scaleIn(tween(110), initialScale = 0.86f),
             exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 1.06f),
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier
+                .align(Alignment.Center)
+                .zIndex(4f)
         ) {
             val showingPlay = tapFeedbackPlaying == true
             Surface(
@@ -530,7 +642,9 @@ fun VidTubeShortsOverlay(
             visible = isCommentsPanelOpen,
             enter = fadeIn(tween(160)),
             exit = fadeOut(tween(160)),
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(5f)
         ) {
             Box(
                 modifier = Modifier
@@ -558,6 +672,7 @@ fun VidTubeShortsOverlay(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .fillMaxHeight(0.66f)
+                .zIndex(6f)
         ) {
             Surface(
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
@@ -1035,9 +1150,10 @@ private fun ShortActionPillButton(
 
 @Composable
 private fun ShortsPlaybackProgressBar(
+    progressStateFlow: StateFlow<ShortsProgressState>,
     modifier: Modifier = Modifier
 ) {
-    val progressState by NativeYouTubePlayerEngine.progressState.collectAsStateWithLifecycle()
+    val progressState by progressStateFlow.collectAsStateWithLifecycle()
     val fraction = if (progressState.durationMs > 0L) {
         (progressState.positionMs.toFloat() / progressState.durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
