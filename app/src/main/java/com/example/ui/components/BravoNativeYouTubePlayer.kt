@@ -166,18 +166,9 @@ import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.privacy.AdBlockerEngine
 import com.example.privacy.YouTubeAdShield
-import com.example.ui.theme.GlassBorderSubtle
-import com.example.ui.theme.GlassPillBg
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import com.example.ui.theme.ObsidianDeep
-import com.example.ui.theme.ObsidianSurface
-import com.example.ui.theme.ObsidianSurfaceElevated
-import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.ShieldEmerald
-import com.example.ui.theme.TextMuted
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
 import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
@@ -280,11 +271,6 @@ data class NativePlayerUiState(
             ?: ""
 }
 
-enum class ShortsPlaybackSlot {
-    SLOT_A,
-    SLOT_B
-}
-
 /**
  * Zero-403 Embedded YouTube IFrame Player Engine inside a single never-detached
  * [BackgroundAwareWebView] (`NativeYouTubePlayerEngine`).
@@ -361,31 +347,6 @@ object NativeYouTubePlayerEngine {
     private var liveDvrSeekPendingUntilMs: Long = 0L
     private var lastAuthoritativeLiveDvrAtMs: Long = 0L
     private const val MAX_LIVE_DVR_WINDOW_SEC: Double = 43_200.0
-
-    // --- Scoped 2-Slot Shorts Preloader State (strictly active while Shorts viewer is open) ---
-    private val _activeShortsSlot = MutableStateFlow(ShortsPlaybackSlot.SLOT_A)
-    val activeShortsSlot: StateFlow<ShortsPlaybackSlot> = _activeShortsSlot.asStateFlow()
-
-    private var isShortsDualSlotActive: Boolean = false
-    private var shortsSlotBWebView: BackgroundAwareWebView? = null
-    private var shortsSlotBHolderFrame: FrameLayout? = null
-    private var shortsSlotBReady: Boolean = false
-    private var shortsSlotBVideoId: String = ""
-    private var shortsSlotBRequestId: Long = 0L
-    private var shortsSlotBPreloadedReady: Boolean = false
-    private var shortsSlotBIsPreloading: Boolean = false
-    private var shortsSlotBPendingVideoId: String? = null
-    private var lastShortsAutoLoopAtMs: Long = 0L
-    private var shortsSlotBPendingRequestId: Long = 0L
-    private var shortsSlotBPendingPreloadMode: Boolean = false
-
-    private var shortsSlotAIsPreloading: Boolean = false
-    private var shortsSlotAPreloadedVideoId: String = ""
-    private var shortsSlotAPreloadedRequestId: Long = 0L
-    private var shortsSlotAPreloadedReady: Boolean = false
-    private var shortsSlotAPendingPreloadVideoId: String? = null
-    private var shortsSlotAPendingPreloadRequestId: Long = 0L
-    private var shortsRequestSeq: Long = 100_000L
 
     private fun resetLiveAnchorState() {
         liveStreamAnchored = false
@@ -3176,7 +3137,6 @@ object NativeYouTubePlayerEngine {
             attachMediaBridge { playing, title ->
                 mainHandler.post {
                     if (isTransitioningFullscreen) return@post
-                    if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                     val current = _state.value
                     if (current.stream != null) {
                         syncForegroundService(isPlaying = playing, overrideTitle = title)
@@ -3503,7 +3463,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onAudioTierChanged(audioTierLabel: String) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val clean = audioTierLabel.trim()
                 if (clean.isNotEmpty()) {
                     _state.value = _state.value.copy(activeAudioTierBadge = clean)
@@ -3514,7 +3473,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onUnexpectedPause() {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 playerWebView?.let { wv ->
                     if (wv.isPlayerSessionActive && !wv.userExplicitlyPaused) {
                         wv.ensureAwakeAndVisible()
@@ -3528,17 +3486,6 @@ object NativeYouTubePlayerEngine {
             mainHandler.post {
                 isIframeShellLoaded = true
                 isIframeShellWarming = false
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    val pendingPreloadVid = shortsSlotAPendingPreloadVideoId
-                    val pendingPreloadReq = shortsSlotAPendingPreloadRequestId
-                    if (!pendingPreloadVid.isNullOrBlank() && pendingPreloadReq == shortsSlotAPreloadedRequestId) {
-                        shortsSlotAPendingPreloadVideoId = null
-                        dispatchSlotAMutedPreloadJs(pendingPreloadVid, pendingPreloadReq)
-                    } else {
-                        silenceAndPauseSlotA()
-                    }
-                    return@post
-                }
                 internalAllowPause = false
                 val pendingWarm = pendingWarmStartLoad
                 if (pendingWarm != null && pendingWarm.requestId == currentPlaybackRequestId) {
@@ -3570,10 +3517,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onFirstFrameRendered(requestId: Long) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    handleSlotAPreloadFirstFrameOnMain(requestId)
-                    return@post
-                }
                 commitFirstFrameRenderedOnMain(requestId)
             }
         }
@@ -3581,10 +3524,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onFirstFramePlaying(requestId: Long) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    handleSlotAPreloadFirstFrameOnMain(requestId)
-                    return@post
-                }
                 commitFirstFrameRenderedOnMain(requestId)
             }
         }
@@ -3598,13 +3537,6 @@ object NativeYouTubePlayerEngine {
         fun onFirstVideoFrameDecodedForVideo(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
             mainHandler.post {
                 if (videoWidth <= 0) return@post
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    val clean = reportedVideoId.trim()
-                    if (clean.isEmpty() || clean == shortsSlotAPreloadedVideoId) {
-                        handleSlotAPreloadFirstFrameOnMain(shortsSlotAPreloadedRequestId)
-                    }
-                    return@post
-                }
                 val current = _state.value
                 if (current.stream == null) return@post
                 val cleanReported = reportedVideoId.trim()
@@ -3618,7 +3550,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onRequestWebViewInvalidate() {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 enforceExpandedWebViewVisibleAndOpaque()
                 playerWebView?.invalidate()
                 persistentHolderFrame?.invalidate()
@@ -3634,7 +3565,6 @@ object NativeYouTubePlayerEngine {
             requestId: Long
         ) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 if (requestId > 0L && requestId != currentPlaybackRequestId) return@post
                 val current = _state.value
                 val cleanVid = videoId.trim()
@@ -3728,7 +3658,6 @@ object NativeYouTubePlayerEngine {
             requestId: Long
         ) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 // Reject stale or non-live callbacks strictly by requestId and videoId
                 if (!isLive) return@post
                 if (requestId > 0L && requestId != currentPlaybackRequestId) return@post
@@ -3853,7 +3782,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onLiveStallRecoveryExhausted() {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 clearMidPlaybackBufferingOnMain()
                 val current = _state.value
                 val vid = current.videoId ?: currentLoadedVideoId
@@ -3871,7 +3799,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onVideoBufferingEvent(isBuffering: Boolean) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 if (isBuffering) {
                     scheduleMidPlaybackBufferingOnMain()
                 } else {
@@ -3883,17 +3810,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onStateChanged(ytState: Int) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    // Slot A is strictly the inactive background preload slot while Slot B is active.
-                    if (ytState == 1) {
-                        if (shortsSlotAIsPreloading && shortsSlotAPreloadedVideoId.isNotBlank()) {
-                            handleSlotAPreloadFirstFrameOnMain(shortsSlotAPreloadedRequestId)
-                        } else {
-                            silenceAndPauseSlotA()
-                        }
-                    }
-                    return@post
-                }
                 val current = _state.value
                 val webView = playerWebView
                 val nowMs = System.currentTimeMillis()
@@ -3995,11 +3911,7 @@ object NativeYouTubePlayerEngine {
                             if (endedVid.isNotBlank()) {
                                 WatchProgressStore.removeProgress(endedVid)
                             }
-                            val didAdvance = if (isShortsDualSlotActive) {
-                                triggerActiveShortAutoLoop()
-                            } else {
-                                onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
-                            }
+                            val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
                             if (!didAdvance) {
                                 webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                                 syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
@@ -4013,7 +3925,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onActiveVideoChanged(videoId: String, title: String, author: String) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 handleActiveVideoChangedOnMain(
                     rawVideoId = videoId,
                     rawTitle = title,
@@ -4025,12 +3936,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onProgress(positionSec: Double, durationSec: Double) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    if (shortsSlotAIsPreloading && positionSec > 0.02) {
-                        handleSlotAPreloadFirstFrameOnMain(shortsSlotAPreloadedRequestId)
-                    }
-                    return@post
-                }
                 val current = _state.value
                 val currentProgress = _progressState.value
                 val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
@@ -4107,12 +4012,6 @@ object NativeYouTubePlayerEngine {
             requestId: Long
         ) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    if (isActuallyPlaying) {
-                        handleSlotAPreloadFirstFrameOnMain(requestId)
-                    }
-                    return@post
-                }
                 if (requestId != currentPlaybackRequestId) return@post
                 val current = _state.value
                 val currentProgress = _progressState.value
@@ -4221,7 +4120,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onAvailableQualitiesChanged(levelsCsv: String) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val parsed = levelsCsv
                     .split(",")
                     .map { it.trim().lowercase() }
@@ -4254,7 +4152,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onQualityChanged(qualityLabel: String) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val current = _state.value
                 val normalized = qualityLabel.trim()
                 if (isDataSaverStepDownActive) {
@@ -4288,7 +4185,6 @@ object NativeYouTubePlayerEngine {
             activeLanguageCode: String?
         ) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val parsedTracks = buildList {
                     runCatching {
                         val arr = JSONArray(tracksJson.ifBlank { "[]" })
@@ -4344,7 +4240,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onAudioTracksUpdated(reportedVideoId: String, tracksJson: String) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val current = _state.value
                 val cleanVid = reportedVideoId.trim()
                 if (cleanVid.length == 11 &&
@@ -4389,14 +4284,6 @@ object NativeYouTubePlayerEngine {
         @JavascriptInterface
         fun onPlayerError(errorCode: Int) {
             mainHandler.post {
-                if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-                    // Never disrupt foreground Slot B if a background preload in Slot A fails
-                    shortsSlotAIsPreloading = false
-                    shortsSlotAPreloadedVideoId = ""
-                    shortsSlotAPreloadedReady = false
-                    silenceAndPauseSlotA()
-                    return@post
-                }
                 clearMidPlaybackBufferingOnMain()
                 // Silent Fallback: on IFrame Error 101, 150, 152, 153, or 5, keep isVideoReadyForDisplay = false
                 // and silently switch to the isolated m.youtube.com fallback player
@@ -4844,12 +4731,6 @@ object NativeYouTubePlayerEngine {
         }
     }
 
-    fun isActiveForTab(tabId: String?): Boolean {
-        if (tabId.isNullOrBlank()) return false
-        val s = _state.value
-        return s.activeTabId == tabId && (s.isExtracting || s.stream != null)
-    }
-
     fun isActivelyPlaying(): Boolean {
         val s = _state.value
         return s.stream != null && (s.isPlaying || playerWebView?.isMediaPlaying == true)
@@ -5018,46 +4899,6 @@ object NativeYouTubePlayerEngine {
             """.trimIndent(),
             null
         )
-    }
-
-    fun markExtracting(
-        tabId: String,
-        videoId: String,
-        isLive: Boolean = false
-    ) {
-        val prev = _state.value
-        val sameVideo = prev.activeTabId == tabId && prev.videoId == videoId && prev.stream != null
-        if (sameVideo) return
-        currentPlaybackRequestId += 1L
-        val reqId = currentPlaybackRequestId
-        internalAllowPause = true
-        playerWebView?.apply {
-            isPlayerSessionActive = true
-            userExplicitlyPaused = false
-            ensureAwakeAndVisible()
-        }
-        resetLiveAnchorState()
-        _progressState.value = PlaybackProgressState()
-        _state.value = prev.copy(
-            activeTabId = tabId,
-            videoId = videoId,
-            playbackRequestId = reqId,
-            isExtracting = true,
-            isPlaying = false,
-            isBuffering = true,
-            isVideoReadyForDisplay = false,
-            hasFatalPlaybackError = false,
-            captionsEnabled = false,
-            availableCaptionTracks = emptyList(),
-            activeCaptionLanguageCode = null,
-            availableAudioTracks = emptyList(),
-            isLive = isLive,
-            isDvrEnabled = false,
-            isAtLiveEdge = true,
-            isLiveStreamEnded = false,
-            showReconnectLivePill = false
-        )
-        scheduleFatalPlaybackTimeout()
     }
 
     /**
@@ -8124,13 +7965,6 @@ object NativeYouTubePlayerEngine {
     }
 
     private fun applyPlaybackRateInWebView(rate: Float) {
-        if (isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) {
-            shortsSlotBWebView?.evaluateJavascript(
-                "if (window.shortsSlotSetRate) window.shortsSlotSetRate($rate);",
-                null
-            )
-            return
-        }
         playerWebView?.evaluateJavascript(
             """
             (function() {
@@ -8167,7 +8001,7 @@ object NativeYouTubePlayerEngine {
             return false
         }
         if (!isTempSpeedBoostActive) {
-            savedRateBeforeTempBoost = if (isShortsDualSlotActive) 1.0f else current.playbackSpeed
+            savedRateBeforeTempBoost = current.playbackSpeed
             isTempSpeedBoostActive = true
         }
         applyPlaybackRateInWebView(boostRate)
@@ -8179,11 +8013,7 @@ object NativeYouTubePlayerEngine {
      */
     fun endTemporarySpeedBoost() {
         if (!isTempSpeedBoostActive) return
-        val restoreRate = if (isShortsDualSlotActive) {
-            1.0f
-        } else {
-            savedRateBeforeTempBoost ?: _state.value.playbackSpeed
-        }
+        val restoreRate = savedRateBeforeTempBoost ?: _state.value.playbackSpeed
         isTempSpeedBoostActive = false
         savedRateBeforeTempBoost = null
         applyPlaybackRateInWebView(restoreRate)
@@ -8211,24 +8041,6 @@ object NativeYouTubePlayerEngine {
         val currentlyPlaying = _state.value.isPlaying
         if (currentlyPlaying) {
             endTemporarySpeedBoost()
-        }
-        if (isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) {
-            val slotB = shortsSlotBWebView ?: return
-            val nextPlaying = !currentlyPlaying
-            slotB.userExplicitlyPaused = !nextPlaying
-            if (nextPlaying) {
-                slotB.isPlayerSessionActive = true
-                slotB.ensureAwakeAndVisible()
-            } else {
-                clearMidPlaybackBufferingOnMain()
-            }
-            _state.value = _state.value.copy(isPlaying = nextPlaying)
-            slotB.evaluateJavascript(
-                "if (window.shortsSlotTogglePlayPause) window.shortsSlotTogglePlayPause($nextPlaying);",
-                null
-            )
-            syncForegroundService(isPlaying = nextPlaying)
-            return
         }
         val webView = playerWebView ?: return
         if (currentlyPlaying) {
@@ -8400,25 +8212,7 @@ object NativeYouTubePlayerEngine {
     fun replayCurrentFromStart(): Boolean {
         val current = _state.value
         if (current.stream == null || current.isLive) return false
-        val targetRate = when {
-            isTempSpeedBoostActive -> 2.0f
-            isShortsDualSlotActive -> 1.0f
-            else -> current.playbackSpeed
-        }
-        if (isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) {
-            val slotB = shortsSlotBWebView ?: return false
-            slotB.isPlayerSessionActive = true
-            slotB.userExplicitlyPaused = false
-            slotB.ensureAwakeAndVisible()
-            _progressState.value = _progressState.value.copy(positionMs = 0L)
-            _state.value = _state.value.copy(isPlaying = true)
-            slotB.evaluateJavascript(
-                "if (window.shortsSlotReplayFromStart) window.shortsSlotReplayFromStart($targetRate);",
-                null
-            )
-            syncForegroundService(isPlaying = true, overrideTitle = current.stream.title)
-            return true
-        }
+        val targetRate = if (isTempSpeedBoostActive) 2.0f else current.playbackSpeed
         val webView = playerWebView ?: return false
         pendingStartSecondsForRequest = 0
         pendingKioskSeekSeconds = 0
@@ -8461,18 +8255,6 @@ object NativeYouTubePlayerEngine {
     }
 
     /**
-     * Debounced active-slot-only auto-loop for Shorts (`ended` -> seek to 0 and play).
-     * Never double-triggers when both `onStateChange(0)` and near-end progress polling fire.
-     */
-    private fun triggerActiveShortAutoLoop(): Boolean {
-        if (!isShortsDualSlotActive) return false
-        val nowMs = SystemClock.elapsedRealtime()
-        if ((nowMs - lastShortsAutoLoopAtMs) < 600L) return true
-        lastShortsAutoLoopAtMs = nowMs
-        return onVideoEndedListener?.invoke() ?: replayCurrentFromStart()
-    }
-
-    /**
      * Toggles fullscreen with a 1000ms transition guard (`isTransitioningFullscreen = true`),
      * keeps `isPlayerSessionActive = true`, and wakes the player WebView via `ensureAwakeAndVisible()`.
      */
@@ -8497,14 +8279,6 @@ object NativeYouTubePlayerEngine {
      */
     fun refreshProgressIfPlayingInForeground() {
         if (isHostInBackground || _state.value.stream == null) return
-        if (isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) {
-            val reqId = shortsSlotBRequestId
-            shortsSlotBWebView?.evaluateJavascript(
-                "if (window.shortsSlotPollProgress) window.shortsSlotPollProgress($reqId);",
-                null
-            )
-            return
-        }
         val expectedReqId = currentPlaybackRequestId
         playerWebView?.evaluateJavascript(
             """
@@ -8586,24 +8360,6 @@ object NativeYouTubePlayerEngine {
     fun notifyAppBackgrounded(inBackground: Boolean, allowBackgroundPlayback: Boolean) {
         if (isTransitioningFullscreen) return
         isHostInBackground = inBackground
-        val activeSlotB = isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B
-        if (activeSlotB) {
-            shortsSlotBWebView?.let { slotB ->
-                slotB.backgroundPlaybackEnabled = allowBackgroundPlayback
-                slotB.notifyAppBackgrounded(inBackground)
-                if (inBackground && allowBackgroundPlayback && (slotB.isPlayerSessionActive || isActivelyPlaying())) {
-                    if (!slotB.userExplicitlyPaused) {
-                        slotB.ensureAwakeAndVisible(forceLayoutRefresh = false)
-                        if (_state.value.isPlaying) {
-                            syncForegroundService(isPlaying = true)
-                        }
-                    }
-                } else if (!inBackground) {
-                    slotB.ensureAwakeAndVisible(forceLayoutRefresh = false)
-                }
-            }
-            return
-        }
         val webView = playerWebView ?: return
         webView.backgroundPlaybackEnabled = allowBackgroundPlayback
         webView.notifyAppBackgrounded(inBackground)
@@ -8657,9 +8413,6 @@ object NativeYouTubePlayerEngine {
         val current = _state.value
         if (tabId != null && current.activeTabId != null && current.activeTabId != tabId) {
             return
-        }
-        if (isShortsDualSlotActive) {
-            exitShortsDualSlotSession()
         }
         cancelPendingForegroundQualityRestore()
         cancelPendingResumeSurfaceResize()
@@ -8798,11 +8551,7 @@ object NativeYouTubePlayerEngine {
      */
     fun setMinimizedSurfaceAlpha(isMinimized: Boolean) {
         isSurfaceMinimized = isMinimized
-        val targetAlpha = when {
-            isMinimized -> 0f
-            isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A -> 0f
-            else -> 1f
-        }
+        val targetAlpha = if (isMinimized) 0f else 1f
         playerWebView?.let { wv ->
             if (wv.layerType != View.LAYER_TYPE_NONE) {
                 wv.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -8834,10 +8583,6 @@ object NativeYouTubePlayerEngine {
      */
     private fun enforceExpandedWebViewVisibleAndOpaque() {
         if (isSurfaceMinimized || _state.value.isAudioOnlyMode) return
-        if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) {
-            applyShortsSlotVisibilityAlpha()
-            return
-        }
         playerWebView?.let { wv ->
             if (wv.layerType != View.LAYER_TYPE_NONE) {
                 wv.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -8862,1321 +8607,8 @@ object NativeYouTubePlayerEngine {
         }
     }
 
-    // ============================================================================================
-    // SCOPED 2-SLOT SHORTS BACKGROUND PRELOADER (SLOT A + TEMPORARY SLOT B)
-    // Strictly active while the Shorts viewer is open; Slot B is destroyed immediately on exit.
-    // ============================================================================================
 
-    private class ShortsSlotBBridge {
-        @JavascriptInterface
-        fun onSlotBReady() {
-            mainHandler.post {
-                if (!isShortsDualSlotActive) return@post
-                shortsSlotBReady = true
-                val pendingVid = shortsSlotBPendingVideoId
-                val pendingReq = shortsSlotBPendingRequestId
-                val pendingPreload = shortsSlotBPendingPreloadMode
-                if (!pendingVid.isNullOrBlank() && pendingReq == shortsSlotBRequestId) {
-                    shortsSlotBPendingVideoId = null
-                    dispatchSlotBLoadJs(pendingVid, pendingReq, pendingPreload)
-                } else if (_activeShortsSlot.value != ShortsPlaybackSlot.SLOT_B) {
-                    silenceAndPauseSlotB()
-                }
-            }
-        }
 
-        @JavascriptInterface
-        fun onSlotBPreloaded(videoId: String, requestId: Long) {
-            mainHandler.post {
-                if (!isShortsDualSlotActive) return@post
-                if (requestId != shortsSlotBRequestId || videoId != shortsSlotBVideoId) return@post
-                shortsSlotBPreloadedReady = true
-                if (_activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) {
-                    // User swiped into Slot B right as preload completed -> promote & lift curtain in 0ms!
-                    shortsSlotBIsPreloading = false
-                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                    cancelFirstFrameSafetyTimeout()
-                    clearMidPlaybackBufferingOnMain()
-                    val current = _state.value
-                    _state.value = current.copy(
-                        isExtracting = false,
-                        isPlayerReady = true,
-                        isBuffering = false,
-                        isPlaying = true,
-                        isVideoReadyForDisplay = true,
-                        hasFatalPlaybackError = false
-                    )
-                    applyShortsSlotVisibilityAlpha()
-                    promoteSlotBToForegroundOnMain(requestId)
-                    val streamTitle = current.stream?.let { "${it.title} • ${it.author}" } ?: "VidTube Shorts"
-                    syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
-                } else {
-                    shortsSlotBIsPreloading = false
-                    silenceAndPauseSlotB()
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onSlotBFirstFrame(videoId: String, requestId: Long) {
-            mainHandler.post {
-                if (!isShortsDualSlotActive) return@post
-                if (_activeShortsSlot.value != ShortsPlaybackSlot.SLOT_B) {
-                    // Strict audio mutual exclusion: Slot B is inactive!
-                    if (requestId == shortsSlotBRequestId && videoId == shortsSlotBVideoId) {
-                        shortsSlotBPreloadedReady = true
-                        shortsSlotBIsPreloading = false
-                    }
-                    silenceAndPauseSlotB()
-                    return@post
-                }
-                if (requestId != shortsSlotBRequestId || videoId != shortsSlotBVideoId) return@post
-                shortsSlotBPreloadedReady = true
-                shortsSlotBIsPreloading = false
-                mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                cancelFirstFrameSafetyTimeout()
-                clearMidPlaybackBufferingOnMain()
-                val current = _state.value
-                _state.value = current.copy(
-                    isExtracting = false,
-                    isPlayerReady = true,
-                    isBuffering = false,
-                    isPlaying = true,
-                    isVideoReadyForDisplay = true,
-                    hasFatalPlaybackError = false
-                )
-                applyShortsSlotVisibilityAlpha()
-                val streamTitle = current.stream?.let { "${it.title} • ${it.author}" } ?: "VidTube Shorts"
-                syncForegroundService(isPlaying = true, overrideTitle = streamTitle)
-            }
-        }
-
-        @JavascriptInterface
-        fun onSlotBStateChanged(ytState: Int, videoId: String, requestId: Long) {
-            mainHandler.post {
-                if (!isShortsDualSlotActive) return@post
-                if (_activeShortsSlot.value != ShortsPlaybackSlot.SLOT_B) {
-                    // Enforce strict silence/pause whenever Slot B is inactive
-                    if (ytState == 1) {
-                        if (shortsSlotBIsPreloading && videoId == shortsSlotBVideoId && requestId == shortsSlotBRequestId) {
-                            shortsSlotBPreloadedReady = true
-                            shortsSlotBIsPreloading = false
-                        }
-                        silenceAndPauseSlotB()
-                    }
-                    return@post
-                }
-                if (requestId != shortsSlotBRequestId) return@post
-                val userPaused = shortsSlotBWebView?.userExplicitlyPaused == true
-                when (ytState) {
-                    3 -> if (!userPaused) scheduleMidPlaybackBufferingOnMain() else clearMidPlaybackBufferingOnMain()
-                    1, 2, 0 -> clearMidPlaybackBufferingOnMain()
-                }
-                val current = _state.value
-                val playing = when (ytState) {
-                    1 -> true
-                    3 -> current.isVideoReadyForDisplay && !userPaused
-                    2, 0 -> false
-                    else -> current.isPlaying
-                }
-                val buffering = (ytState == 3 || ytState == -1) && ytState != 1
-                if (ytState == 1) {
-                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                }
-                _state.value = current.copy(
-                    isExtracting = false,
-                    isPlaying = playing,
-                    isBuffering = buffering,
-                    hasFatalPlaybackError = if (current.isVideoReadyForDisplay) false else current.hasFatalPlaybackError
-                )
-                if (ytState == 0) {
-                    // Auto-loop active Short cleanly on Slot B without touching hidden Slot A
-                    triggerActiveShortAutoLoop()
-                } else if (ytState == 1 || ytState == 2) {
-                    syncForegroundService(isPlaying = (ytState == 1))
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onSlotBProgress(
-            positionSec: Double,
-            durationSec: Double,
-            isActuallyPlaying: Boolean,
-            requestId: Long
-        ) {
-            mainHandler.post {
-                if (!isShortsDualSlotActive || _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_B) return@post
-                if (requestId != shortsSlotBRequestId) return@post
-                val posMs = (positionSec * 1000.0).toLong().coerceAtLeast(0L)
-                val durMs = if (durationSec.isFinite() && durationSec > 0.0) {
-                    (durationSec * 1000.0).toLong()
-                } else {
-                    _progressState.value.durationMs
-                }
-                val bufferedMs = if (durMs > 0L) (posMs + (durMs * 0.15).toLong()).coerceIn(posMs, durMs) else 0L
-                _progressState.value = PlaybackProgressState(
-                    positionMs = posMs,
-                    durationMs = durMs,
-                    bufferedMs = bufferedMs
-                )
-                val current = _state.value
-                val readyNow = current.isVideoReadyForDisplay || (isActuallyPlaying && positionSec > 0.02)
-                if (readyNow && !current.isVideoReadyForDisplay) {
-                    mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                    shortsSlotBPreloadedReady = true
-                    _state.value = current.copy(
-                        isVideoReadyForDisplay = true,
-                        isPlaying = true,
-                        isBuffering = false,
-                        hasFatalPlaybackError = false
-                    )
-                    applyShortsSlotVisibilityAlpha()
-                }
-                val userPaused = shortsSlotBWebView?.userExplicitlyPaused == true
-                if (!userPaused && durMs > 1_500L && posMs >= durMs - 150L && !isActuallyPlaying) {
-                    triggerActiveShortAutoLoop()
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onSlotBEmbedError(videoId: String, requestId: Long, errorCode: Int) {
-            mainHandler.post {
-                if (!isShortsDualSlotActive) return@post
-                if (_activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B && requestId == shortsSlotBRequestId) {
-                    // Embed restricted (101/150/153) on active Slot B: seamlessly fall back to Slot A kiosk mode
-                    silenceAndPauseSlotB()
-                    shortsSlotBVideoId = ""
-                    shortsSlotBPreloadedReady = false
-                    _activeShortsSlot.value = ShortsPlaybackSlot.SLOT_A
-                    shortsSlotAIsPreloading = false
-                    shortsSlotAPreloadedVideoId = ""
-                    shortsSlotAPreloadedReady = false
-                    applyShortsSlotVisibilityAlpha()
-                    val fallbackVid = videoId.ifBlank { _state.value.videoId.orEmpty() }
-                    if (fallbackVid.isNotBlank()) {
-                        currentLoadedVideoId = fallbackVid
-                        activateDirectWatchFallback(fallbackVid)
-                    }
-                } else if (requestId == shortsSlotBRequestId) {
-                    shortsSlotBVideoId = ""
-                    shortsSlotBPreloadedReady = false
-                    shortsSlotBIsPreloading = false
-                    silenceAndPauseSlotB()
-                }
-            }
-        }
-    }
-
-    /**
-     * Initializes the temporary secondary `BackgroundAwareWebView` (Slot B) strictly while
-     * the Shorts viewer is open. Reuses the exact same `youtube-nocookie.com/embed`,
-     * `LAYER_TYPE_NONE`, hardware acceleration, and document-start JSON pruning +
-     * `shouldInterceptRequest` Ad Shield setup as Slot A.
-     */
-    @SuppressLint("SetJavaScriptEnabled")
-    fun enterShortsDualSlotSession(context: Context) {
-        appContext = context.applicationContext
-        if (!isShortsDualSlotActive) {
-            isShortsDualSlotActive = true
-            _activeShortsSlot.value = ShortsPlaybackSlot.SLOT_A
-            shortsSlotAIsPreloading = false
-            shortsSlotAPreloadedVideoId = ""
-            shortsSlotAPreloadedReady = false
-            shortsSlotAPendingPreloadVideoId = null
-        }
-        getOrCreateShortsSlotBHolder(context)
-        applyShortsSlotVisibilityAlpha()
-    }
-
-    /**
-     * Returns the temporary Slot B [FrameLayout] holder while Shorts is open.
-     * Creates Slot B on demand with identical Ad Shield, cookies, and `LAYER_TYPE_NONE` settings.
-     */
-    @SuppressLint("SetJavaScriptEnabled")
-    fun getOrCreateShortsSlotBHolder(context: Context): FrameLayout {
-        val app = context.applicationContext
-        appContext = app
-        val existingHolder = shortsSlotBHolderFrame
-        val existingWv = shortsSlotBWebView
-        if (existingHolder != null && existingWv != null) {
-            ensureWebViewAttachedToHolder(existingHolder, existingWv)
-            return existingHolder
-        }
-
-        val slotBWv = BackgroundAwareWebView(app).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setLayerType(View.LAYER_TYPE_NONE, null)
-            setBackgroundColor(android.graphics.Color.BLACK)
-            visibility = View.VISIBLE
-            alpha = 0f
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            pinImportantRendererPriority()
-            isVerticalScrollBarEnabled = false
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToOutline = true
-            backgroundPlaybackEnabled = true
-            var initialAttachResumed = false
-            addOnAttachStateChangeListener(
-                object : View.OnAttachStateChangeListener {
-                    override fun onViewAttachedToWindow(v: View) {
-                        if (!initialAttachResumed) {
-                            initialAttachResumed = true
-                            runCatching { onResume() }
-                        }
-                    }
-
-                    override fun onViewDetachedFromWindow(v: View) = Unit
-                }
-            )
-
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                loadsImagesAutomatically = true
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                setSupportZoom(false)
-                builtInZoomControls = false
-                displayZoomControls = false
-                cacheMode = WebSettings.LOAD_DEFAULT
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                userAgentString =
-                    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            }
-
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-            addJavascriptInterface(ShortsSlotBBridge(), "ShortsSlotBBridge")
-
-            // Exact same synchronous document-start Ad Shield & player scripts as Slot A
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        YouTubeAdShield.DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT,
-                        setOf("*")
-                    )
-                }
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        AUDIO_FADE_DOCUMENT_START_SCRIPT,
-                        setOf("*")
-                    )
-                }
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        VIDEO_VIEWPORT_CENTER_CSS_SCRIPT,
-                        setOf("*")
-                    )
-                }
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT,
-                        setOf("*")
-                    )
-                }
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        VIDEO_BUFFERING_MONITOR_DOCUMENT_START_SCRIPT,
-                        setOf("*")
-                    )
-                }
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        VIDEO_DECODER_WATCHDOG_DOCUMENT_START_SCRIPT,
-                        setOf("*")
-                    )
-                }
-            }
-
-            webChromeClient = object : WebChromeClient() {
-                override fun getDefaultVideoPoster(): Bitmap = transparentPosterBitmap
-            }
-
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val rawUrl = request?.url?.toString().orEmpty().lowercase()
-                    if (rawUrl.startsWith("intent:") ||
-                        rawUrl.startsWith("vnd.youtube:") ||
-                        rawUrl.startsWith("youtube:") ||
-                        rawUrl.startsWith("market:") ||
-                        rawUrl.contains("/shorts/")
-                    ) {
-                        return true
-                    }
-                    return false
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val req = request ?: return null
-                    val url = req.url?.toString() ?: return null
-                    val blockedLabel = AdBlockerEngine.shouldBlockRequest(
-                        requestUrl = url,
-                        isForMainFrame = req.isForMainFrame
-                    ) ?: return null
-                    AdBlockerEngine.recordBlockedAd()
-                    return AdBlockerEngine.createBlockedAdResponse(blockedLabel)
-                }
-
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                        view?.evaluateJavascript(YouTubeAdShield.DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT, null)
-                        view?.evaluateJavascript(AUDIO_FADE_DOCUMENT_START_SCRIPT, null)
-                        view?.evaluateJavascript(VIDEO_VIEWPORT_CENTER_CSS_SCRIPT, null)
-                        view?.evaluateJavascript(QUALITY_AUTO_UNLOCK_DOCUMENT_START_SCRIPT, null)
-                    }
-                }
-            }
-        }
-
-        val frame = FrameLayout(app).apply {
-            setLayerType(View.LAYER_TYPE_NONE, null)
-            setBackgroundColor(android.graphics.Color.BLACK)
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            clipChildren = true
-            clipToPadding = true
-            clipToOutline = true
-            visibility = View.VISIBLE
-            alpha = 0f
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            ensureWebViewAttachedToHolder(this, slotBWv)
-        }
-
-        shortsSlotBWebView = slotBWv
-        shortsSlotBHolderFrame = frame
-        shortsSlotBReady = false
-        shortsSlotBVideoId = ""
-        shortsSlotBPreloadedReady = false
-        shortsSlotBIsPreloading = false
-
-        // Warm the youtube-nocookie.com/embed IFrame shell immediately inside Slot B
-        slotBWv.loadDataWithBaseURL(
-            "https://www.youtube.com",
-            buildShortsSlotBIframeHtml(),
-            "text/html",
-            "UTF-8",
-            null
-        )
-        return frame
-    }
-
-    /**
-     * Immediately stops, clears, and destroys the temporary secondary Shorts WebView (Slot B)
-     * when exiting Shorts so zero extra RAM or background audio ever lingers.
-     */
-    fun exitShortsDualSlotSession() {
-        val wasDualSlotActive = isShortsDualSlotActive || shortsSlotBWebView != null || shortsSlotBHolderFrame != null
-        endTemporarySpeedBoost()
-        mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-        cancelFirstFrameSafetyTimeout()
-        cancelPendingWarmStartLoad()
-        clearMidPlaybackBufferingOnMain()
-        pendingDirectSwitchRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingDirectSwitchRunnable = null
-
-        // Silence & pause Slot A FIRST so any in-flight Slot A background preload can never leak audio on exit
-        if (wasDualSlotActive) {
-            silenceAndPauseSlotA()
-        }
-
-        isShortsDualSlotActive = false
-        _activeShortsSlot.value = ShortsPlaybackSlot.SLOT_A
-        shortsSlotAIsPreloading = false
-        shortsSlotAPreloadedVideoId = ""
-        shortsSlotAPreloadedReady = false
-        shortsSlotAPendingPreloadVideoId = null
-        shortsSlotBReady = false
-        shortsSlotBVideoId = ""
-        shortsSlotBRequestId = 0L
-        shortsSlotBPreloadedReady = false
-        shortsSlotBIsPreloading = false
-        shortsSlotBPendingVideoId = null
-        lastShortsAutoLoopAtMs = 0L
-
-        shortsSlotBWebView?.let { wv ->
-            runCatching { wv.userExplicitlyPaused = true }
-            runCatching { wv.isPlayerSessionActive = false }
-            runCatching { wv.evaluateJavascript("if (window.shortsSlotSilenceAndPause) window.shortsSlotSilenceAndPause();", null) }
-            runCatching { wv.onPause() }
-            runCatching { wv.stopLoading() }
-            runCatching { wv.removeJavascriptInterface("ShortsSlotBBridge") }
-            runCatching { wv.loadUrl("about:blank") }
-            runCatching { wv.clearHistory() }
-            runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
-            runCatching { wv.removeAllViews() }
-            runCatching { wv.destroy() }
-        }
-        shortsSlotBWebView = null
-        shortsSlotBHolderFrame?.let { frame ->
-            runCatching { (frame.parent as? ViewGroup)?.removeView(frame) }
-            runCatching { frame.removeAllViews() }
-        }
-        shortsSlotBHolderFrame = null
-
-        // Clear Slot A preload flag and restore normal visibility/alpha without detaching Slot A
-        if (wasDualSlotActive) {
-            playerWebView?.evaluateJavascript(
-                "window.__vidtubeShortsSlotAPreloadActive = false;",
-                null
-            )
-            setMinimizedSurfaceAlpha(isSurfaceMinimized)
-        }
-    }
-
-    /**
-     * Activates [stream] as the foreground Short using 2-slot ping-pong swapping (Slot A <-> Slot B)
-     * and silently pre-buffers [nextShortVideoId] in the inactive slot (`alpha = 0f`, muted, paused at `0s`).
-     * Enforces strict audio mutual exclusion so only the active foreground slot can ever be unmuted/playing.
-     */
-    fun activateShortWithDualSlot(
-        context: Context,
-        tabId: String,
-        stream: ExtractedYouTubeStream,
-        nextShortVideoId: String?,
-        coolEcoMode: Boolean,
-        forceReload: Boolean = false
-    ) {
-        ensurePrefsLoaded(context)
-        lastCoolEcoMode = coolEcoMode
-        enterShortsDualSlotSession(context)
-        endTemporarySpeedBoost()
-        cancelPendingForegroundQualityRestore()
-
-        val targetId = stream.videoId.trim()
-        if (targetId.isBlank()) return
-        val nextId = nextShortVideoId?.trim()?.takeIf { it.isNotBlank() && it != targetId }
-        val currentSlot = _activeShortsSlot.value
-
-        // Case 1: Active slot ALREADY holds this exact Short (unless forceReload)
-        if (!forceReload) {
-            val activeHasTarget = when (currentSlot) {
-                ShortsPlaybackSlot.SLOT_A -> currentLoadedVideoId == targetId &&
-                    _state.value.videoId == targetId &&
-                    !_state.value.hasFatalPlaybackError
-                ShortsPlaybackSlot.SLOT_B -> shortsSlotBVideoId == targetId &&
-                    _state.value.videoId == targetId &&
-                    !_state.value.hasFatalPlaybackError
-            }
-            if (activeHasTarget) {
-                // Ensure the other slot is strictly silent and preloading N + 1
-                if (currentSlot == ShortsPlaybackSlot.SLOT_A) {
-                    preloadShortInSlotB(context, nextId)
-                } else {
-                    preloadShortInSlotA(context, nextId)
-                }
-                applyShortsSlotVisibilityAlpha()
-                return
-            }
-        }
-
-        // Case 2: Inactive slot ALREADY pre-buffered (or is pre-buffering) targetId -> Instant Ping-Pong Swap!
-        val inactiveMatchesTarget = !forceReload && when (currentSlot) {
-            ShortsPlaybackSlot.SLOT_A -> shortsSlotBVideoId == targetId && shortsSlotBWebView != null
-            ShortsPlaybackSlot.SLOT_B -> shortsSlotAPreloadedVideoId == targetId && playerWebView != null && isIframeShellLoaded
-        }
-
-        if (inactiveMatchesTarget) {
-            if (currentSlot == ShortsPlaybackSlot.SLOT_A) {
-                // Swap A -> B: silence/pause old Slot A first, then promote Slot B to foreground!
-                silenceAndPauseSlotA()
-                shortsSlotAIsPreloading = false
-                shortsSlotAPreloadedVideoId = ""
-                shortsSlotAPreloadedReady = false
-
-                _activeShortsSlot.value = ShortsPlaybackSlot.SLOT_B
-                shortsSlotBIsPreloading = false
-                val reqId = shortsSlotBRequestId
-                val alreadyReady = shortsSlotBPreloadedReady
-                mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                cancelFirstFrameSafetyTimeout()
-                clearMidPlaybackBufferingOnMain()
-                _progressState.value = PlaybackProgressState()
-                _state.value = _state.value.copy(
-                    activeTabId = tabId,
-                    videoId = targetId,
-                    playbackRequestId = reqId,
-                    isExtracting = false,
-                    stream = stream,
-                    selectedQuality = YouTubeQualityOption.Q_360P,
-                    resolvedQualityBadge = YouTubeQualityOption.Q_360P.shortBadge,
-                    isAudioOnlyMode = false,
-                    isMusicSessionActive = false,
-                    isMuted = false,
-                    captionsEnabled = false,
-                    availableCaptionTracks = emptyList(),
-                    activeCaptionLanguageCode = null,
-                    isPlaying = true,
-                    isBuffering = !alreadyReady,
-                    isVideoReadyForDisplay = alreadyReady,
-                    hasFatalPlaybackError = false,
-                    isDirectWatchFallbackMode = false,
-                    isLive = false,
-                    isDvrEnabled = false,
-                    isAtLiveEdge = true,
-                    isLiveStreamEnded = false,
-                    showReconnectLivePill = false
-                )
-                applyShortsSlotVisibilityAlpha()
-                promoteSlotBToForegroundOnMain(reqId)
-                if (!alreadyReady) {
-                    scheduleFatalPlaybackTimeout()
-                }
-                syncForegroundService(isPlaying = true, overrideTitle = "${stream.title} • ${stream.author}")
-
-                // Immediately pre-buffer N + 2 silently in old Slot A
-                preloadShortInSlotA(context, nextId)
-                return
-            } else {
-                // Swap B -> A: silence/pause old Slot B first, then promote Slot A to foreground!
-                silenceAndPauseSlotB()
-                shortsSlotBIsPreloading = false
-                shortsSlotBVideoId = ""
-                shortsSlotBPreloadedReady = false
-
-                _activeShortsSlot.value = ShortsPlaybackSlot.SLOT_A
-                shortsSlotAIsPreloading = false
-                val reqId = shortsSlotAPreloadedRequestId.takeIf { it > 0L } ?: (++currentPlaybackRequestId)
-                currentPlaybackRequestId = reqId
-                committedWebViewRequestId = reqId
-                currentLoadedVideoId = targetId
-                val alreadyReady = shortsSlotAPreloadedReady
-                mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-                cancelFirstFrameSafetyTimeout()
-                clearMidPlaybackBufferingOnMain()
-                _progressState.value = PlaybackProgressState()
-                _state.value = _state.value.copy(
-                    activeTabId = tabId,
-                    videoId = targetId,
-                    playbackRequestId = reqId,
-                    isExtracting = false,
-                    stream = stream,
-                    selectedQuality = YouTubeQualityOption.Q_360P,
-                    resolvedQualityBadge = YouTubeQualityOption.Q_360P.shortBadge,
-                    isAudioOnlyMode = false,
-                    isMusicSessionActive = false,
-                    isMuted = false,
-                    captionsEnabled = false,
-                    availableCaptionTracks = emptyList(),
-                    activeCaptionLanguageCode = null,
-                    isPlaying = true,
-                    isBuffering = !alreadyReady,
-                    isVideoReadyForDisplay = alreadyReady,
-                    hasFatalPlaybackError = false,
-                    isDirectWatchFallbackMode = false,
-                    isLive = false,
-                    isDvrEnabled = false,
-                    isAtLiveEdge = true,
-                    isLiveStreamEnded = false,
-                    showReconnectLivePill = false
-                )
-                applyShortsSlotVisibilityAlpha()
-                promoteSlotAToForegroundOnMain()
-                if (!alreadyReady) {
-                    scheduleFatalPlaybackTimeout()
-                }
-                syncForegroundService(isPlaying = true, overrideTitle = "${stream.title} • ${stream.author}")
-
-                // Immediately pre-buffer N + 2 silently in old Slot B
-                preloadShortInSlotB(context, nextId)
-                return
-            }
-        }
-
-        // Case 3: Cache Miss (initial Short, rapid multi-skip, or backward swipe to N - 1)
-        // Always enforce strict audio mutual exclusion by silencing the inactive slot FIRST.
-        if (currentSlot == ShortsPlaybackSlot.SLOT_A) {
-            silenceAndPauseSlotB()
-            shortsSlotBIsPreloading = false
-            shortsSlotAIsPreloading = false
-            shortsSlotAPreloadedVideoId = ""
-            shortsSlotAPreloadedReady = false
-            applyShortsSlotVisibilityAlpha()
-            playExtractedStream(
-                context = context,
-                tabId = tabId,
-                stream = stream,
-                coolEcoMode = coolEcoMode,
-                overrideQuality = YouTubeQualityOption.Q_360P,
-                startSeconds = 0,
-                isMusicSession = false
-            )
-            // Silently pre-buffer N + 1 in Slot B
-            preloadShortInSlotB(context, nextId)
-        } else {
-            silenceAndPauseSlotA()
-            shortsSlotAIsPreloading = false
-            shortsSlotBIsPreloading = false
-            shortsSlotBPreloadedReady = false
-            val reqId = ++shortsRequestSeq
-            shortsSlotBRequestId = reqId
-            shortsSlotBVideoId = targetId
-            mainHandler.removeCallbacks(fatalPlaybackTimeoutRunnable)
-            cancelFirstFrameSafetyTimeout()
-            clearMidPlaybackBufferingOnMain()
-            _progressState.value = PlaybackProgressState()
-            _state.value = _state.value.copy(
-                activeTabId = tabId,
-                videoId = targetId,
-                playbackRequestId = reqId,
-                isExtracting = false,
-                stream = stream,
-                selectedQuality = YouTubeQualityOption.Q_360P,
-                resolvedQualityBadge = YouTubeQualityOption.Q_360P.shortBadge,
-                isAudioOnlyMode = false,
-                isMusicSessionActive = false,
-                isMuted = false,
-                captionsEnabled = false,
-                availableCaptionTracks = emptyList(),
-                activeCaptionLanguageCode = null,
-                isPlaying = false,
-                isBuffering = true,
-                isVideoReadyForDisplay = false,
-                hasFatalPlaybackError = false,
-                isDirectWatchFallbackMode = false,
-                isLive = false,
-                isDvrEnabled = false,
-                isAtLiveEdge = true,
-                isLiveStreamEnded = false,
-                showReconnectLivePill = false
-            )
-            applyShortsSlotVisibilityAlpha()
-            scheduleFatalPlaybackTimeout()
-            loadVideoInSlotB(context, targetId, reqId, preloadMode = false)
-            // Silently pre-buffer N + 1 in Slot A
-            preloadShortInSlotA(context, nextId)
-        }
-    }
-
-    /**
-     * Triggers silent background pre-buffering of [nextShortVideoId] in whichever slot is
-     * currently inactive (useful once the Shorts feed finishes fetching additional items).
-     */
-    fun preloadNextShortInBackground(context: Context, nextShortVideoId: String?) {
-        if (!isShortsDualSlotActive) return
-        val nextId = nextShortVideoId?.trim()?.takeIf { it.isNotBlank() } ?: return
-        if (nextId == _state.value.videoId) return
-        when (_activeShortsSlot.value) {
-            ShortsPlaybackSlot.SLOT_A -> {
-                if (shortsSlotBVideoId != nextId) {
-                    preloadShortInSlotB(context, nextId)
-                }
-            }
-            ShortsPlaybackSlot.SLOT_B -> {
-                if (shortsSlotAPreloadedVideoId != nextId) {
-                    preloadShortInSlotA(context, nextId)
-                }
-            }
-        }
-    }
-
-    private fun preloadShortInSlotB(context: Context, nextVideoId: String?) {
-        if (!isShortsDualSlotActive) return
-        if (nextVideoId.isNullOrBlank()) {
-            shortsSlotBIsPreloading = false
-            shortsSlotBVideoId = ""
-            shortsSlotBPreloadedReady = false
-            silenceAndPauseSlotB()
-            return
-        }
-        if (_activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B) return
-        if (shortsSlotBVideoId == nextVideoId && (shortsSlotBPreloadedReady || shortsSlotBIsPreloading)) {
-            return
-        }
-        val reqId = ++shortsRequestSeq
-        shortsSlotBRequestId = reqId
-        shortsSlotBVideoId = nextVideoId
-        shortsSlotBPreloadedReady = false
-        shortsSlotBIsPreloading = true
-        applyShortsSlotVisibilityAlpha()
-        loadVideoInSlotB(context, nextVideoId, reqId, preloadMode = true)
-    }
-
-    private fun preloadShortInSlotA(context: Context, nextVideoId: String?) {
-        if (!isShortsDualSlotActive) return
-        if (nextVideoId.isNullOrBlank()) {
-            shortsSlotAIsPreloading = false
-            shortsSlotAPreloadedVideoId = ""
-            shortsSlotAPreloadedReady = false
-            silenceAndPauseSlotA()
-            return
-        }
-        if (_activeShortsSlot.value == ShortsPlaybackSlot.SLOT_A) return
-        if (shortsSlotAPreloadedVideoId == nextVideoId && (shortsSlotAPreloadedReady || shortsSlotAIsPreloading)) {
-            return
-        }
-        val reqId = ++currentPlaybackRequestId
-        shortsSlotAPreloadedRequestId = reqId
-        shortsSlotAPreloadedVideoId = nextVideoId
-        shortsSlotAPreloadedReady = false
-        shortsSlotAIsPreloading = true
-        internalAllowPause = true
-        applyShortsSlotVisibilityAlpha()
-        val wv = getOrCreatePlayerWebView(context)
-        wv.userExplicitlyPaused = false
-        if (isIframeShellLoaded && !isDirectWatchFallbackActive) {
-            shortsSlotAPendingPreloadVideoId = null
-            dispatchSlotAMutedPreloadJs(nextVideoId, reqId)
-        } else {
-            shortsSlotAPendingPreloadVideoId = nextVideoId
-            shortsSlotAPendingPreloadRequestId = reqId
-            if (!isIframeShellWarming) {
-                isIframeShellWarming = true
-                isDirectWatchFallbackActive = false
-                wv.loadDataWithBaseURL(
-                    "https://www.youtube.com",
-                    buildIframeWrapperHtml(
-                        initialVideoId = nextVideoId,
-                        initialRequestId = reqId,
-                        preferredQuality = "medium",
-                        initialPlaybackRate = 1.0f,
-                        initialCaptionsEnabled = false,
-                        initialMaxAudioEnabled = _state.value.maxAudioQualityEnabled,
-                        initialAudioFadeEnabled = false,
-                        initialIsLiveMode = false,
-                        initialStartSeconds = 0
-                    ),
-                    "text/html",
-                    "UTF-8",
-                    null
-                )
-            }
-        }
-    }
-
-    private fun dispatchSlotAMutedPreloadJs(videoId: String, requestId: Long) {
-        val wv = playerWebView ?: return
-        val safeVidJs = JSONObject.quote(videoId)
-        currentLoadedVideoId = videoId
-        internalAllowPause = true
-        wv.evaluateJavascript(
-            """
-            (function() {
-                window.__vidtubeShortsSlotAPreloadActive = true;
-                window.__bravoUserMuted = true;
-                window.__bravoUserPaused = false;
-                window.__vidtubeUserPaused = false;
-                window.__bravoInternalAllowPause = true;
-                window.__vidtubeIsLive = false;
-                if (window.bravoSetMuted) window.bravoSetMuted(true);
-                try {
-                    if (window.bravoPlayer && typeof window.bravoPlayer.mute === 'function') window.bravoPlayer.mute();
-                    var v = document.querySelector('video');
-                    if (v) { v.muted = true; v.volume = 0; }
-                } catch (_) {}
-                if (window.bravoLoadVideo) {
-                    window.bravoLoadVideo($safeVidJs, $requestId, 'medium', 0);
-                } else if (window.bravoLoadVideoById) {
-                    window.bravoLoadVideoById($safeVidJs, 'medium', $requestId, 0);
-                }
-                window.__vidtubeShortsSlotAPreloadActive = true;
-                window.__bravoUserMuted = true;
-                if (window.bravoSetMuted) window.bravoSetMuted(true);
-                try {
-                    if (window.bravoPlayer && typeof window.bravoPlayer.mute === 'function') window.bravoPlayer.mute();
-                } catch (_) {}
-            })();
-            """.trimIndent(),
-            null
-        )
-    }
-
-    private fun handleSlotAPreloadFirstFrameOnMain(requestId: Long) {
-        if (!isShortsDualSlotActive || _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_B) return
-        if (requestId > 0L && requestId != shortsSlotAPreloadedRequestId) return
-        shortsSlotAPreloadedReady = true
-        shortsSlotAIsPreloading = false
-        silenceAndPauseSlotA(seekToZero = true)
-    }
-
-    private fun promoteSlotAToForegroundOnMain() {
-        val wv = playerWebView ?: return
-        internalAllowPause = false
-        wv.isPlayerSessionActive = true
-        wv.userExplicitlyPaused = false
-        wv.ensureAwakeAndVisible()
-        wv.evaluateJavascript(
-            """
-            (function() {
-                window.__vidtubeShortsSlotAPreloadActive = false;
-                window.__bravoUserMuted = false;
-                window.__bravoUserPaused = false;
-                window.__vidtubeUserPaused = false;
-                window.__bravoInternalAllowPause = false;
-                window.__vidtubeInternalSwitch = false;
-                window.__bravoPlaybackRate = 1.0;
-                if (window.bravoSetMuted) window.bravoSetMuted(false);
-                try {
-                    if (window.bravoPlayer) {
-                        if (typeof window.bravoPlayer.unMute === 'function') window.bravoPlayer.unMute();
-                        if (typeof window.bravoPlayer.setVolume === 'function') window.bravoPlayer.setVolume(100);
-                        if (typeof window.bravoPlayer.setPlaybackRate === 'function') window.bravoPlayer.setPlaybackRate(1.0);
-                    }
-                    var v = document.querySelector('video');
-                    if (v) { v.muted = false; v.volume = 1.0; v.playbackRate = 1.0; }
-                } catch (_) {}
-                if (window.bravoUserTapPlay) {
-                    window.bravoUserTapPlay();
-                } else if (window.bravoPlay) {
-                    window.bravoPlay(true);
-                }
-            })();
-            """.trimIndent(),
-            null
-        )
-    }
-
-    private fun silenceAndPauseSlotA(seekToZero: Boolean = false) {
-        val wv = playerWebView ?: return
-        internalAllowPause = true
-        wv.userExplicitlyPaused = true
-        val seekJs = if (seekToZero) "if (window.bravoSeekTo) window.bravoSeekTo(0);" else ""
-        wv.evaluateJavascript(
-            """
-            (function() {
-                window.__bravoUserMuted = true;
-                window.__bravoInternalAllowPause = true;
-                window.__bravoUserPaused = true;
-                window.__vidtubeUserPaused = true;
-                if (window.bravoSetMuted) window.bravoSetMuted(true);
-                if (window.bravoPause) window.bravoPause();
-                $seekJs
-                try {
-                    if (window.bravoPlayer) {
-                        if (typeof window.bravoPlayer.mute === 'function') window.bravoPlayer.mute();
-                        if (typeof window.bravoPlayer.pauseVideo === 'function') window.bravoPlayer.pauseVideo();
-                    }
-                    var v = document.querySelector('video');
-                    if (v) { v.muted = true; v.volume = 0; v.pause(); }
-                } catch (_) {}
-            })();
-            """.trimIndent(),
-            null
-        )
-    }
-
-    private fun loadVideoInSlotB(
-        context: Context,
-        videoId: String,
-        requestId: Long,
-        preloadMode: Boolean
-    ) {
-        getOrCreateShortsSlotBHolder(context)
-        if (shortsSlotBReady) {
-            shortsSlotBPendingVideoId = null
-            dispatchSlotBLoadJs(videoId, requestId, preloadMode)
-        } else {
-            shortsSlotBPendingVideoId = videoId
-            shortsSlotBPendingRequestId = requestId
-            shortsSlotBPendingPreloadMode = preloadMode
-        }
-    }
-
-    private fun dispatchSlotBLoadJs(
-        videoId: String,
-        requestId: Long,
-        preloadMode: Boolean
-    ) {
-        val wv = shortsSlotBWebView ?: return
-        val safeVidJs = JSONObject.quote(videoId)
-        wv.isPlayerSessionActive = !preloadMode
-        wv.userExplicitlyPaused = false
-        wv.evaluateJavascript(
-            "if (window.shortsSlotLoad) window.shortsSlotLoad($safeVidJs, $requestId, $preloadMode);",
-            null
-        )
-    }
-
-    private fun promoteSlotBToForegroundOnMain(requestId: Long) {
-        val wv = shortsSlotBWebView ?: return
-        wv.isPlayerSessionActive = true
-        wv.userExplicitlyPaused = false
-        wv.ensureAwakeAndVisible()
-        wv.evaluateJavascript(
-            "if (window.shortsSlotPromoteToForeground) window.shortsSlotPromoteToForeground($requestId);",
-            null
-        )
-    }
-
-    private fun silenceAndPauseSlotB() {
-        val wv = shortsSlotBWebView ?: return
-        wv.userExplicitlyPaused = true
-        wv.isPlayerSessionActive = false
-        wv.evaluateJavascript(
-            "if (window.shortsSlotSilenceAndPause) window.shortsSlotSilenceAndPause();",
-            null
-        )
-    }
-
-    private fun applyShortsSlotVisibilityAlpha() {
-        val slotAAlpha = when {
-            isSurfaceMinimized -> 0f
-            isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A -> 0f
-            else -> 1f
-        }
-        val slotBAlpha = when {
-            isSurfaceMinimized -> 0f
-            isShortsDualSlotActive && _activeShortsSlot.value == ShortsPlaybackSlot.SLOT_B -> 1f
-            else -> 0f
-        }
-
-        playerWebView?.let { wv ->
-            if (wv.layerType != View.LAYER_TYPE_NONE) wv.setLayerType(View.LAYER_TYPE_NONE, null)
-            if (wv.visibility != View.VISIBLE) wv.visibility = View.VISIBLE
-            if (wv.alpha != slotAAlpha) wv.alpha = slotAAlpha
-        }
-        persistentHolderFrame?.let { frame ->
-            if (frame.layerType != View.LAYER_TYPE_NONE) frame.setLayerType(View.LAYER_TYPE_NONE, null)
-            if (frame.visibility != View.VISIBLE) frame.visibility = View.VISIBLE
-            if (frame.alpha != slotAAlpha) frame.alpha = slotAAlpha
-        }
-        shortsSlotBWebView?.let { wv ->
-            if (wv.layerType != View.LAYER_TYPE_NONE) wv.setLayerType(View.LAYER_TYPE_NONE, null)
-            if (wv.visibility != View.VISIBLE) wv.visibility = View.VISIBLE
-            if (wv.alpha != slotBAlpha) wv.alpha = slotBAlpha
-        }
-        shortsSlotBHolderFrame?.let { frame ->
-            if (frame.layerType != View.LAYER_TYPE_NONE) frame.setLayerType(View.LAYER_TYPE_NONE, null)
-            if (frame.visibility != View.VISIBLE) frame.visibility = View.VISIBLE
-            if (frame.alpha != slotBAlpha) frame.alpha = slotBAlpha
-        }
-    }
-
-    private fun buildShortsSlotBIframeHtml(): String {
-        return """
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="utf-8" />
-                <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-                <style>
-                    html, body {
-                        margin: 0 !important;
-                        padding: 0 !important;
-                        width: 100% !important;
-                        height: 100% !important;
-                        background: #000 !important;
-                        overflow: hidden !important;
-                    }
-                    #shorts-slot-b-player, iframe {
-                        position: fixed !important;
-                        inset: 0 !important;
-                        width: 100% !important;
-                        height: 100% !important;
-                        border: 0 !important;
-                        background: #000 !important;
-                    }
-                </style>
-            </head>
-            <body>
-                <div id="shorts-slot-b-player"></div>
-                <script>
-                    window.__shortsSlotPlayer = null;
-                    window.__shortsSlotReady = false;
-                    window.__shortsPreloadMode = true;
-                    window.__shortsActiveReqId = 0;
-                    window.__shortsTargetVid = '';
-                    window.__shortsFirstFrameFired = false;
-                    window.__shortsPreloadDone = false;
-                    window.__shortsWatcherTimer = null;
-                    window.__bravoUserPaused = false;
-                    window.__vidtubeUserPaused = false;
-                    window.__bravoInternalAllowPause = true;
-                    window.__bravoUserMuted = true;
-
-                    function stopShortsWatcher() {
-                        if (window.__shortsWatcherTimer !== null) {
-                            clearInterval(window.__shortsWatcherTimer);
-                            window.__shortsWatcherTimer = null;
-                        }
-                    }
-
-                    function forceMuteElements(muted) {
-                        try {
-                            var v = document.querySelector('video');
-                            if (v) {
-                                v.muted = !!muted;
-                                v.volume = muted ? 0 : 1.0;
-                            }
-                        } catch (_) {}
-                    }
-
-                    function startShortsWatcher(videoId, requestId) {
-                        stopShortsWatcher();
-                        var ticks = 0;
-                        window.__shortsWatcherTimer = setInterval(function() {
-                            ticks++;
-                            if (ticks > 200 || window.__shortsActiveReqId !== requestId) {
-                                stopShortsWatcher();
-                                return;
-                            }
-                            var p = window.__shortsSlotPlayer;
-                            if (!p || typeof p.getPlayerState !== 'function') return;
-                            try {
-                                var st = p.getPlayerState();
-                                var cur = (typeof p.getCurrentTime === 'function') ? (p.getCurrentTime() || 0) : 0;
-                                var d = (typeof p.getVideoData === 'function') ? p.getVideoData() : null;
-                                var loadedVid = (d && d.video_id) ? String(d.video_id) : '';
-                                if (loadedVid && loadedVid !== String(videoId)) return;
-
-                                if (window.__shortsPreloadMode) {
-                                    if (typeof p.mute === 'function') p.mute();
-                                    forceMuteElements(true);
-                                    if (st === 1 && (cur > 0.02 || ticks >= 5)) {
-                                        window.__shortsPreloadDone = true;
-                                        window.__bravoInternalAllowPause = true;
-                                        if (typeof p.seekTo === 'function') p.seekTo(0, true);
-                                        if (typeof p.pauseVideo === 'function') p.pauseVideo();
-                                        stopShortsWatcher();
-                                        if (window.ShortsSlotBBridge) {
-                                            window.ShortsSlotBBridge.onSlotBPreloaded(String(videoId), requestId);
-                                        }
-                                    }
-                                } else {
-                                    if (st === 1 && (cur > 0.02 || ticks >= 6)) {
-                                        if (!window.__shortsFirstFrameFired) {
-                                            window.__shortsFirstFrameFired = true;
-                                            stopShortsWatcher();
-                                            if (window.ShortsSlotBBridge) {
-                                                window.ShortsSlotBBridge.onSlotBFirstFrame(String(videoId), requestId);
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (_) {}
-                        }, 60);
-                    }
-
-                    window.shortsSlotLoad = function(videoId, requestId, preloadMode) {
-                        window.__shortsTargetVid = String(videoId || '');
-                        window.__shortsActiveReqId = Number(requestId || 0);
-                        window.__shortsPreloadMode = !!preloadMode;
-                        window.__shortsFirstFrameFired = false;
-                        window.__shortsPreloadDone = false;
-                        window.__bravoUserPaused = false;
-                        window.__vidtubeUserPaused = false;
-                        window.__bravoInternalAllowPause = !!preloadMode;
-                        window.__bravoUserMuted = !!preloadMode;
-
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        try {
-                            if (preloadMode) {
-                                if (typeof p.mute === 'function') p.mute();
-                                forceMuteElements(true);
-                            } else {
-                                if (typeof p.unMute === 'function') p.unMute();
-                                if (typeof p.setVolume === 'function') p.setVolume(100);
-                                forceMuteElements(false);
-                            }
-                            if (typeof p.setPlaybackRate === 'function') p.setPlaybackRate(1.0);
-                            p.loadVideoById({
-                                videoId: window.__shortsTargetVid,
-                                startSeconds: 0,
-                                suggestedQuality: 'medium'
-                            });
-                            startShortsWatcher(window.__shortsTargetVid, window.__shortsActiveReqId);
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotPromoteToForeground = function(requestId) {
-                        window.__shortsPreloadMode = false;
-                        window.__bravoInternalAllowPause = false;
-                        window.__bravoUserPaused = false;
-                        window.__vidtubeUserPaused = false;
-                        window.__bravoUserMuted = false;
-                        if (requestId) window.__shortsActiveReqId = Number(requestId);
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        try {
-                            if (typeof p.unMute === 'function') p.unMute();
-                            if (typeof p.setVolume === 'function') p.setVolume(100);
-                            if (typeof p.setPlaybackRate === 'function') p.setPlaybackRate(1.0);
-                            forceMuteElements(false);
-                            if (typeof p.playVideo === 'function') p.playVideo();
-                            if (!window.__shortsPreloadDone && !window.__shortsFirstFrameFired) {
-                                startShortsWatcher(window.__shortsTargetVid, window.__shortsActiveReqId);
-                            }
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotSilenceAndPause = function() {
-                        stopShortsWatcher();
-                        window.__shortsPreloadMode = true;
-                        window.__bravoInternalAllowPause = true;
-                        window.__bravoUserPaused = true;
-                        window.__vidtubeUserPaused = true;
-                        window.__bravoUserMuted = true;
-                        var p = window.__shortsSlotPlayer;
-                        if (p && window.__shortsSlotReady) {
-                            try {
-                                if (typeof p.mute === 'function') p.mute();
-                                if (typeof p.pauseVideo === 'function') p.pauseVideo();
-                            } catch (_) {}
-                        }
-                        forceMuteElements(true);
-                        try {
-                            var v = document.querySelector('video');
-                            if (v) v.pause();
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotTogglePlayPause = function(shouldPlay) {
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        try {
-                            if (shouldPlay) {
-                                window.__shortsPreloadMode = false;
-                                window.__bravoInternalAllowPause = false;
-                                window.__bravoUserPaused = false;
-                                window.__vidtubeUserPaused = false;
-                                window.__bravoUserMuted = false;
-                                if (typeof p.unMute === 'function') p.unMute();
-                                if (typeof p.setVolume === 'function') p.setVolume(100);
-                                forceMuteElements(false);
-                                if (typeof p.playVideo === 'function') p.playVideo();
-                            } else {
-                                window.__bravoInternalAllowPause = true;
-                                window.__bravoUserPaused = true;
-                                window.__vidtubeUserPaused = true;
-                                if (typeof p.pauseVideo === 'function') p.pauseVideo();
-                            }
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotReplayFromStart = function(targetRate) {
-                        if (window.__shortsPreloadMode) return;
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        var rate = Number(targetRate || 1.0);
-                        try {
-                            window.__shortsPreloadMode = false;
-                            window.__bravoInternalAllowPause = false;
-                            window.__bravoUserPaused = false;
-                            window.__vidtubeUserPaused = false;
-                            window.__bravoUserMuted = false;
-                            if (typeof p.unMute === 'function') p.unMute();
-                            if (typeof p.setVolume === 'function') p.setVolume(100);
-                            if (typeof p.setPlaybackRate === 'function') p.setPlaybackRate(rate);
-                            forceMuteElements(false);
-                            var v = document.querySelector('video');
-                            if (v) v.playbackRate = rate;
-                            if (typeof p.seekTo === 'function') p.seekTo(0, true);
-                            if (typeof p.playVideo === 'function') p.playVideo();
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotSetRate = function(rate) {
-                        if (window.__shortsPreloadMode) return;
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        var r = Number(rate || 1.0);
-                        try {
-                            if (typeof p.setPlaybackRate === 'function') p.setPlaybackRate(r);
-                            var v = document.querySelector('video');
-                            if (v) v.playbackRate = r;
-                        } catch (_) {}
-                    };
-
-                    window.shortsSlotPollProgress = function(requestId) {
-                        if (window.__shortsPreloadMode || window.__shortsActiveReqId !== Number(requestId)) return;
-                        var p = window.__shortsSlotPlayer;
-                        if (!p || !window.__shortsSlotReady) return;
-                        try {
-                            var cur = (typeof p.getCurrentTime === 'function') ? (p.getCurrentTime() || 0) : 0;
-                            var dur = (typeof p.getDuration === 'function') ? (p.getDuration() || 0) : 0;
-                            var st = (typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
-                            var playing = (st === 1) && !window.__bravoUserPaused && !window.__vidtubeUserPaused;
-                            if (window.ShortsSlotBBridge) {
-                                window.ShortsSlotBBridge.onSlotBProgress(cur, dur, playing, Number(requestId));
-                            }
-                        } catch (_) {}
-                    };
-
-                    function onYouTubeIframeAPIReady() {
-                        window.__shortsSlotPlayer = new YT.Player('shorts-slot-b-player', {
-                            host: 'https://www.youtube-nocookie.com',
-                            width: '100%',
-                            height: '100%',
-                            playerVars: {
-                                autoplay: 1,
-                                mute: 1,
-                                playsinline: 1,
-                                controls: 0,
-                                disablekb: 1,
-                                enablejsapi: 1,
-                                fs: 0,
-                                iv_load_policy: 3,
-                                modestbranding: 1,
-                                rel: 0,
-                                origin: 'https://www.youtube.com'
-                            },
-                            events: {
-                                onReady: function(ev) {
-                                    window.__shortsSlotReady = true;
-                                    try { ev.target.mute(); } catch (_) {}
-                                    if (window.ShortsSlotBBridge) {
-                                        window.ShortsSlotBBridge.onSlotBReady();
-                                    }
-                                },
-                                onStateChange: function(ev) {
-                                    var st = ev.data;
-                                    if (window.__shortsPreloadMode) {
-                                        try { ev.target.mute(); } catch (_) {}
-                                        forceMuteElements(true);
-                                        if (st === 1 && window.__shortsPreloadDone) {
-                                            try { ev.target.pauseVideo(); } catch (_) {}
-                                        }
-                                    }
-                                    if (window.ShortsSlotBBridge) {
-                                        window.ShortsSlotBBridge.onSlotBStateChanged(
-                                            st,
-                                            String(window.__shortsTargetVid || ''),
-                                            Number(window.__shortsActiveReqId || 0)
-                                        );
-                                    }
-                                },
-                                onError: function(ev) {
-                                    stopShortsWatcher();
-                                    if (window.ShortsSlotBBridge) {
-                                        window.ShortsSlotBBridge.onSlotBEmbedError(
-                                            String(window.__shortsTargetVid || ''),
-                                            Number(window.__shortsActiveReqId || 0),
-                                            Number(ev.data || 0)
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                    }
-                </script>
-                <script src="https://www.youtube.com/iframe_api" async></script>
-            </body>
-            </html>
-        """.trimIndent()
-    }
 }
 
 /**
@@ -10195,7 +8627,6 @@ fun BravoNativeYouTubePlayer(
     modifier: Modifier = Modifier,
     isCompactMiniMode: Boolean = false,
     isFullyMinimized: Boolean = false,
-    isShortsMode: Boolean = false,
     onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
     onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
     onCompactMiniPlayerTap: (() -> Unit)? = null,
@@ -10204,7 +8635,6 @@ fun BravoNativeYouTubePlayer(
 ) {
     val context = LocalContext.current
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
-    val activeShortsSlot by NativeYouTubePlayerEngine.activeShortsSlot.collectAsStateWithLifecycle()
 
     if (playerState.activeTabId != tabId || (playerState.stream == null && !playerState.isExtracting)) {
         return
@@ -10214,8 +8644,6 @@ fun BravoNativeYouTubePlayer(
 
     LaunchedEffect(
         isFullyMinimized,
-        isShortsMode,
-        activeShortsSlot,
         playerState.videoId,
         playerState.isAudioOnlyMode,
         playerState.isPlaying
@@ -10314,7 +8742,7 @@ fun BravoNativeYouTubePlayer(
     }
 
     // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
-    BackHandler(enabled = !isShortsMode && (playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE)) {
+    BackHandler(enabled = playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE) {
         markControlInteraction()
         if (activeInTreeMenu != InTreePlayerMenu.NONE) {
             activeInTreeMenu = InTreePlayerMenu.NONE
@@ -10687,9 +9115,7 @@ fun BravoNativeYouTubePlayer(
         contentAlignment = Alignment.Center,
         modifier = containerModifier
     ) {
-        val slotAIsForeground = !isShortsMode || activeShortsSlot == ShortsPlaybackSlot.SLOT_A
-
-        // 1. Single never-detached AndroidView hosting BackgroundAwareWebView (Slot A) with native LAYER_TYPE_NONE compositing
+        // 1. Single never-detached AndroidView hosting BackgroundAwareWebView with native LAYER_TYPE_NONE compositing
         AndroidView(
             factory = {
                 (persistentHolder.parent as? ViewGroup)?.removeView(persistentHolder)
@@ -10700,10 +9126,10 @@ fun BravoNativeYouTubePlayer(
             update = { holder ->
                 // Keep persistentHolder mounted in-place without detaching or removing children,
                 // verifying WebView attachment, MATCH_PARENT bounds, and LAYER_TYPE_NONE.
-                // webView.alpha = 0f is strictly scoped to minimized mini-player OR inactive Shorts preload slot.
+                // webView.alpha = 0f is strictly scoped to minimized mini-player.
                 NativeYouTubePlayerEngine.ensureWebViewAttachedToHolder(holder)
                 NativeYouTubePlayerEngine.setMinimizedSurfaceAlpha(isFullyMinimized)
-                val targetSlotAAlpha = if (!isFullyMinimized && !playerState.isAudioOnlyMode && slotAIsForeground) 1f else 0f
+                val targetSlotAAlpha = if (!isFullyMinimized && !playerState.isAudioOnlyMode) 1f else 0f
                 if (!isFullyMinimized && !playerState.isAudioOnlyMode) {
                     if (holder.layerType != View.LAYER_TYPE_NONE) {
                         holder.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -10723,7 +9149,7 @@ fun BravoNativeYouTubePlayer(
             modifier = Modifier
                 .fillMaxSize()
                 .align(Alignment.Center)
-                .zIndex(if (isShortsMode && slotAIsForeground) 0.2f else 0f)
+                .zIndex(0f)
                 .graphicsLayer {
                     val zoomScale = animatedZoomScaleState.value.coerceAtLeast(1f)
                     val maxTx = ((size.width * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
@@ -10735,44 +9161,8 @@ fun BravoNativeYouTubePlayer(
                 }
         )
 
-        // 1b. Scoped Secondary Shorts Preload WebView (Slot B) — mounted STRICTLY while Shorts is open,
-        //     and immediately destroyed via exitShortsDualSlotSession() on Shorts exit.
-        if (isShortsMode) {
-            val slotBIsForeground = activeShortsSlot == ShortsPlaybackSlot.SLOT_B
-            val slotBHolder = remember(context, isShortsMode) {
-                NativeYouTubePlayerEngine.getOrCreateShortsSlotBHolder(context)
-            }
-            AndroidView(
-                factory = {
-                    (slotBHolder.parent as? ViewGroup)?.removeView(slotBHolder)
-                    slotBHolder
-                },
-                update = { holder ->
-                    val targetSlotBAlpha = if (!isFullyMinimized && slotBIsForeground) 1f else 0f
-                    if (holder.layerType != View.LAYER_TYPE_NONE) {
-                        holder.setLayerType(View.LAYER_TYPE_NONE, null)
-                    }
-                    if (holder.visibility != View.VISIBLE) holder.visibility = View.VISIBLE
-                    if (holder.alpha != targetSlotBAlpha) holder.alpha = targetSlotBAlpha
-                    for (i in 0 until holder.childCount) {
-                        val child = holder.getChildAt(i)
-                        if (child.layerType != View.LAYER_TYPE_NONE) {
-                            child.setLayerType(View.LAYER_TYPE_NONE, null)
-                        }
-                        if (child.visibility != View.VISIBLE) child.visibility = View.VISIBLE
-                        if (child.alpha != targetSlotBAlpha) child.alpha = targetSlotBAlpha
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .align(Alignment.Center)
-                    .zIndex(if (slotBIsForeground) 0.2f else 0f)
-            )
-        }
-
         // Shared controls visibility & smooth cross-fade alpha (auto-hides in Audio-Only mode too)
-        val shouldShowFullControls = !isShortsMode &&
-            !isCompactMiniMode &&
+        val shouldShowFullControls = !isCompactMiniMode &&
             !isFullyMinimized &&
             (controlsVisible || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
             (playerState.isVideoReadyForDisplay || playerState.isPlaying)
@@ -10865,7 +9255,6 @@ fun BravoNativeYouTubePlayer(
 
         // Keep fullscreen pinch-to-zoom & pan eligibility synced without touching existing 1-finger gesture state
         pinchCanActivateRef.value = playerState.isFullscreen &&
-            !isShortsMode &&
             !isCompactMiniMode &&
             !isFullyMinimized &&
             !isInPipMode &&
@@ -11180,7 +9569,7 @@ fun BravoNativeYouTubePlayer(
         }
 
         // 3. Transparent Tap-Anywhere, Brightness/Volume Swipe, Hold-for-2x & Portrait Minimize Gesture Catcher
-        if (!isFullyMinimized && !isShortsMode) {
+        if (!isFullyMinimized) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -11762,8 +10151,7 @@ fun BravoNativeYouTubePlayer(
         // 5. In-Tree Compose Box Overlay Panel for Video Quality, Subtitles & Playback Speed
         //    (Zero separate Android PopupWindow/Dialog — status bar NEVER pops out and video alignment NEVER shifts!)
         AnimatedVisibility(
-            visible = !isShortsMode &&
-                !isCompactMiniMode &&
+            visible = !isCompactMiniMode &&
                 activeInTreeMenu != InTreePlayerMenu.NONE &&
                 (playerState.isVideoReadyForDisplay || playerState.stream != null),
             enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
@@ -12561,18 +10949,15 @@ fun BravoNativeYouTubePlayer(
         //    Isolated in a leaf composable so 500ms progress polling never recomposes the root player,
         //    and hard-guarded to force-dismiss whenever `isVideoReadyForDisplay`, `isPlaying`, or
         //    `currentTimeSeconds > 0.3f` (`positionMs > 300L`).
-        //    Skipped in Shorts mode where VidTubeShortsOverlay renders the 0ms-snap full-screen Coil thumbnail curtain.
-        if (!isShortsMode) {
-            BravoVideoLoadingCurtainOverlay(
-                playerState = playerState,
-                isCompactMiniMode = isCompactMiniMode,
-                coolEcoMode = coolEcoMode,
-                tabId = tabId,
-                playerPillActiveEmerald = playerPillActiveEmerald,
-                playerPanelChipUnselected = playerPanelChipUnselected,
-                onSwitchToWebPlayer = onSwitchToWebPlayer
-            )
-        }
+        BravoVideoLoadingCurtainOverlay(
+            playerState = playerState,
+            isCompactMiniMode = isCompactMiniMode,
+            coolEcoMode = coolEcoMode,
+            tabId = tabId,
+            playerPillActiveEmerald = playerPillActiveEmerald,
+            playerPanelChipUnselected = playerPanelChipUnselected,
+            onSwitchToWebPlayer = onSwitchToWebPlayer
+        )
 
         // Centered Dark Frosted Brightness / Volume Gesture HUD Pill (visible while dragging + 600ms after release)
         AnimatedVisibility(
@@ -12692,8 +11077,7 @@ fun BravoNativeYouTubePlayer(
                 playerState.isFullscreen &&
                 !isCompactMiniMode &&
                 !isFullyMinimized &&
-                !isInPipMode &&
-                !isShortsMode,
+                !isInPipMode,
             enter = fadeIn(tween(110)) + scaleIn(tween(110), initialScale = 0.92f),
             exit = fadeOut(tween(220)) + scaleOut(tween(220), targetScale = 0.94f),
             modifier = Modifier

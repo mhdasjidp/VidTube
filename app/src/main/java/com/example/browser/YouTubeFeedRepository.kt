@@ -358,7 +358,7 @@ object YouTubeFeedRepository {
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = VidTubeNetworkShared.baseHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -1619,19 +1619,7 @@ object YouTubeFeedRepository {
     }
 
     fun formatCompactLikeCount(count: Long): String {
-        if (count <= 0L) return "Like"
-        return when {
-            count >= 1_000_000_000L -> String.format(Locale.US, "%.1fB", count / 1_000_000_000.0).removeSuffix(".0B") + if (String.format(Locale.US, "%.1fB", count / 1_000_000_000.0).endsWith(".0B")) "B" else ""
-            count >= 1_000_000L -> {
-                val formatted = String.format(Locale.US, "%.1f", count / 1_000_000.0).removeSuffix(".0")
-                "${formatted}M"
-            }
-            count >= 1_000L -> {
-                val formatted = String.format(Locale.US, "%.1f", count / 1_000.0).removeSuffix(".0")
-                "${formatted}K"
-            }
-            else -> count.toString()
-        }
+        return VidTubeNetworkShared.formatCompactCount(count, zeroFallback = "Like")
     }
 
     private fun parseCompactCountLong(raw: String): Long {

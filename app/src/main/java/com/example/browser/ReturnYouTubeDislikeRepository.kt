@@ -2,7 +2,6 @@ package com.example.browser
 
 import java.io.IOException
 import java.net.URLEncoder
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -41,7 +40,7 @@ object ReturnYouTubeDislikeRepository {
     private val cache = ConcurrentHashMap<String, CacheEntry>()
 
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        VidTubeNetworkShared.baseHttpClient.newBuilder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
             .callTimeout(7, TimeUnit.SECONDS)
@@ -126,24 +125,7 @@ object ReturnYouTubeDislikeRepository {
 
     internal fun formatCompactDislikeCount(count: Long): String {
         if (count < 0L) return ""
-        return when {
-            count >= 999_950_000L -> {
-                val formatted = String.format(Locale.US, "%.1f", count / 1_000_000_000.0)
-                    .removeSuffix(".0")
-                "${formatted}B"
-            }
-            count >= 999_950L -> {
-                val formatted = String.format(Locale.US, "%.1f", count / 1_000_000.0)
-                    .removeSuffix(".0")
-                "${formatted}M"
-            }
-            count >= 1_000L -> {
-                val formatted = String.format(Locale.US, "%.1f", count / 1_000.0)
-                    .removeSuffix(".0")
-                "${formatted}K"
-            }
-            else -> count.toString()
-        }
+        return VidTubeNetworkShared.formatCompactCount(count, zeroFallback = "0")
     }
 
     private fun putCache(videoId: String, formatted: String?, ttlMs: Long) {

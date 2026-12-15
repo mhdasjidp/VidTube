@@ -132,8 +132,6 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -147,6 +145,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -160,6 +159,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -223,6 +223,7 @@ import com.example.browser.VideoLikeStatus
 import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeAuthManager
 import com.example.browser.YouTubeAuthState
+import com.example.browser.resolveThumbnailUrl
 import com.example.browser.YouTubeChannelRepository
 import com.example.browser.YouTubeCommentItem
 import com.example.browser.YouTubeFeedRepository
@@ -247,19 +248,13 @@ import com.example.ui.components.VidTubeTopBarAccountButton
 import com.example.ui.components.VideoCommentsUiState
 import com.example.ui.components.WatchLaterSegmentedHeader
 import com.example.ui.components.WatchLaterSubTab
-import com.example.ui.theme.GlassBorderSubtle
-import com.example.ui.theme.GlassPillBg
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import com.example.ui.theme.ObsidianDeep
-import com.example.ui.theme.ObsidianSurface
-import com.example.ui.theme.ObsidianSurfaceElevated
-import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PlusJakartaSansFontFamily
 import com.example.ui.theme.ShieldEmerald
-import com.example.ui.theme.TextMuted
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.VidTubeBrandRed
+import com.example.ui.theme.VidTubeFrostedOverlay
+import com.example.ui.theme.VidTubeFrostedPill
 import com.example.ui.theme.WarningAmber
 import com.example.update.AppUpdateInfo
 import com.example.update.UpdateChecker
@@ -337,6 +332,7 @@ fun VideosHubScreen(
     }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode)
     val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
     val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
+    val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
     val watchedProgressMap by WatchProgressStore.progressFractions.collectAsStateWithLifecycle()
     val localPlaylists by LocalPlaylistStore.playlists.collectAsStateWithLifecycle()
     val updateUiState by UpdateChecker.state.collectAsStateWithLifecycle()
@@ -353,6 +349,7 @@ fun VideosHubScreen(
     var watchLaterSubTab by remember { mutableStateOf(WatchLaterSubTab.WATCH_LATER) }
     var selectedLocalPlaylistId by remember { mutableStateOf<String?>(null) }
     var saveToPlaylistTarget by remember { mutableStateOf<Pair<VideoFeedItem, Boolean>?>(null) }
+    var activeVideoCardOptions by remember { mutableStateOf<VideoCardOptionsRequest?>(null) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
 
@@ -508,12 +505,6 @@ fun VideosHubScreen(
             miniDismissFraction.snapTo(0f)
             playerExpandFraction.snapTo(1f)
             afterClose?.invoke()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            NativeYouTubePlayerEngine.exitShortsDualSlotSession()
         }
     }
 
@@ -1897,9 +1888,12 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
+            activeVideoCardOptions != null -> {
+                activeVideoCardOptions = null
+            }
             updateUiState.isPopupVisible -> {
                 UpdateChecker.closeUpdatePopup()
             }
@@ -2036,6 +2030,9 @@ fun VideosHubScreen(
         resetHeaderToVisible()
     }
 
+    CompositionLocalProvider(
+        LocalOpenVideoCardOptions provides { request -> activeVideoCardOptions = request }
+    ) {
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -2267,7 +2264,8 @@ fun VideosHubScreen(
                                                         },
                                                         isGridCard = true,
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                        hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
                                                 }
 
@@ -2392,7 +2390,8 @@ fun VideosHubScreen(
                                                             )
                                                         },
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                        hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
                                                 }
 
@@ -2736,6 +2735,7 @@ fun VideosHubScreen(
                     },
                     isBlockedByUpperOverlay = isPlayerFullscreen ||
                         authState.isSignInWebViewVisible ||
+                        activeVideoCardOptions != null ||
                         updateUiState.isPopupVisible ||
                         saveToPlaylistTarget != null ||
                         authState.isAccountCardVisible ||
@@ -2911,9 +2911,7 @@ fun VideosHubScreen(
                 },
                 onOpenChannel = { target ->
                     openChannelPage(target)
-                },
-                isShortsOverlayMode = false,
-                shortsOverlayContent = {}
+                }
             )
         }
 
@@ -2963,6 +2961,34 @@ fun VideosHubScreen(
                         }
                     },
                     onDismiss = { saveToPlaylistTarget = null }
+                )
+            }
+        }
+
+        // 4a-bis. In-Tree Dark Frosted Video Card Options Overlay (replaces PopupWindow DropdownMenu)
+        AnimatedVisibility(
+            visible = !isPipFullBleed && activeVideoCardOptions != null,
+            enter = fadeIn(tween(160, easing = FastOutSlowInEasing)) +
+                scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = spring(
+                        dampingRatio = 0.86f,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+            exit = fadeOut(tween(130)) +
+                scaleOut(
+                    targetScale = 0.96f,
+                    animationSpec = tween(130)
+                ),
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(55f)
+        ) {
+            activeVideoCardOptions?.let { optionsRequest ->
+                VideoCardOptionsOverlay(
+                    request = optionsRequest,
+                    onDismiss = { activeVideoCardOptions = null }
                 )
             }
         }
@@ -3151,7 +3177,7 @@ fun VideosHubScreen(
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFE60000),
+                                    containerColor = VidTubeBrandRed,
                                     contentColor = Color.White
                                 ),
                                 modifier = Modifier.testTag("vidtube_update_banner_install_button")
@@ -3225,7 +3251,7 @@ fun VideosHubScreen(
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFE60000),
+                                    containerColor = VidTubeBrandRed,
                                     contentColor = Color.White
                                 ),
                                 modifier = Modifier.testTag("vidtube_update_banner_retry_button")
@@ -3292,6 +3318,7 @@ fun VideosHubScreen(
                 }
             )
         }
+    }
     }
 }
 
@@ -3801,17 +3828,39 @@ fun VidMateVideoCard(
     onPlayNext: (() -> Unit)? = null,
     onSaveToPlaylist: (() -> Unit)? = null,
     onChannelClick: (() -> Unit)? = null,
-    watchedProgress: Float = 0f
+    watchedProgress: Float = 0f,
+    hdThumbnailsEnabled: Boolean = false
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
-    var showMoreMenu by remember { mutableStateOf(false) }
-    val thumbnailRequest = remember(item.thumbnailUrl) {
+    val openVideoCardOptions = LocalOpenVideoCardOptions.current
+    var hdFallbackToStandard by remember(item.videoId, hdThumbnailsEnabled) {
+        mutableStateOf(false)
+    }
+    val useHdThumbnail = hdThumbnailsEnabled && !hdFallbackToStandard
+    val resolvedThumbnailUrl = remember(item.videoId, item.thumbnailUrl, useHdThumbnail, hdFallbackToStandard) {
+        if (hdFallbackToStandard && item.videoId.isNotBlank()) {
+            "https://i.ytimg.com/vi/${item.videoId.trim()}/hqdefault.jpg"
+        } else {
+            resolveThumbnailUrl(
+                videoId = item.videoId,
+                rawUrl = item.thumbnailUrl,
+                hdEnabled = useHdThumbnail
+            )
+        }
+    }
+    val thumbnailRequest = remember(resolvedThumbnailUrl, useHdThumbnail) {
         ImageRequest.Builder(context)
-            .data(item.thumbnailUrl)
-            .size(480, 270)
-            .precision(Precision.INEXACT)
-            .crossfade(false)
+            .data(resolvedThumbnailUrl)
+            .apply {
+                if (useHdThumbnail) {
+                    crossfade(true)
+                } else {
+                    size(480, 270)
+                    precision(Precision.INEXACT)
+                    crossfade(false)
+                }
+            }
             .build()
     }
 
@@ -3839,6 +3888,19 @@ fun VidMateVideoCard(
                 model = thumbnailRequest,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
+                onError = {
+                    if (hdThumbnailsEnabled && !hdFallbackToStandard) {
+                        hdFallbackToStandard = true
+                    }
+                },
+                onSuccess = { success ->
+                    if (hdThumbnailsEnabled && !hdFallbackToStandard) {
+                        val drawable = success.result.drawable
+                        if (drawable.intrinsicWidth in 1..120 && drawable.intrinsicHeight in 1..90) {
+                            hdFallbackToStandard = true
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -3893,7 +3955,7 @@ fun VidMateVideoCard(
             if (badgeLabel.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = if (isLiveCard) Color(0xFFE60000) else Color(0xCC000000),
+                    color = if (isLiveCard) VidTubeBrandRed else Color(0xCC000000),
                     border = if (isLiveCard) {
                         BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
                     } else {
@@ -3953,7 +4015,7 @@ fun VidMateVideoCard(
                         modifier = Modifier
                             .fillMaxWidth(watchedProgress.coerceIn(0f, 1f))
                             .fillMaxHeight()
-                            .background(Color(0xFFE60000))
+                            .background(VidTubeBrandRed)
                     )
                 }
             }
@@ -4035,133 +4097,251 @@ fun VidMateVideoCard(
                 )
             }
 
-            // More (⋮) Menu Button
-            Box {
-                IconButton(
-                    onClick = { showMoreMenu = true },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("video_more_menu_${item.videoId}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "More video options",
-                        tint = colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = showMoreMenu,
-                    onDismissRequest = { showMoreMenu = false },
-                    modifier = Modifier
-                        .background(colorScheme.surfaceContainer)
-                        .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(12.dp))
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Play Video (Ad-Free)", color = colorScheme.onSurface) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = colorScheme.primary)
-                        },
-                        onClick = {
-                            showMoreMenu = false
-                            onPlayVideo()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Play Audio in Background", color = colorScheme.onSurface) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Headphones, contentDescription = null, tint = colorScheme.secondary)
-                        },
-                        onClick = {
-                            showMoreMenu = false
-                            onPlayAudioBackground()
-                        }
-                    )
-                    if (onPlayNext != null) {
-                        DropdownMenuItem(
-                            text = { Text("Play Next", color = colorScheme.onSurface) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.PlaylistPlay,
-                                    contentDescription = null,
-                                    tint = Color(0xFFE60000)
-                                )
-                            },
-                            onClick = {
-                                showMoreMenu = false
-                                onPlayNext()
-                            },
-                            modifier = Modifier.testTag("video_play_next_menu_item_${item.videoId}")
+            // More (⋮) Menu Button -> opens in-tree dark frosted options overlay (no PopupWindow DropdownMenu)
+            IconButton(
+                onClick = {
+                    openVideoCardOptions?.invoke(
+                        VideoCardOptionsRequest(
+                            item = item,
+                            onPlayVideo = onPlayVideo,
+                            onPlayAudioBackground = onPlayAudioBackground,
+                            onPlayNext = onPlayNext,
+                            onSaveToPlaylist = onSaveToPlaylist,
+                            onChannelClick = onChannelClick,
+                            onCopyLink = onCopyLink,
+                            onShareVideo = onShareVideo
                         )
-                    }
-                    if (onSaveToPlaylist != null) {
-                        DropdownMenuItem(
-                            text = { Text("Save to Playlist", color = colorScheme.onSurface) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.PlaylistAdd,
-                                    contentDescription = null,
-                                    tint = colorScheme.primary
-                                )
-                            },
-                            onClick = {
-                                showMoreMenu = false
-                                onSaveToPlaylist()
-                            },
-                            modifier = Modifier.testTag("video_save_to_playlist_menu_item_${item.videoId}")
-                        )
-                    }
-                    if (onChannelClick != null) {
-                        DropdownMenuItem(
-                            text = { Text("Go to Channel", color = colorScheme.onSurface) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Person,
-                                    contentDescription = null,
-                                    tint = colorScheme.onSurfaceVariant
-                                )
-                            },
-                            onClick = {
-                                showMoreMenu = false
-                                onChannelClick()
-                            },
-                            modifier = Modifier.testTag("video_go_to_channel_menu_item_${item.videoId}")
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("Open in Browser Tab", color = colorScheme.onSurface) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, tint = colorScheme.onSurfaceVariant)
-                        },
-                        onClick = {
-                            showMoreMenu = false
-                            onOpenInBrowserTab()
-                        }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Copy YouTube Link", color = colorScheme.onSurface) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = colorScheme.onSurfaceVariant)
-                        },
-                        onClick = {
-                            showMoreMenu = false
-                            onCopyLink()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Share Video", color = colorScheme.onSurface) },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Share, contentDescription = null, tint = colorScheme.onSurfaceVariant)
-                        },
-                        onClick = {
-                            showMoreMenu = false
-                            onShareVideo()
-                        }
-                    )
-                }
+                },
+                modifier = Modifier
+                    .size(36.dp)
+                    .testTag("video_more_menu_${item.videoId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "More video options",
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
+    }
+}
+
+private data class VideoCardOptionsRequest(
+    val item: VideoFeedItem,
+    val onPlayVideo: () -> Unit,
+    val onPlayAudioBackground: () -> Unit,
+    val onPlayNext: (() -> Unit)?,
+    val onSaveToPlaylist: (() -> Unit)?,
+    val onChannelClick: (() -> Unit)?,
+    val onCopyLink: () -> Unit,
+    val onShareVideo: () -> Unit
+)
+
+private val LocalOpenVideoCardOptions =
+    staticCompositionLocalOf<((VideoCardOptionsRequest) -> Unit)?> { null }
+
+@Composable
+private fun VideoCardOptionsOverlay(
+    request: VideoCardOptionsRequest,
+    onDismiss: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val backdropInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.62f))
+            .clickable(
+                interactionSource = backdropInteraction,
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(horizontal = 20.dp, vertical = 24.dp)
+            .testTag("video_card_options_overlay_${request.item.videoId}")
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = VidTubeFrostedOverlay,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            shadowElevation = 18.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 380.dp)
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {}
+                )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, bottom = 8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = request.item.title,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.5.sp
+                            ),
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (request.item.channelName.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = request.item.channelName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.68f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("video_card_options_close_${request.item.videoId}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close options",
+                            tint = Color.White.copy(alpha = 0.78f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                HorizontalDivider(
+                    color = Color.White.copy(alpha = 0.10f),
+                    modifier = Modifier.padding(bottom = 4.dp)
+                )
+
+                VideoCardOptionActionRow(
+                    icon = Icons.Rounded.PlayArrow,
+                    iconTint = colorScheme.primary,
+                    label = "Play Video (Ad-Free)",
+                    onClick = {
+                        onDismiss()
+                        request.onPlayVideo()
+                    }
+                )
+                VideoCardOptionActionRow(
+                    icon = Icons.Rounded.Headphones,
+                    iconTint = colorScheme.secondary,
+                    label = "Play Audio in Background",
+                    onClick = {
+                        onDismiss()
+                        request.onPlayAudioBackground()
+                    }
+                )
+                request.onPlayNext?.let { playNext ->
+                    VideoCardOptionActionRow(
+                        icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                        iconTint = VidTubeBrandRed,
+                        label = "Play Next",
+                        testTag = "video_play_next_menu_item_${request.item.videoId}",
+                        onClick = {
+                            onDismiss()
+                            playNext()
+                        }
+                    )
+                }
+                request.onSaveToPlaylist?.let { saveToPlaylist ->
+                    VideoCardOptionActionRow(
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        iconTint = colorScheme.primary,
+                        label = "Save to Playlist",
+                        testTag = "video_save_to_playlist_menu_item_${request.item.videoId}",
+                        onClick = {
+                            onDismiss()
+                            saveToPlaylist()
+                        }
+                    )
+                }
+                request.onChannelClick?.let { openChannel ->
+                    VideoCardOptionActionRow(
+                        icon = Icons.Rounded.Person,
+                        iconTint = Color.White.copy(alpha = 0.85f),
+                        label = "Go to Channel",
+                        testTag = "video_go_to_channel_menu_item_${request.item.videoId}",
+                        onClick = {
+                            onDismiss()
+                            openChannel()
+                        }
+                    )
+                }
+                VideoCardOptionActionRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    iconTint = Color.White.copy(alpha = 0.85f),
+                    label = "Copy YouTube Link",
+                    onClick = {
+                        onDismiss()
+                        request.onCopyLink()
+                    }
+                )
+                VideoCardOptionActionRow(
+                    icon = Icons.Rounded.Share,
+                    iconTint = Color.White.copy(alpha = 0.85f),
+                    label = "Share Video",
+                    onClick = {
+                        onDismiss()
+                        request.onShareVideo()
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoCardOptionActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconTint: Color,
+    label: String,
+    testTag: String? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+            .padding(horizontal = 18.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(21.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontWeight = FontWeight.Medium,
+                fontSize = 14.5.sp
+            ),
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -4305,9 +4485,7 @@ private fun NativeVideoWatchOverlay(
     onOpenInBrowserTab: (videoId: String) -> Unit,
     onCopyLink: (videoId: String) -> Unit,
     onShareVideo: (VideoFeedItem) -> Unit,
-    onOpenChannel: (ChannelTarget) -> Unit,
-    isShortsOverlayMode: Boolean = false,
-    shortsOverlayContent: (@Composable BoxScope.() -> Unit)? = null
+    onOpenChannel: (ChannelTarget) -> Unit
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -4317,6 +4495,7 @@ private fun NativeVideoWatchOverlay(
     val colorScheme = MaterialTheme.colorScheme
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
     val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
+    val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
     val isPipSupported = remember(context) {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -4334,14 +4513,14 @@ private fun NativeVideoWatchOverlay(
         mutableStateOf(YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId) == null)
     }
 
-    LaunchedEffect(item.videoId, isShortsOverlayMode) {
-        if (item.videoId.isBlank() || isShortsOverlayMode) return@LaunchedEffect
+    LaunchedEffect(item.videoId) {
+        if (item.videoId.isBlank()) return@LaunchedEffect
         val fetchedDislikes = ReturnYouTubeDislikeRepository.fetchFormattedDislikes(item.videoId)
         dislikeCountText = fetchedDislikes
     }
 
-    LaunchedEffect(item.videoId, isShortsOverlayMode) {
-        if (item.videoId.isBlank() || isShortsOverlayMode) return@LaunchedEffect
+    LaunchedEffect(item.videoId) {
+        if (item.videoId.isBlank()) return@LaunchedEffect
         val cachedDesc = YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId)
         if (cachedDesc != null) {
             videoDescription = cachedDesc
@@ -4360,7 +4539,7 @@ private fun NativeVideoWatchOverlay(
 
     val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
     val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
-    val isFullyMinimized = !isInPipMode && !isShortsOverlayMode && !playerState.isFullscreen && expandFraction <= 0.02f
+    val isFullyMinimized = !isInPipMode && !playerState.isFullscreen && expandFraction <= 0.02f
 
     BoxWithConstraints(
         modifier = Modifier
@@ -4916,7 +5095,7 @@ private fun NativeVideoWatchOverlay(
 
         // Layer 0 (Watch Backdrop + Watch Content Below / Beside Player):
         // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
-        if (!isInPipMode && !playerState.isFullscreen && !isShortsOverlayMode && expandFraction > 0.01f) {
+        if (!isInPipMode && !playerState.isFullscreen && expandFraction > 0.01f) {
             val contentAlpha = ((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f)
             val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
 
@@ -5103,7 +5282,8 @@ private fun NativeVideoWatchOverlay(
                                         )
                                     },
                                     thumbnailCornerRadius = 12.dp,
-                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
+                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f,
+                                    hdThumbnailsEnabled = hdThumbnailsEnabled
                                 )
                             }
                         }
@@ -5249,7 +5429,8 @@ private fun NativeVideoWatchOverlay(
                                                     },
                                                     thumbnailCornerRadius = 12.dp,
                                                     isGridCard = true,
-                                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
+                                                    watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f,
+                                                    hdThumbnailsEnabled = hdThumbnailsEnabled
                                                 )
                                             }
                                         }
@@ -5283,7 +5464,8 @@ private fun NativeVideoWatchOverlay(
                                                 )
                                             )
                                         },
-                                        watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f
+                                        watchedProgress = watchedProgressMap[nextVideo.videoId] ?: 0f,
+                                        hdThumbnailsEnabled = hdThumbnailsEnabled
                                     )
                                 }
                             }
@@ -5395,9 +5577,9 @@ private fun NativeVideoWatchOverlay(
             else -> (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
         }
 
-        val isCompactMiniModeForPlayer = isInPipMode || (!isShortsOverlayMode && !playerState.isFullscreen && expandFraction < 0.72f)
+        val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
         val playerBoxModifier = when {
-            isInPipMode || playerState.isFullscreen || isShortsOverlayMode -> {
+            isInPipMode || playerState.isFullscreen -> {
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
@@ -5466,19 +5648,18 @@ private fun NativeVideoWatchOverlay(
                     .align(Alignment.Center),
                 isCompactMiniMode = isCompactMiniModeForPlayer,
                 isFullyMinimized = isFullyMinimized,
-                isShortsMode = isShortsOverlayMode,
                 onPortraitVerticalDragDelta = { deltaPx ->
-                    if (!isInPipMode && !isShortsOverlayMode) {
+                    if (!isInPipMode) {
                         handleVerticalDragDelta(deltaPx)
                     }
                 },
                 onPortraitVerticalDragEnd = { velocityY ->
-                    if (!isInPipMode && !isShortsOverlayMode) {
+                    if (!isInPipMode) {
                         handleVerticalDragEnd(velocityY)
                     }
                 },
                 onCompactMiniPlayerTap = {
-                    if (!isInPipMode && !isShortsOverlayMode) {
+                    if (!isInPipMode) {
                         onExpandFromMiniPlayer()
                     }
                 },
@@ -5494,7 +5675,7 @@ private fun NativeVideoWatchOverlay(
         // Inside the left slot (Modifier.padding(6.dp)), renders ONLY the current video's 16:9 thumbnail (96.dp x 54.dp)
         // clipped with Modifier.clip(RoundedCornerShape(11.dp)) over an obsidian #0B0E14 placeholder.
         // Includes an inset 2.dp playback progress bar strictly inside the bottom edge of the clipped card.
-        if (!isInPipMode && !playerState.isFullscreen && !isShortsOverlayMode && expandFraction < 0.98f) {
+        if (!isInPipMode && !playerState.isFullscreen && expandFraction < 0.98f) {
             val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
             val miniMetadataAlpha = (((miniProgress - 0.16f) / 0.84f) * (1f - dismissProgress)).coerceIn(0f, 1f)
             val currentCardX = lerp(expandedPlayerLeftX, miniBarLeftX, miniProgress)
@@ -5611,7 +5792,7 @@ private fun NativeVideoWatchOverlay(
                                     if (isLiveInMiniPlayer) {
                                         Surface(
                                             shape = RoundedCornerShape(4.dp),
-                                            color = Color(0xFFE60000),
+                                            color = VidTubeBrandRed,
                                             modifier = Modifier.testTag("mini_player_live_badge")
                                         ) {
                                             Row(
@@ -5726,11 +5907,6 @@ private fun NativeVideoWatchOverlay(
                 }
             }
         }
-
-        // Layer 3 (Native VerticalPager Shorts Overlay layered cleanly above Layer 1's single WebView)
-        if (isShortsOverlayMode && !isInPipMode) {
-            shortsOverlayContent?.invoke(this)
-        }
     }
 }
 
@@ -5759,7 +5935,7 @@ private fun MiniPlayerProgressBar(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(playbackProgressFraction)
-                    .background(if (isLive) Color(0xFFE60000) else colorScheme.primary)
+                    .background(if (isLive) VidTubeBrandRed else colorScheme.primary)
             )
         }
     }
@@ -6346,7 +6522,7 @@ private fun VidTubeUpdatePopupOverlay(
     val colorScheme = MaterialTheme.colorScheme
     val backdropInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
-    val crimsonPrimary = Color(0xFFE60000)
+    val crimsonPrimary = VidTubeBrandRed
     val crimsonAccent = Color(0xFFFF0000)
 
     BoxWithConstraints(
@@ -7065,8 +7241,8 @@ private fun WatchUpNextHeaderRow(
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val vidTubeRed = Color(0xFFE60000)
-    val frostedOffBg = Color(0xCC11161F)
+    val vidTubeRed = VidTubeBrandRed
+    val frostedOffBg = VidTubeFrostedPill
     val frostedOffBorder = Color.White.copy(alpha = 0.16f)
     val repeatActive = repeatMode != RepeatMode.OFF
 
@@ -7190,7 +7366,7 @@ private fun QueuedPlayNextCardRow(
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
-    val vidTubeRed = Color(0xFFE60000)
+    val vidTubeRed = VidTubeBrandRed
     val thumbRequest = remember(item.thumbnailUrl) {
         ImageRequest.Builder(context)
             .data(item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" })

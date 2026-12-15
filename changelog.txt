@@ -1,1 +1,1 @@
-- Cleanly removed the Offline Downloads feature, its quality picker overlay, local offline player, and Library Offline sub-tab without modifying the regular video player or bottom navigation.
+- Added an optional HD Thumbnails toggle (default OFF) in Account settings to load crisp 720p (`hq720.jpg`) video thumbnails across feeds, search, channel pages, and Up Next with automatic `hqdefault.jpg` fallback.

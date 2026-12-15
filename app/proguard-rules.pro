@@ -14,10 +14,6 @@
     public *;
     @android.webkit.JavascriptInterface *;
 }
--keep class com.example.ui.components.NativeYouTubePlayerEngine$ShortsSlotBBridge {
-    public *;
-    @android.webkit.JavascriptInterface *;
-}
 -keep class com.example.browser.BackgroundAwareWebView {
     public *;
 }
@@ -30,16 +26,9 @@
 -keep class androidx.webkit.** { *; }
 -keep class org.chromium.support_lib_boundary.** { *; }
 
-# --- Ad Shield & Network Interception ---
--keep class com.example.privacy.** { *; }
-
-# --- Feed, Search, Comments, Descriptions, Channels, RYD, Auth, Playlists & Progress ---
--keep class com.example.browser.** { *; }
-
-# --- Activities, Foreground Services, GitHub Updater & Firebase Messaging ---
+# --- Activities & Foreground Media Playback Service ---
 -keep class com.example.MainActivity { *; }
 -keep class com.example.MediaPlaybackService { *; }
--keep class com.example.update.** { *; }
 
 # --- MediaSessionCompat & Lock-Screen MediaStyle Notification Controls ---
 -keep class android.support.v4.media.** { *; }
@@ -48,7 +37,6 @@
 
 # --- Firebase Cloud Messaging ---
 -keep class com.google.firebase.messaging.** { *; }
--keep class com.google.firebase.iid.** { *; }
 -keepclassmembers class * extends com.google.firebase.messaging.FirebaseMessagingService {
     public void onMessageReceived(...);
     public void onNewToken(...);

@@ -86,9 +86,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
+import com.example.MainActivity
 import com.example.browser.ChannelHeaderInfo
 import com.example.browser.ChannelPageTab
 import com.example.browser.ChannelPlaylistItem
@@ -99,11 +101,12 @@ import com.example.browser.YouTubeChannelRepository
 import com.example.ui.screens.VidMateVideoCard
 import com.example.ui.screens.resolveFeedGridColumns
 import com.example.ui.theme.IceCyan
+import com.example.ui.theme.VidTubeBrandRed
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-private val ChannelAccentRed = Color(0xFFE60000)
+private val ChannelAccentRed = VidTubeBrandRed
 
 /**
  * Full YouTube-Style Native Channel Page rendered smoothly inside VidTube's hub layer
@@ -137,6 +140,7 @@ fun VidTubeChannelPageScreen(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val coroutineScope = rememberCoroutineScope()
+    val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
 
     var selectedTab by remember(target) { mutableStateOf(ChannelPageTab.VIDEOS) }
     var headerInfo by remember(target) {
@@ -606,7 +610,8 @@ fun VidTubeChannelPageScreen(
                                     onCopyLink = { onCopyLink(item.videoId) },
                                     onShareVideo = { onShareVideo(item) },
                                     isGridCard = true,
-                                    watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                    watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                    hdThumbnailsEnabled = hdThumbnailsEnabled
                                 )
                             }
 
@@ -766,7 +771,8 @@ fun VidTubeChannelPageScreen(
                                     },
                                     onCopyLink = { onCopyLink(item.videoId) },
                                     onShareVideo = { onShareVideo(item) },
-                                    watchedProgress = watchedProgressMap[item.videoId] ?: 0f
+                                    watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                    hdThumbnailsEnabled = hdThumbnailsEnabled
                                 )
                             }
 

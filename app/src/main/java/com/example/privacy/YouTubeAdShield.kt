@@ -23,21 +23,6 @@ package com.example.privacy
  */
 object YouTubeAdShield {
 
-    val YOUTUBE_ORIGIN_RULES: Set<String> = setOf("*")
-
-    fun buildEarlyPlayerStripScript(blockAdsAndVideoAds: Boolean): String {
-        if (!blockAdsAndVideoAds) return ""
-        return DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT
-    }
-
-    fun buildShieldScript(
-        blockAdsAndVideoAds: Boolean,
-        blockCookieBanners: Boolean
-    ): String {
-        if (!blockAdsAndVideoAds && !blockCookieBanners) return ""
-        return AD_SHIELD_SCRIPT
-    }
-
     /**
      * Synchronous pre-parse script registered via `WebViewCompat.addDocumentStartJavaScript(webView, script, setOf("*"))`
      * before any `loadUrl` call (with `onPageStarted` fallback only if `DOCUMENT_START_JAVASCRIPT` is unsupported).
@@ -2020,89 +2005,6 @@ object YouTubeAdShield {
 
                 bindPlayerAndVideo();
                 evaluateAdState();
-            } catch (_) {}
-        })();
-    """.trimIndent()
-
-    val AD_SHIELD_SCRIPT: String = """
-        (function() {
-            try {
-                // Ensure pre-parse manifest stripping hooks & MSE-safe instant skipper are active on YouTube
-                ${DOCUMENT_START_YOUTUBE_SANITIZER_SCRIPT}
-
-                // Cosmetic CSS injection: NEVER hide #movie_player or <video>.
-                // Only hide feed/banner ad cards and intrusive Cookie/GDPR consent overlays.
-                var styleId = '__bravo_ad_shield_css';
-                if (!document.getElementById(styleId)) {
-                    var style = document.createElement('style');
-                    style.id = styleId;
-                    style.type = 'text/css';
-                    var adSelectors = [
-                        'ytm-promoted-sparkles-web-renderer',
-                        'ytd-ad-slot-renderer',
-                        'ad-slot-renderer',
-                        '#player-ads',
-                        '.ytp-ad-overlay-container',
-                        '[id*="google_ads"]',
-                        '.adsbygoogle',
-                        'ytd-promoted-sparkles-web-renderer',
-                        'ytd-in-feed-ad-layout-renderer',
-                        'ytd-display-ad-renderer',
-                        'ytd-banner-promo-renderer',
-                        'ytd-companion-slot-renderer',
-                        'ytm-promoted-video-renderer',
-                        'ytm-companion-ad-renderer'
-                    ];
-                    var cookieSelectors = [
-                        '#onetrust-consent-sdk',
-                        '#onetrust-banner-sdk',
-                        '.onetrust-pc-dark-filter',
-                        '#CybotCookiebotDialog',
-                        '#CybotCookiebotDialogBodyUnderlay',
-                        '[id*="onetrust"]',
-                        '[id*="CybotCookiebot"]',
-                        '.cc-window',
-                        '.cc-banner',
-                        '.cc-revoke',
-                        '[class*="cookie-banner"]',
-                        '[class*="cookie-consent"]',
-                        '[class*="cookie-notice"]',
-                        '[id*="cookie-banner"]',
-                        '[id*="cookie-consent"]',
-                        '[id*="cookie-notice"]',
-                        'div[id*="cookie"][class*="banner"]',
-                        'div[id*="cookie"][class*="modal"]',
-                        'div[id*="cookie"][class*="overlay"]',
-                        '[aria-label*="cookie" i][role="dialog"]',
-                        '[aria-label*="cookie" i][role="region"]',
-                        '[aria-label*="cookie" i][class*="banner"]',
-                        '.fc-consent-root',
-                        '.qc-cmp2-container'
-                    ];
-                    style.textContent = adSelectors.concat(cookieSelectors).join(', ') +
-                        ' { display: none !important; visibility: hidden !important; height: 0 !important; min-height: 0 !important; opacity: 0 !important; pointer-events: none !important; } ' +
-                        'html, body { overflow: auto !important; }';
-                    var target = document.head || document.documentElement;
-                    if (target) {
-                        target.appendChild(style);
-                    }
-                }
-
-                // One-shot non-blocking cookie banner & scroll-lock cleanup
-                if (!window.__bravoCookieCleanupDone) {
-                    window.__bravoCookieCleanupDone = true;
-                    try {
-                        var body = document.body;
-                        var html = document.documentElement;
-                        if (body) {
-                            body.classList.remove('modal-open', 'no-scroll', 'overflow-hidden', 'cookie-modal-open');
-                            body.style.setProperty('overflow', 'auto', 'important');
-                        }
-                        if (html) {
-                            html.style.setProperty('overflow', 'auto', 'important');
-                        }
-                    } catch (_) {}
-                }
             } catch (_) {}
         })();
     """.trimIndent()

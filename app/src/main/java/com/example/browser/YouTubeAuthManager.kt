@@ -78,7 +78,7 @@ object YouTubeAuthManager {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = VidTubeNetworkShared.baseHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -312,12 +312,11 @@ object YouTubeAuthManager {
                 is JSONObject -> {
                     node.optJSONObject("activeAccountHeaderRenderer")?.let { header ->
                         if (displayName.isBlank()) {
-                            displayName = extractSimpleOrRunsText(header.optJSONObject("accountName")).trim()
+                            displayName = VidTubeNetworkShared.extractSimpleOrRunsText(header.optJSONObject("accountName"))
                         }
                         if (handle.isBlank()) {
-                            handle = extractSimpleOrRunsText(header.optJSONObject("channelHandle"))
-                                .ifBlank { extractSimpleOrRunsText(header.optJSONObject("email")) }
-                                .trim()
+                            handle = VidTubeNetworkShared.extractSimpleOrRunsText(header.optJSONObject("channelHandle"))
+                                .ifBlank { VidTubeNetworkShared.extractSimpleOrRunsText(header.optJSONObject("email")) }
                         }
                         if (avatarUrl.isBlank()) {
                             val thumbs = header.optJSONObject("accountPhoto")?.optJSONArray("thumbnails")
@@ -329,12 +328,11 @@ object YouTubeAuthManager {
 
                     node.optJSONObject("accountItemRenderer")?.let { item ->
                         if (displayName.isBlank()) {
-                            displayName = extractSimpleOrRunsText(item.optJSONObject("accountName")).trim()
+                            displayName = VidTubeNetworkShared.extractSimpleOrRunsText(item.optJSONObject("accountName"))
                         }
                         if (handle.isBlank()) {
-                            handle = extractSimpleOrRunsText(item.optJSONObject("channelHandle"))
-                                .ifBlank { extractSimpleOrRunsText(item.optJSONObject("accountByline")) }
-                                .trim()
+                            handle = VidTubeNetworkShared.extractSimpleOrRunsText(item.optJSONObject("channelHandle"))
+                                .ifBlank { VidTubeNetworkShared.extractSimpleOrRunsText(item.optJSONObject("accountByline")) }
                         }
                         if (avatarUrl.isBlank()) {
                             val thumbs = item.optJSONObject("accountPhoto")?.optJSONArray("thumbnails")
@@ -367,21 +365,6 @@ object YouTubeAuthManager {
             handle = handle.ifBlank { "YouTube Member" },
             avatarUrl = cleanAvatar
         )
-    }
-
-    private fun extractSimpleOrRunsText(obj: JSONObject?): String {
-        if (obj == null) return ""
-        val simple = obj.optString("simpleText")
-        if (simple.isNotBlank()) return simple
-        val runs = obj.optJSONArray("runs")
-        if (runs != null && runs.length() > 0) {
-            val sb = StringBuilder()
-            for (i in 0 until runs.length()) {
-                sb.append(runs.optJSONObject(i)?.optString("text").orEmpty())
-            }
-            return sb.toString()
-        }
-        return ""
     }
 
     private data class SessionTokens(

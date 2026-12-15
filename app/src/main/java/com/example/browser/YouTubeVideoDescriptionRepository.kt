@@ -50,7 +50,6 @@ object YouTubeVideoDescriptionRepository {
 
     private const val NEXT_ENDPOINT = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
     private const val PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
-    private const val WEB_CLIENT_VERSION = "2.20250214.01.00"
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private const val CACHE_TTL_MS = 15L * 60L * 1000L
@@ -71,7 +70,7 @@ object YouTubeVideoDescriptionRepository {
     private val cache = ConcurrentHashMap<String, CacheEntry>()
 
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        VidTubeNetworkShared.baseHttpClient.newBuilder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.SECONDS)
@@ -125,7 +124,7 @@ object YouTubeVideoDescriptionRepository {
 
     private suspend fun fetchFromNextEndpoint(videoId: String): VideoDescriptionData? {
         val payload = JSONObject().apply {
-            put("context", buildWebContextJson())
+            put("context", YouTubeFeedRepository.buildWebContextJson())
             put("videoId", videoId)
         }
         val root = postJson(NEXT_ENDPOINT, payload) ?: return null
@@ -189,21 +188,21 @@ object YouTubeVideoDescriptionRepository {
                 is JSONObject -> {
                     node.optJSONObject("videoPrimaryInfoRenderer")?.let { primary ->
                         if (publishDateText.isBlank()) {
-                            publishDateText = extractSimpleOrRunsText(primary.optJSONObject("dateText"))
+                            publishDateText = VidTubeNetworkShared.extractSimpleOrRunsText(primary.optJSONObject("dateText"))
                         }
                         if (viewCountText.isBlank()) {
                             val vcRenderer = primary.optJSONObject("viewCount")
                                 ?.optJSONObject("videoViewCountRenderer")
-                            viewCountText = extractSimpleOrRunsText(vcRenderer?.optJSONObject("viewCount"))
+                            viewCountText = VidTubeNetworkShared.extractSimpleOrRunsText(vcRenderer?.optJSONObject("viewCount"))
                         }
                     }
 
                     node.optJSONObject("videoDescriptionHeaderRenderer")?.let { header ->
                         if (publishDateText.isBlank()) {
-                            publishDateText = extractSimpleOrRunsText(header.optJSONObject("publishDate"))
+                            publishDateText = VidTubeNetworkShared.extractSimpleOrRunsText(header.optJSONObject("publishDate"))
                         }
                         if (viewCountText.isBlank()) {
-                            viewCountText = extractSimpleOrRunsText(header.optJSONObject("views"))
+                            viewCountText = VidTubeNetworkShared.extractSimpleOrRunsText(header.optJSONObject("views"))
                         }
                     }
 
@@ -245,7 +244,7 @@ object YouTubeVideoDescriptionRepository {
 
     private suspend fun fetchShortDescriptionFromPlayerEndpoint(videoId: String): String? {
         val payload = JSONObject().apply {
-            put("context", buildWebContextJson())
+            put("context", YouTubeFeedRepository.buildWebContextJson())
             put("videoId", videoId)
         }
         val root = postJson(PLAYER_ENDPOINT, payload) ?: return null
@@ -421,32 +420,6 @@ object YouTubeVideoDescriptionRepository {
             unwrapped
         } else {
             null
-        }
-    }
-
-    private fun extractSimpleOrRunsText(obj: JSONObject?): String {
-        if (obj == null) return ""
-        val simple = obj.optString("simpleText", "").trim()
-        if (simple.isNotEmpty()) return simple
-        val runs = obj.optJSONArray("runs") ?: return ""
-        val sb = StringBuilder()
-        for (i in 0 until runs.length()) {
-            sb.append(runs.optJSONObject(i)?.optString("text", "").orEmpty())
-        }
-        return sb.toString().trim()
-    }
-
-    private fun buildWebContextJson(): JSONObject {
-        return JSONObject().apply {
-            put(
-                "client",
-                JSONObject().apply {
-                    put("clientName", "WEB")
-                    put("clientVersion", WEB_CLIENT_VERSION)
-                    put("hl", "en")
-                    put("gl", "US")
-                }
-            )
         }
     }
 

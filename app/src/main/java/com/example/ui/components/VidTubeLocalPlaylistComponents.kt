@@ -96,15 +96,18 @@ import coil.size.Precision
 import com.example.browser.LocalPlaylist
 import com.example.browser.VideoFeedItem
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.VidTubeBrandRed
+import com.example.ui.theme.VidTubeFrostedOverlay
+import com.example.ui.theme.VidTubeFrostedPill
 
 enum class WatchLaterSubTab {
     WATCH_LATER,
     MY_PLAYLISTS
 }
 
-private val VidTubeRedAccent = Color(0xFFE60000)
-private val DarkFrostedOverlaySurface = Color(0xEE11161F)
-private val DarkFrostedControlPill = Color(0xCC11161F)
+private val VidTubeRedAccent = VidTubeBrandRed
+private val DarkFrostedOverlaySurface = VidTubeFrostedOverlay
+private val DarkFrostedControlPill = VidTubeFrostedPill
 
 private fun formatTrackCount(count: Int): String {
     return if (count == 1) "1 video" else "$count videos"

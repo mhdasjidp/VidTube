@@ -28,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.example.browser.VidTubeNetworkShared
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -562,7 +563,7 @@ open class MediaPlaybackService : Service() {
         private const val EXTRA_EXPLICIT_USER_ACTION = "extra_explicit_user_action"
 
         private val artworkHttpClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            VidTubeNetworkShared.baseHttpClient.newBuilder()
                 .connectTimeout(6, TimeUnit.SECONDS)
                 .readTimeout(6, TimeUnit.SECONDS)
                 .followRedirects(true)

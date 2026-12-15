@@ -79,12 +79,14 @@ import com.example.browser.VideoFeedItem
 import com.example.browser.YouTubeChannelRepository
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.VidTubeBrandRed
+import com.example.ui.theme.VidTubeFrostedPill
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-private val ChannelPlaylistRed = Color(0xFFE60000)
-private val ChannelFrostedBadgeBg = Color(0xCC11161F)
+private val ChannelPlaylistRed = VidTubeBrandRed
+private val ChannelFrostedBadgeBg = VidTubeFrostedPill
 
 /**
  * Stacked-artwork playlist card rendered inside the Channel Page's Playlists tab

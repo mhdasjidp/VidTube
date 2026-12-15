@@ -77,6 +77,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
@@ -129,6 +130,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import com.example.ui.theme.VidTubeBrandRed
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -206,7 +208,7 @@ data class VideoCommentsUiState(
 @Composable
 fun VidTubeLogoMark(
     modifier: Modifier = Modifier.size(width = 36.dp, height = 26.dp),
-    tint: Color = Color(0xFFE60000)
+    tint: Color = VidTubeBrandRed
 ) {
     Canvas(modifier = modifier) {
         val w = size.width.coerceAtLeast(1f)
@@ -350,11 +352,13 @@ fun VidTubeOptionalAccountCardOverlay(
     val cardInteraction = remember { MutableInteractionSource() }
     val playerUiState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
     val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
+    val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
     val resumePlaybackEnabled by WatchProgressStore.resumeEnabled.collectAsStateWithLifecycle()
 
     LaunchedEffect(context) {
         NativeYouTubePlayerEngine.ensurePreferencesInitialized(context)
         MainActivity.isPipEnabled(context)
+        MainActivity.isHdThumbnailsEnabled(context)
         WatchProgressStore.initialize(context)
         WatchProgressStore.isResumePlaybackEnabled(context)
     }
@@ -1134,6 +1138,83 @@ fun VidTubeOptionalAccountCardOverlay(
                                 checkedTrackColor = ShieldEmerald
                             ),
                             modifier = Modifier.testTag("vidtube_background_data_saver_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // HD Thumbnails (720p) toggle inside the Account / Settings sheet (default OFF)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (hdThumbnailsEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            MainActivity.setHdThumbnailsEnabled(
+                                context,
+                                !hdThumbnailsEnabled
+                            )
+                        }
+                        .testTag("vidtube_hd_thumbnails_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.HighQuality,
+                                contentDescription = null,
+                                tint = if (hdThumbnailsEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "HD Thumbnails",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Load crisp 720p thumbnails (uses more data)",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = hdThumbnailsEnabled,
+                            onCheckedChange = { enabled ->
+                                MainActivity.setHdThumbnailsEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_hd_thumbnails_switch")
                         )
                     }
                 }
@@ -2811,7 +2892,7 @@ private fun VidTubeCommentThreadCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Favorite,
                                     contentDescription = "Hearted by creator",
-                                    tint = Color(0xFFE60000),
+                                    tint = VidTubeBrandRed,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(

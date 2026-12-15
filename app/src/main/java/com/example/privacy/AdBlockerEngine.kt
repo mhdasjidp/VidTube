@@ -2,9 +2,6 @@ package com.example.privacy
 
 import android.net.Uri
 import android.webkit.WebResourceResponse
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -155,11 +152,6 @@ object AdBlockerEngine {
     )
 
     private val blockedCountAtomic = AtomicInteger(0)
-    private val _blockedAdsCount = MutableStateFlow(0)
-    val blockedAdsCount: StateFlow<Int> = _blockedAdsCount.asStateFlow()
-
-    val ruleCount: Int
-        get() = adDomains.size
 
     /**
      * Zero-allocation fast-path check for non-network schemes (`data:`, `blob:`, `about:`)
@@ -289,32 +281,10 @@ object AdBlockerEngine {
     }
 
     /**
-     * Evaluates whether a candidate popup/window target URL belongs to a known ad or redirect host.
-     */
-    fun isBlockedPopupUrl(targetUrl: String?): Boolean {
-        if (targetUrl.isNullOrBlank()) return true
-        val uri = runCatching { Uri.parse(targetUrl) }.getOrNull() ?: return true
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "http" && scheme != "https") return true
-        val host = uri.host?.lowercase()?.trimEnd('.') ?: return true
-        return matchBlockedHost(host) != null
-    }
-
-    /**
      * Increments the thread-safe blocked ads counter and returns the new total.
      */
     fun recordBlockedAd(): Int {
-        val updated = blockedCountAtomic.incrementAndGet()
-        _blockedAdsCount.value = updated
-        return updated
-    }
-
-    /**
-     * Resets the session blocked-ads counter (e.g., on Shred Session).
-     */
-    fun resetSessionCounter() {
-        blockedCountAtomic.set(0)
-        _blockedAdsCount.value = 0
+        return blockedCountAtomic.incrementAndGet()
     }
 
     /**

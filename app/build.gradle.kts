@@ -8,7 +8,6 @@ import java.util.Properties
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
-  alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
 }
@@ -24,8 +23,6 @@ val resolvedVersionMinor = versionProps.getProperty("VERSION_MINOR", "0").trim()
 val resolvedVersionPatch = versionProps.getProperty("VERSION_PATCH", "2").trim()
 val resolvedVersionCode = versionProps.getProperty("VERSION_CODE", "2").trim().toIntOrNull() ?: 2
 val resolvedVersionName = "$resolvedVersionMajor.$resolvedVersionMinor.$resolvedVersionPatch"
-val formattedBuildTimestamp = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"))
-  .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z"))
 
 android {
   namespace = "com.example"
@@ -39,8 +36,6 @@ android {
     versionName = resolvedVersionName
 
     buildConfigField("boolean", "IS_STANDALONE_VIDEOS_APP", "true")
-    buildConfigField("String", "APP_NAME", "\"VidTube\"")
-    buildConfigField("String", "BUILD_TIMESTAMP", "\"$formattedBuildTimestamp\"")
     manifestPlaceholders["appName"] = "VidTube"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -90,7 +85,18 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { testTask ->
+        val localRobolectricDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        if (localRobolectricDir.isDirectory) {
+          testTask.systemProperty("robolectric.offline", "true")
+          testTask.systemProperty("robolectric.dependency.dir", localRobolectricDir.absolutePath)
+        }
+      }
+    }
+  }
   androidResources {
     localeFilters += listOf("en")
   }
@@ -122,60 +128,24 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-// Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
-  // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  // implementation(libs.androidx.biometric)
-  // implementation(libs.androidx.fragment.ktx)
-  // implementation(libs.androidx.camera.camera2)
-  // implementation(libs.androidx.camera.core)
-  // implementation(libs.androidx.camera.lifecycle)
-  // implementation(libs.androidx.camera.view)
-  implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
-  // implementation(libs.androidx.compose.material3.windowsize)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
-  // implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
-  // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.process)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
-  // implementation(libs.androidx.lifecycle.viewmodel.compose)
-  // implementation(libs.androidx.navigation.compose)
-  // implementation(libs.androidx.room.ktx)
-  // implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.webkit)
   implementation("androidx.media:media:1.7.0")
   implementation(libs.coil.compose)
-  // implementation(libs.converter.moshi)
-  // implementation(libs.firebase.ai)
-  // Uncomment to use Firestore:
-  // implementation(libs.firebase.firestore)
   implementation(libs.firebase.messaging)
-
-  // Uncomment ALL FOUR of the following dependencies together to use Firebase Auth and Google
-  // Sign-In via Credential Manager:
-  // implementation(libs.firebase.auth)
-  // implementation(libs.androidx.credentials)
-  // implementation(libs.androidx.credentials.play.services)
-  // implementation(libs.googleid)
-  // implementation(libs.firebase.appcheck.recaptcha)
-  // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
-  implementation(libs.kotlinx.coroutines.core)
-  // implementation(libs.logging.interceptor)
-  // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  // implementation(libs.okhttp.dnsoverhttps)
-  // implementation(libs.play.services.location)
-  // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -187,10 +157,6 @@ dependencies {
   androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.runner)
-  // debugImplementation(libs.androidx.compose.ui.test.manifest)
-  // debugImplementation(libs.androidx.compose.ui.tooling)
-  // "ksp"(libs.androidx.room.compiler)
-  // "ksp"(libs.moshi.kotlin.codegen)
 }
 
 abstract class ExportVidTubeApkTask : org.gradle.api.DefaultTask() {
@@ -402,71 +368,31 @@ tasks.matching { it.name == "assembleDebug" }.configureEach {
   finalizedBy("exportVidTubeApk")
 }
 
-@org.gradle.api.tasks.UntrackedTask(because = "Installs JVM-wide AWT uncaught exception guard for KSP and cleans stale flavor dirs")
-abstract class InstallKspAwtGuardTask : org.gradle.api.DefaultTask() {
+@org.gradle.api.tasks.UntrackedTask(because = "Ensures debug.keystore is decoded from debug.keystore.base64 and removes stale flavor dirs before build")
+abstract class EnsureDebugKeystoreTask : org.gradle.api.DefaultTask() {
   @get:org.gradle.api.tasks.Internal
   abstract val rootDirProperty: org.gradle.api.provider.Property<File>
 
   @org.gradle.api.tasks.TaskAction
-  fun installGuard() {
-    val rootDirFile = rootDirProperty.orNull
-    if (rootDirFile != null) {
-      rootDirFile.resolve("app/src/videos").deleteRecursively()
-      rootDirFile.resolve("app/src/browser").deleteRecursively()
-      listOf(
-        "img_aegis_simple_logo_1795638835226.jpg",
-        "img_launcher_aegis_1795638534230.jpg",
-        "img_launcher_obsidian_1795617374924.jpg",
-        "img_startpage_backdrop_1795617487496.jpg"
-      ).forEach { name ->
-        rootDirFile.resolve("app/src/main/res/drawable/$name").delete()
-      }
-      rootDirFile.resolve("exported_apk/Bravo-latest.apk").delete()
-      val keystoreFile = rootDirFile.resolve("debug.keystore")
-      val keystoreBase64File = rootDirFile.resolve("debug.keystore.base64")
-      if (!keystoreFile.exists() && keystoreBase64File.exists()) {
-        val decoded = Base64.getMimeDecoder().decode(keystoreBase64File.readText(Charsets.UTF_8))
-        keystoreFile.writeBytes(decoded)
-      }
+  fun ensureKeystore() {
+    val rootDirFile = rootDirProperty.orNull ?: return
+    rootDirFile.resolve("app/src/videos").deleteRecursively()
+    rootDirFile.resolve("app/src/browser").deleteRecursively()
+    val keystoreFile = rootDirFile.resolve("debug.keystore")
+    val keystoreBase64File = rootDirFile.resolve("debug.keystore.base64")
+    if (!keystoreFile.exists() && keystoreBase64File.exists()) {
+      val decoded = Base64.getMimeDecoder().decode(keystoreBase64File.readText(Charsets.UTF_8))
+      keystoreFile.writeBytes(decoded)
     }
-    val kspGuardHandler = Thread.UncaughtExceptionHandler { thread, throwable ->
-      val isKspDisposedAwtError =
-        thread.name.startsWith("AWT-EventQueue") &&
-          (throwable.message?.contains("ksp.com.intellij.") == true ||
-            throwable.stackTrace.any { it.className.startsWith("ksp.com.intellij.") })
-      if (!isKspDisposedAwtError) {
-        System.err.print("Exception in thread \"${thread.name}\" ")
-        throwable.printStackTrace(System.err)
-      }
-    }
-    Thread.setDefaultUncaughtExceptionHandler(kspGuardHandler)
-    Thread.getAllStackTraces().keys
-      .filter { it.name.startsWith("AWT-EventQueue") }
-      .forEach { it.uncaughtExceptionHandler = kspGuardHandler }
   }
 }
 
-val kspBootGuardHandler = Thread.UncaughtExceptionHandler { thread, throwable ->
-  val isKspDisposedAwtError =
-    thread.name.startsWith("AWT-EventQueue") &&
-      (throwable.message?.contains("ksp.com.intellij.") == true ||
-        throwable.stackTrace.any { it.className.startsWith("ksp.com.intellij.") })
-  if (!isKspDisposedAwtError) {
-    System.err.print("Exception in thread \"${thread.name}\" ")
-    throwable.printStackTrace(System.err)
-  }
-}
-Thread.setDefaultUncaughtExceptionHandler(kspBootGuardHandler)
-Thread.getAllStackTraces().keys
-  .filter { it.name.startsWith("AWT-EventQueue") }
-  .forEach { it.uncaughtExceptionHandler = kspBootGuardHandler }
-
-val installKspAwtGuard = tasks.register<InstallKspAwtGuardTask>("installKspAwtGuard") {
+val ensureDebugKeystore = tasks.register<EnsureDebugKeystoreTask>("ensureDebugKeystore") {
   rootDirProperty.set(rootDir)
 }
 
-tasks.matching { it.name.startsWith("ksp") || it.name == "preBuild" }.configureEach {
-  dependsOn(installKspAwtGuard)
+tasks.matching { it.name == "preBuild" }.configureEach {
+  dependsOn(ensureDebugKeystore)
 }
 
 

@@ -133,16 +133,3 @@ fun BravoTheme(
         )
     }
 }
-
-@Composable
-fun ObsidianTheme(
-    darkTheme: Boolean = true,
-    isFullscreenVideo: Boolean = false,
-    content: @Composable () -> Unit
-) {
-    BravoTheme(
-        darkTheme = darkTheme,
-        isFullscreenVideo = isFullscreenVideo,
-        content = content
-    )
-}

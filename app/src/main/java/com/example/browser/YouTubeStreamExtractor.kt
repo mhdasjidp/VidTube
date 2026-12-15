@@ -1,15 +1,7 @@
 package com.example.browser
 
-import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.Immutable
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 enum class YouTubeQualityOption(
     val label: String,
@@ -41,9 +33,6 @@ enum class YouTubeQualityOption(
             Q_240P,
             Q_144P
         )
-
-        val videoQualityChoices: List<YouTubeQualityOption> =
-            listOf(MAX_AVAILABLE, AUTO) + fallbackResolutionChoices
 
         fun fromYtLevel(rawLevel: String?): YouTubeQualityOption? {
             return when (rawLevel?.trim()?.lowercase()) {
@@ -113,46 +102,16 @@ enum class YouTubeQualityOption(
 }
 
 @Immutable
-data class YouTubeVideoVariant(
-    val height: Int,
-    val qualityLabel: String,
-    val videoUrl: String,
-    val audioUrl: String?,
-    val isMuxedProgressive: Boolean,
-    val bitrate: Int,
-    val isAvc1: Boolean
-)
-
-@Immutable
-data class ResolvedPlaybackSource(
-    val qualityOption: YouTubeQualityOption,
-    val resolvedBadge: String,
-    val primaryUrl: String,
-    val secondaryAudioUrl: String? = null,
-    val isAudioOnly: Boolean = false,
-    val isHlsManifest: Boolean = false
-)
-
-@Immutable
 data class ExtractedYouTubeStream(
     val videoId: String,
     val title: String,
     val author: String,
     val thumbnailUrl: String,
     val durationSeconds: Long = 0L,
-    val videoVariants: List<YouTubeVideoVariant> = emptyList(),
-    val bestAudioUrl: String? = null,
-    val hlsManifestUrl: String? = null,
     val userAgent: String = WEB_EMBED_USER_AGENT,
-    val cookieHeader: String? = null,
-    val clientName: String = "IFRAME_NOCOOOKIE",
-    val preferHlsOverProgressiveMuxed: Boolean = true,
-    val fallbackStreams: List<ExtractedYouTubeStream> = emptyList(),
     val extractedAtMs: Long = System.currentTimeMillis(),
     val isLive: Boolean = false
 ) {
-    fun availableQualities(): List<YouTubeQualityOption> = YouTubeQualityOption.entries
-
     companion object {
         const val WEB_EMBED_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -161,37 +120,8 @@ data class ExtractedYouTubeStream(
 
 /**
  * Lightweight metadata & videoId resolver for Bravo's Zero-403 Embedded YouTube IFrame Player.
- *
- * Raw InnerTube `googlevideo.com` HTTP stream fetching and `HeadlessStreamResolver` have been
- * replaced by the official YouTube IFrame Player API (`youtube-nocookie.com`) inside
- * `BackgroundAwareWebView` with synchronous pre-parse ad stripping and automatic Error 101/150/153
- * direct-watch recovery.
  */
 object YouTubeStreamExtractor {
-
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
-
-    private val streamCache = ConcurrentHashMap<String, ExtractedYouTubeStream>()
-    private val failureReasonsByVideo = ConcurrentHashMap<String, String>()
-    private const val CACHE_TTL_MS = 30 * 60 * 1000L
-
-    fun getLastFailureReason(videoId: String?): String {
-        if (videoId.isNullOrBlank()) return "NONE"
-        return failureReasonsByVideo[videoId] ?: "NONE"
-    }
-
-    fun recordPlaybackFailureReason(videoId: String, reason: String) {
-        val prev = failureReasonsByVideo[videoId]
-        failureReasonsByVideo[videoId] = if (prev.isNullOrBlank()) reason else "$prev / $reason"
-    }
-
-    fun invalidateCache(videoId: String) {
-        streamCache.remove(videoId)
-    }
 
     /**
      * Returns true if [rawUrl] is a YouTube Shorts URL (`/shorts/<ID>`).
@@ -274,7 +204,7 @@ object YouTubeStreamExtractor {
      */
     fun buildFromFeedItem(item: VideoFeedItem): ExtractedYouTubeStream {
         val isLiveStream = item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
-        val stream = ExtractedYouTubeStream(
+        return ExtractedYouTubeStream(
             videoId = item.videoId,
             title = item.title.ifBlank { "YouTube Video" },
             author = item.channelName.ifBlank { "YouTube" },
@@ -282,8 +212,6 @@ object YouTubeStreamExtractor {
             durationSeconds = parseDurationTextToSeconds(item.durationText),
             isLive = isLiveStream
         )
-        streamCache[item.videoId] = stream
-        return stream
     }
 
     private fun parseDurationTextToSeconds(durationText: String): Long {
@@ -296,58 +224,5 @@ object YouTubeStreamExtractor {
             1 -> parts[0]
             else -> 0L
         }
-    }
-
-    /**
-     * Resolves an [ExtractedYouTubeStream] for [videoId] without raw InnerTube stream calls.
-     * Uses cached metadata if available, or queries YouTube's lightweight public oEmbed JSON
-     * for title/author metadata and returns immediately.
-     */
-    suspend fun extractStream(
-        videoId: String,
-        appContext: Context? = null,
-        bypassCache: Boolean = false
-    ): ExtractedYouTubeStream? = withContext(Dispatchers.IO) {
-        val cleanId = sanitizeVideoId(videoId) ?: return@withContext null
-
-        if (!bypassCache) {
-            val cached = streamCache[cleanId]
-            if (cached != null && (System.currentTimeMillis() - cached.extractedAtMs) < CACHE_TTL_MS) {
-                return@withContext cached
-            }
-        }
-
-        val defaultThumb = "https://i.ytimg.com/vi/$cleanId/hqdefault.jpg"
-        var title = "YouTube Video"
-        var author = "YouTube"
-
-        runCatching {
-            val oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$cleanId&format=json"
-            val req = Request.Builder()
-                .url(oembedUrl)
-                .header("User-Agent", ExtractedYouTubeStream.WEB_EMBED_USER_AGENT)
-                .get()
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
-                    if (body.isNotBlank()) {
-                        val json = JSONObject(body)
-                        title = json.optString("title").takeIf { it.isNotBlank() } ?: title
-                        author = json.optString("author_name").takeIf { it.isNotBlank() } ?: author
-                    }
-                }
-            }
-        }
-
-        val stream = ExtractedYouTubeStream(
-            videoId = cleanId,
-            title = title,
-            author = author,
-            thumbnailUrl = defaultThumb,
-            durationSeconds = 0L
-        )
-        streamCache[cleanId] = stream
-        stream
     }
 }

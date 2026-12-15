@@ -59,12 +59,14 @@ import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
+import com.example.ui.theme.VidTubeBrandRed
+import com.example.ui.theme.VidTubeFrostedPill
 
 private const val VIDTUBE_DEVELOPER_NAME = "Muhammad Asjid p"
 private const val VIDTUBE_DEVELOPER_EMAIL = "mhdasjidp@gmail.com"
-private val AboutFrostedCardSurface = Color(0xCC11161F)
+private val AboutFrostedCardSurface = VidTubeFrostedPill
 private val AboutObsidianSectionSurface = Color(0xD90B0E14)
-private val AboutCrimsonAccent = Color(0xFFE60000)
+private val AboutCrimsonAccent = VidTubeBrandRed
 
 /**
  * In-tree Compose dark frosted About VidTube overlay card matching `BravoTheme`.
