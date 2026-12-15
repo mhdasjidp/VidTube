@@ -46,6 +46,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -10373,22 +10374,31 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // Fullscreen-only 2-finger pinch-to-zoom state (1.0x Original .. 4.0x, with gentle snap to 1.0x and Zoomed to fill)
+    // Fullscreen-only pinch-to-zoom & pan state (1.0x Original .. 4.0x, with gentle snap to 1.0x and Zoomed to fill)
     var fullscreenZoomTarget by remember { mutableFloatStateOf(1.0f) }
+    var fullscreenPanXTarget by remember { mutableFloatStateOf(0f) }
+    var fullscreenPanYTarget by remember { mutableFloatStateOf(0f) }
     var isPinchZooming by remember { mutableStateOf(false) }
+    var isZoomPanInteracting by remember { mutableStateOf(false) }
     var showZoomBadge by remember { mutableStateOf(false) }
     var zoomBadgeReleaseTick by remember { mutableLongStateOf(0L) }
     var fullscreenFillScale by remember { mutableFloatStateOf(1.0f) }
     var fullscreenHasFillSnap by remember { mutableStateOf(false) }
     val pinchCanActivateRef = remember { mutableStateOf(false) }
+    val pinchControlsVisibleRef = remember { mutableStateOf(false) }
     val pinchHapticFeedback = LocalHapticFeedback.current
     val currentIsFullscreenForZoom by rememberUpdatedState(playerState.isFullscreen)
     val currentFullscreenZoomTarget by rememberUpdatedState(fullscreenZoomTarget)
+    val currentFullscreenPanXTarget by rememberUpdatedState(fullscreenPanXTarget)
+    val currentFullscreenPanYTarget by rememberUpdatedState(fullscreenPanYTarget)
 
-    // Automatically reset fullscreen zoom whenever exiting fullscreen or switching to another video
+    // Automatically reset fullscreen zoom & pan offset whenever exiting fullscreen or switching to another video
     LaunchedEffect(playerState.isFullscreen, playerState.videoId) {
         fullscreenZoomTarget = 1.0f
+        fullscreenPanXTarget = 0f
+        fullscreenPanYTarget = 0f
         isPinchZooming = false
+        isZoomPanInteracting = false
         showZoomBadge = false
     }
 
@@ -10402,14 +10412,14 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // Smooth GPU scale: 0ms direct tracking while pinching, responsive spring when snapping on release
+    // Smooth GPU scale & translation: 0ms direct tracking while pinching/panning, responsive spring when snapping/re-centering
     val animatedZoomScaleState = animateFloatAsState(
         targetValue = if (playerState.isFullscreen && !isCompactMiniMode && !isFullyMinimized) {
             fullscreenZoomTarget
         } else {
             1.0f
         },
-        animationSpec = if (isPinchZooming || !playerState.isFullscreen) {
+        animationSpec = if (isZoomPanInteracting || !playerState.isFullscreen) {
             snap()
         } else {
             spring(
@@ -10419,22 +10429,89 @@ fun BravoNativeYouTubePlayer(
         },
         label = "bravo_fullscreen_pinch_zoom_scale"
     )
+    val animatedPanXState = animateFloatAsState(
+        targetValue = if (playerState.isFullscreen && !isCompactMiniMode && !isFullyMinimized) {
+            fullscreenPanXTarget
+        } else {
+            0f
+        },
+        animationSpec = if (isZoomPanInteracting || !playerState.isFullscreen) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            )
+        },
+        label = "bravo_fullscreen_pan_x"
+    )
+    val animatedPanYState = animateFloatAsState(
+        targetValue = if (playerState.isFullscreen && !isCompactMiniMode && !isFullyMinimized) {
+            fullscreenPanYTarget
+        } else {
+            0f
+        },
+        animationSpec = if (isZoomPanInteracting || !playerState.isFullscreen) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            )
+        },
+        label = "bravo_fullscreen_pan_y"
+    )
 
-    // Strictly 2-finger pinch-to-zoom in Fullscreen only; NEVER consumes 1-finger touches so tap/double-tap/swipes stay untouched
+    // Fullscreen-only 2-finger pinch-to-zoom + pan, and 1-finger pan strictly when zoomed (zoomScale > 1.01f).
+    // NEVER consumes 1-finger taps, button clicks, seekbar scrubs, or unzoomed (<= 1.01f) brightness/volume/minimize swipes.
     val fullscreenPinchZoomModifier = Modifier.pointerInput(Unit) {
+        fun clampPan(rawX: Float, rawY: Float, scale: Float, w: Float, h: Float): Pair<Float, Float> {
+            val safeScale = scale.coerceAtLeast(1f)
+            val maxX = ((w * (safeScale - 1f)) / 2f).coerceAtLeast(0f)
+            val maxY = ((h * (safeScale - 1f)) / 2f).coerceAtLeast(0f)
+            return rawX.coerceIn(-maxX, maxX) to rawY.coerceIn(-maxY, maxY)
+        }
+
+        val seekbarGuardPx = 44.dp.toPx()
+
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             var event = currentEvent
+            val touchSlop = viewConfiguration.touchSlop
+            val downPos = firstDown.position
+            var lastSinglePos = downPos
             var pinchStarted = false
+            var panStarted = false
             var workingZoom = currentFullscreenZoomTarget
+            var workingPanX = currentFullscreenPanXTarget
+            var workingPanY = currentFullscreenPanYTarget
             var fillScale = 1.0f
             var hasFillSnap = false
+
+            val w = size.width.toFloat().coerceAtLeast(1f)
+            val h = size.height.toFloat().coerceAtLeast(1f)
+            val startedInBottomSeekbarZone =
+                pinchControlsVisibleRef.value && downPos.y >= (h - seekbarGuardPx)
+
+            fun initFillSnapMetrics() {
+                val viewAspect = w / h
+                val videoAspect = 16f / 9f
+                val computedFill = if (viewAspect >= videoAspect) {
+                    viewAspect / videoAspect
+                } else {
+                    videoAspect / viewAspect
+                }
+                hasFillSnap = computedFill in 1.10f..1.65f
+                fillScale = if (hasFillSnap) computedFill else 1.0f
+                fullscreenFillScale = fillScale
+                fullscreenHasFillSnap = hasFillSnap
+            }
 
             try {
                 while (true) {
                     val pressedCount = event.changes.count { it.pressed }
                     if (pressedCount == 0) {
-                        if (pinchStarted) {
+                        if (pinchStarted || panStarted) {
                             event.changes.forEach { it.consume() }
                         }
                         break
@@ -10443,32 +10520,99 @@ fun BravoNativeYouTubePlayer(
                     if (!pinchStarted) {
                         if (pressedCount >= 2 && pinchCanActivateRef.value) {
                             pinchStarted = true
+                            panStarted = false
                             isPinchZooming = true
+                            isZoomPanInteracting = true
                             showZoomBadge = true
                             workingZoom = currentFullscreenZoomTarget
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            val h = size.height.toFloat().coerceAtLeast(1f)
-                            val viewAspect = w / h
-                            val videoAspect = 16f / 9f
-                            val computedFill = if (viewAspect >= videoAspect) {
-                                viewAspect / videoAspect
-                            } else {
-                                videoAspect / viewAspect
-                            }
-                            hasFillSnap = computedFill in 1.10f..1.65f
-                            fillScale = if (hasFillSnap) computedFill else 1.0f
-                            fullscreenFillScale = fillScale
-                            fullscreenHasFillSnap = hasFillSnap
+                            workingPanX = currentFullscreenPanXTarget
+                            workingPanY = currentFullscreenPanYTarget
+                            initFillSnapMetrics()
                             event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1) {
+                            val singleChange = event.changes.firstOrNull { it.pressed }
+                            if (singleChange != null) {
+                                if (!panStarted) {
+                                    // Activate 1-finger panning ONLY when already zoomed in (> 1.01f) and dragged past touchSlop
+                                    if (workingZoom > 1.01f &&
+                                        !startedInBottomSeekbarZone &&
+                                        pinchCanActivateRef.value
+                                    ) {
+                                        val totalDx = singleChange.position.x - downPos.x
+                                        val totalDy = singleChange.position.y - downPos.y
+                                        if (kotlin.math.abs(totalDx) > touchSlop * 0.85f ||
+                                            kotlin.math.abs(totalDy) > touchSlop * 0.85f
+                                        ) {
+                                            panStarted = true
+                                            isZoomPanInteracting = true
+                                            workingZoom = currentFullscreenZoomTarget
+                                            workingPanX = currentFullscreenPanXTarget
+                                            workingPanY = currentFullscreenPanYTarget
+                                            val stepDx = singleChange.position.x - lastSinglePos.x
+                                            val stepDy = singleChange.position.y - lastSinglePos.y
+                                            val (clampedX, clampedY) = clampPan(
+                                                rawX = workingPanX + stepDx,
+                                                rawY = workingPanY + stepDy,
+                                                scale = workingZoom,
+                                                w = w,
+                                                h = h
+                                            )
+                                            workingPanX = clampedX
+                                            workingPanY = clampedY
+                                            fullscreenPanXTarget = workingPanX
+                                            fullscreenPanYTarget = workingPanY
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                    lastSinglePos = singleChange.position
+                                } else {
+                                    // Actively panning zoomed video with 1 finger
+                                    val stepDx = singleChange.position.x - lastSinglePos.x
+                                    val stepDy = singleChange.position.y - lastSinglePos.y
+                                    lastSinglePos = singleChange.position
+                                    if (stepDx.isFinite() && stepDy.isFinite()) {
+                                        val (clampedX, clampedY) = clampPan(
+                                            rawX = workingPanX + stepDx,
+                                            rawY = workingPanY + stepDy,
+                                            scale = workingZoom,
+                                            w = w,
+                                            h = h
+                                        )
+                                        workingPanX = clampedX
+                                        workingPanY = clampedY
+                                        fullscreenPanXTarget = workingPanX
+                                        fullscreenPanYTarget = workingPanY
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
                         }
                     } else {
                         if (pressedCount >= 2) {
                             val zoomFactor = event.calculateZoom()
-                            if (zoomFactor.isFinite() && zoomFactor > 0f && zoomFactor != 1f) {
-                                workingZoom = (workingZoom * zoomFactor).coerceIn(1.0f, 4.0f)
-                                fullscreenZoomTarget = workingZoom
-                                showZoomBadge = true
+                            val panDelta = event.calculatePan()
+                            val newZoom = if (zoomFactor.isFinite() && zoomFactor > 0f) {
+                                (workingZoom * zoomFactor).coerceIn(1.0f, 4.0f)
+                            } else {
+                                workingZoom
                             }
+                            val panDx = if (panDelta.x.isFinite()) panDelta.x else 0f
+                            val panDy = if (panDelta.y.isFinite()) panDelta.y else 0f
+                            val zoomRatio = if (workingZoom > 0f) (newZoom / workingZoom) else 1f
+                            val (clampedX, clampedY) = clampPan(
+                                rawX = workingPanX * zoomRatio + panDx,
+                                rawY = workingPanY * zoomRatio + panDy,
+                                scale = newZoom,
+                                w = w,
+                                h = h
+                            )
+                            workingZoom = newZoom
+                            workingPanX = clampedX
+                            workingPanY = clampedY
+                            fullscreenZoomTarget = workingZoom
+                            fullscreenPanXTarget = workingPanX
+                            fullscreenPanYTarget = workingPanY
+                            showZoomBadge = true
                         }
                         event.changes.forEach { it.consume() }
                     }
@@ -10489,13 +10633,33 @@ fun BravoNativeYouTubePlayer(
                             }
                             else -> workingZoom.coerceIn(1.06f, 4.0f)
                         }
+                        val (snappedPanX, snappedPanY) = clampPan(
+                            rawX = workingPanX,
+                            rawY = workingPanY,
+                            scale = snappedZoom,
+                            w = w,
+                            h = h
+                        )
                         fullscreenZoomTarget = snappedZoom
+                        fullscreenPanXTarget = snappedPanX
+                        fullscreenPanYTarget = snappedPanY
                         isPinchZooming = false
+                        isZoomPanInteracting = false
                         zoomBadgeReleaseTick = SystemClock.uptimeMillis()
                     } else {
                         fullscreenZoomTarget = 1.0f
+                        fullscreenPanXTarget = 0f
+                        fullscreenPanYTarget = 0f
                         isPinchZooming = false
+                        isZoomPanInteracting = false
                         showZoomBadge = false
+                    }
+                } else if (panStarted) {
+                    isZoomPanInteracting = false
+                    if (!currentIsFullscreenForZoom) {
+                        fullscreenZoomTarget = 1.0f
+                        fullscreenPanXTarget = 0f
+                        fullscreenPanYTarget = 0f
                     }
                 }
             }
@@ -10561,9 +10725,13 @@ fun BravoNativeYouTubePlayer(
                 .align(Alignment.Center)
                 .zIndex(if (isShortsMode && slotAIsForeground) 0.2f else 0f)
                 .graphicsLayer {
-                    val zoomScale = animatedZoomScaleState.value
+                    val zoomScale = animatedZoomScaleState.value.coerceAtLeast(1f)
+                    val maxTx = ((size.width * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+                    val maxTy = ((size.height * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
                     scaleX = zoomScale
                     scaleY = zoomScale
+                    translationX = animatedPanXState.value.coerceIn(-maxTx, maxTx)
+                    translationY = animatedPanYState.value.coerceIn(-maxTy, maxTy)
                 }
         )
 
@@ -10695,7 +10863,7 @@ fun BravoNativeYouTubePlayer(
         var gestureHudReleaseTick by remember { mutableLongStateOf(0L) }
         var isHold2xActive by remember { mutableStateOf(false) }
 
-        // Keep fullscreen pinch-to-zoom eligibility synced without touching existing 1-finger gesture state
+        // Keep fullscreen pinch-to-zoom & pan eligibility synced without touching existing 1-finger gesture state
         pinchCanActivateRef.value = playerState.isFullscreen &&
             !isShortsMode &&
             !isCompactMiniMode &&
@@ -10706,11 +10874,15 @@ fun BravoNativeYouTubePlayer(
             activeInTreeMenu == InTreePlayerMenu.NONE &&
             !isHold2xActive &&
             activeGestureHudType == 0
+        pinchControlsVisibleRef.value = shouldShowFullControls
 
         LaunchedEffect(isInPipMode) {
             if (isInPipMode) {
                 fullscreenZoomTarget = 1.0f
+                fullscreenPanXTarget = 0f
+                fullscreenPanYTarget = 0f
                 isPinchZooming = false
+                isZoomPanInteracting = false
                 showZoomBadge = false
             }
         }

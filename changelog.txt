@@ -1,1 +1,1 @@
-- Moved the floating Picture-in-Picture (PiP) button inside the main video player controls overlay so it fades in and out in lockstep with all other controls (both while playing and paused).
+- Added smooth fullscreen-only panning while zoomed (simultaneous 2-finger pinch+pan and 1-finger drag when zoomed > 1.01x) with strict edge boundary clamping, smooth re-centering on zoom shrink/snap, and automatic reset on fullscreen exit or video switch.
