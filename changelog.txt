@@ -1,1 +1,1 @@
-- Added smooth fullscreen-only panning while zoomed (simultaneous 2-finger pinch+pan and 1-finger drag when zoomed > 1.01x) with strict edge boundary clamping, smooth re-centering on zoom shrink/snap, and automatic reset on fullscreen exit or video switch.
+- Added 720p HD and 360p Data Saver offline video downloads via InnerTube + native Android MediaExtractor/MediaMuxer MP4 merging, an in-tree download quality picker with estimated sizes, and Library → Offline Downloads with 720p/360p quality badges and offline playback.

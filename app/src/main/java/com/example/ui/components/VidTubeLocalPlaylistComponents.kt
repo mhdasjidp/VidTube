@@ -99,7 +99,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 
 enum class WatchLaterSubTab {
     WATCH_LATER,
-    MY_PLAYLISTS
+    MY_PLAYLISTS,
+    OFFLINE
 }
 
 private val VidTubeRedAccent = Color(0xFFE60000)
@@ -111,13 +112,14 @@ private fun formatTrackCount(count: Int): String {
 }
 
 /**
- * Clean 2-pill segmented header at the top of the Watch Later tab:
- * `Watch Later` | `My Playlists` (defaults to `Watch Later` so existing signed-in behavior is untouched).
+ * Clean 3-pill segmented header at the top of the Watch Later / Library tab:
+ * `Watch Later` | `My Playlists` | `Offline` (strictly preserving the 5-tab bottom navigation).
  */
 @Composable
 fun WatchLaterSegmentedHeader(
     selectedTab: WatchLaterSubTab,
     playlistsCount: Int,
+    offlineDownloadsCount: Int = 0,
     onSelectTab: (WatchLaterSubTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -152,6 +154,14 @@ fun WatchLaterSegmentedHeader(
                 badgeText = if (playlistsCount > 0) playlistsCount.toString() else null,
                 testTag = "watch_later_subtab_my_playlists",
                 onClick = { onSelectTab(WatchLaterSubTab.MY_PLAYLISTS) },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentedPillOption(
+                label = "Offline",
+                selected = selectedTab == WatchLaterSubTab.OFFLINE,
+                badgeText = if (offlineDownloadsCount > 0) offlineDownloadsCount.toString() else null,
+                testTag = "watch_later_subtab_offline_downloads",
+                onClick = { onSelectTab(WatchLaterSubTab.OFFLINE) },
                 modifier = Modifier.weight(1f)
             )
         }
