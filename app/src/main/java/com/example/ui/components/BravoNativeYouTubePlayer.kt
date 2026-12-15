@@ -94,6 +94,7 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.ZoomIn
@@ -261,6 +262,9 @@ data class NativePlayerUiState(
     val isDvrEnabled: Boolean = false,
     val isAtLiveEdge: Boolean = true,
     val isLiveStreamEnded: Boolean = false,
+    val isVideoEnded: Boolean = false,
+    val videoAspectRatio: Float = 16f / 9f,
+    val isPortraitVideo: Boolean = false,
     val showReconnectLivePill: Boolean = false,
     val requestedInTreeMenu: InTreePlayerMenu = InTreePlayerMenu.NONE,
     val isInTreeMenuOpen: Boolean = false
@@ -2481,6 +2485,7 @@ object NativeYouTubePlayerEngine {
             var completedWatchdogKey = '';
             var seekRecoveryRetriedKey = '';
             var firstFrameReportedKey = '';
+            var lastReportedAspectKey = '';
             var expectedVideoId = '';
             var watchdogTimerId = null;
 
@@ -2527,10 +2532,40 @@ object NativeYouTubePlayerEngine {
                 return false;
             }
 
+            function reportVideoDimensions(v, explicitVid) {
+                try {
+                    var target = v || getActiveVideo();
+                    if (!target) return;
+                    var vw = target.videoWidth | 0;
+                    var vh = target.videoHeight | 0;
+                    if (vw <= 0 || vh <= 0) return;
+                    var key = extractVideoKey(target, explicitVid);
+                    if (expectedVideoId && key && key !== expectedVideoId) {
+                        return;
+                    }
+                    var dimKey = key + ':' + vw + 'x' + vh;
+                    if (lastReportedAspectKey === dimKey) return;
+                    lastReportedAspectKey = dimKey;
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoDimensionsChanged === 'function') {
+                        window.BravoPlayerBridge.onVideoDimensionsChanged(vw, vh, String(key || ''));
+                    } else if (window.self !== window.top && window.parent) {
+                        try {
+                            window.parent.postMessage(JSON.stringify({
+                                __vidtubeVideoDimensionsReported: true,
+                                videoWidth: vw,
+                                videoHeight: vh,
+                                videoId: String(key || '')
+                            }), '*');
+                        } catch (_) {}
+                    }
+                } catch (_) {}
+            }
+
             function checkAndReportFirstDecodedFrame(v, explicitVid) {
                 try {
                     var target = v || getActiveVideo();
                     if (!target) return;
+                    reportVideoDimensions(target, explicitVid);
                     if (target.videoWidth > 0 && target.readyState >= 2 && !target.paused && target.currentTime > 0.02) {
                         var key = extractVideoKey(target, explicitVid);
                         if (expectedVideoId && key && key !== expectedVideoId) {
@@ -3002,6 +3037,7 @@ object NativeYouTubePlayerEngine {
             function onVideoPlaying(e) {
                 var t = e && e.target;
                 if (!t || t.tagName !== 'VIDEO') return;
+                reportVideoDimensions(t);
                 checkAndReportFirstDecodedFrame(t);
                 scheduleDecoderWatchdog();
                 scheduleAudioTrackPolling(false);
@@ -3016,12 +3052,20 @@ object NativeYouTubePlayerEngine {
             function onVideoLoadedMetadata(e) {
                 var t = e && e.target;
                 if (!t || t.tagName !== 'VIDEO') return;
+                reportVideoDimensions(t);
                 scheduleAudioTrackPolling(false);
+            }
+
+            function onVideoResize(e) {
+                var t = e && e.target;
+                if (!t || t.tagName !== 'VIDEO') return;
+                reportVideoDimensions(t);
             }
 
             document.addEventListener('playing', onVideoPlaying, true);
             document.addEventListener('timeupdate', onVideoFrameCandidate, true);
             document.addEventListener('loadedmetadata', onVideoLoadedMetadata, true);
+            document.addEventListener('resize', onVideoResize, true);
 
             window.addEventListener('message', function(ev) {
                 if (!ev || !ev.data) return;
@@ -3032,6 +3076,7 @@ object NativeYouTubePlayerEngine {
                     if (data && data.__vidtubeResetFirstFrameKey === true) {
                         expectedVideoId = data.videoId ? String(data.videoId).trim() : '';
                         firstFrameReportedKey = '';
+                        lastReportedAspectKey = '';
                         scheduleAudioTrackPolling(true);
                         return;
                     }
@@ -3040,6 +3085,7 @@ object NativeYouTubePlayerEngine {
                             expectedVideoId = String(data.videoId).trim();
                         }
                         var v = getActiveVideo();
+                        reportVideoDimensions(v, data.videoId);
                         checkAndReportFirstDecodedFrame(v, data.videoId);
                         scheduleDecoderWatchdog(data.videoId);
                         scheduleAudioTrackPolling(false);
@@ -3533,6 +3579,31 @@ object NativeYouTubePlayerEngine {
             onFirstVideoFrameDecodedForVideo(videoWidth, videoHeight, "")
         }
 
+        private fun updateVideoDimensionsOnMain(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
+            if (videoWidth <= 0 || videoHeight <= 0) return
+            val current = _state.value
+            if (current.stream == null) return
+            val cleanReported = reportedVideoId.trim()
+            if (cleanReported.isNotEmpty() && current.videoId != null && cleanReported != current.videoId) {
+                return
+            }
+            val ratio = (videoWidth.toFloat() / videoHeight.toFloat()).coerceIn(0.4f, 3.0f)
+            val portrait = ratio < 0.95f
+            if (current.isPortraitVideo != portrait || kotlin.math.abs(current.videoAspectRatio - ratio) > 0.02f) {
+                _state.value = current.copy(
+                    videoAspectRatio = ratio,
+                    isPortraitVideo = portrait
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun onVideoDimensionsChanged(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
+            mainHandler.post {
+                updateVideoDimensionsOnMain(videoWidth, videoHeight, reportedVideoId)
+            }
+        }
+
         @JavascriptInterface
         fun onFirstVideoFrameDecodedForVideo(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
             mainHandler.post {
@@ -3542,6 +3613,9 @@ object NativeYouTubePlayerEngine {
                 val cleanReported = reportedVideoId.trim()
                 if (cleanReported.isNotEmpty() && current.videoId != null && cleanReported != current.videoId) {
                     return@post
+                }
+                if (videoHeight > 0) {
+                    updateVideoDimensionsOnMain(videoWidth, videoHeight, cleanReported)
                 }
                 commitFirstFrameRenderedOnMain(currentPlaybackRequestId)
             }
@@ -3868,6 +3942,7 @@ object NativeYouTubePlayerEngine {
                     isVideoReadyForDisplay = readyNow,
                     hasFatalPlaybackError = if (readyNow) false else current.hasFatalPlaybackError,
                     isLiveStreamEnded = if (ytState == 1 || ytState == 3) false else current.isLiveStreamEnded,
+                    isVideoEnded = if (ytState == 1 || ytState == 3) false else current.isVideoEnded,
                     showReconnectLivePill = if (ytState == 1) false else current.showReconnectLivePill
                 )
                 if (ytState == 1) {
@@ -3913,6 +3988,11 @@ object NativeYouTubePlayerEngine {
                             }
                             val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
                             if (!didAdvance) {
+                                _state.value = _state.value.copy(
+                                    isPlaying = false,
+                                    isBuffering = false,
+                                    isVideoEnded = true
+                                )
                                 webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                                 syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
                             }
@@ -4472,7 +4552,7 @@ object NativeYouTubePlayerEngine {
 
     private fun tryAutoPlayNextCandidateOnMain(): Boolean {
         val current = _state.value
-        if (current.isLive) {
+        if (current.isLive || !MainActivity.autoplayNextEnabledState.value) {
             return false
         }
         val currentVid = current.videoId ?: currentLoadedVideoId
@@ -4559,6 +4639,9 @@ object NativeYouTubePlayerEngine {
         _state.value = current.copy(
             showReconnectLivePill = false,
             isLiveStreamEnded = false,
+            isVideoEnded = false,
+            videoAspectRatio = 16f / 9f,
+            isPortraitVideo = false,
             hasFatalPlaybackError = false,
             isBuffering = true
         )
@@ -5153,6 +5236,9 @@ object NativeYouTubePlayerEngine {
             isDvrEnabled = false,
             isAtLiveEdge = true,
             isLiveStreamEnded = false,
+            isVideoEnded = false,
+            videoAspectRatio = 16f / 9f,
+            isPortraitVideo = false,
             showReconnectLivePill = false,
             requestedInTreeMenu = InTreePlayerMenu.NONE,
             isInTreeMenuOpen = false
@@ -5704,6 +5790,13 @@ object NativeYouTubePlayerEngine {
                                     if (window.bravoPlayer && typeof window.bravoPlayer.seekTo === 'function') {
                                         try { window.bravoPlayer.seekTo(seekSec, true); } catch (_) {}
                                     }
+                                }
+                            } else if (data && data.__vidtubeVideoDimensionsReported === true) {
+                                var dimW = Number(data.videoWidth) | 0;
+                                var dimH = Number(data.videoHeight) | 0;
+                                var dimVid = String(data.videoId || window.__bravoCurrentVideoId || '').trim();
+                                if (dimW > 0 && dimH > 0 && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoDimensionsChanged === 'function') {
+                                    window.BravoPlayerBridge.onVideoDimensionsChanged(dimW, dimH, dimVid);
                                 }
                             }
                         } catch (_) {}
@@ -8062,11 +8155,15 @@ object NativeYouTubePlayerEngine {
             )
             syncForegroundService(isPlaying = false)
         } else {
+            if (_state.value.isVideoEnded && !_state.value.isLive) {
+                replayCurrentFromStart()
+                return
+            }
             internalAllowPause = false
             webView.isPlayerSessionActive = true
             webView.userExplicitlyPaused = false
             webView.ensureAwakeAndVisible()
-            _state.value = _state.value.copy(isPlaying = true)
+            _state.value = _state.value.copy(isPlaying = true, isVideoEnded = false)
             webView.evaluateJavascript(
                 """
                 (function() {
@@ -8166,6 +8263,9 @@ object NativeYouTubePlayerEngine {
         val clampedMs = positionMs.coerceAtLeast(0L)
         val targetSec = clampedMs / 1000.0
         _progressState.value = _progressState.value.copy(positionMs = clampedMs)
+        if (!_state.value.isLive && _state.value.isVideoEnded) {
+            _state.value = _state.value.copy(isVideoEnded = false)
+        }
         if (_state.value.isLive) {
             liveDvrSeekPendingUntilMs = SystemClock.elapsedRealtime() + 2_000L
             _state.value = _state.value.copy(isAtLiveEdge = false)
@@ -8221,7 +8321,7 @@ object NativeYouTubePlayerEngine {
         webView.userExplicitlyPaused = false
         webView.ensureAwakeAndVisible()
         _progressState.value = _progressState.value.copy(positionMs = 0L)
-        _state.value = _state.value.copy(isPlaying = true)
+        _state.value = _state.value.copy(isPlaying = true, isVideoEnded = false)
         webView.evaluateJavascript(
             """
             (function() {
@@ -8657,10 +8757,27 @@ fun BravoNativeYouTubePlayer(
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastControlInteractionMs by remember { mutableLongStateOf(0L) }
     var wasFullscreen by remember { mutableStateOf(playerState.isFullscreen) }
+    val autoplayNextEnabled by MainActivity.autoplayNextEnabledState.collectAsStateWithLifecycle()
+    var autoplayFeedbackText by remember { mutableStateOf<String?>(null) }
+    var autoplayFeedbackTick by remember { mutableLongStateOf(0L) }
 
     val markControlInteraction = {
         lastControlInteractionMs = SystemClock.uptimeMillis()
         lastInteractionTick = System.currentTimeMillis()
+    }
+
+    LaunchedEffect(autoplayFeedbackTick) {
+        if (autoplayFeedbackText != null) {
+            delay(1600L)
+            autoplayFeedbackText = null
+        }
+    }
+
+    LaunchedEffect(playerState.isVideoEnded) {
+        if (playerState.isVideoEnded) {
+            controlsVisible = true
+            markControlInteraction()
+        }
     }
 
     LaunchedEffect(activeInTreeMenu) {
@@ -8711,10 +8828,10 @@ fun BravoNativeYouTubePlayer(
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
-            activity?.requestedOrientation = if (isTablet) {
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity?.requestedOrientation = when {
+                isTablet -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                playerState.isPortraitVideo -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             insetsController?.hide(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
@@ -8738,6 +8855,17 @@ fun BravoNativeYouTubePlayer(
                     WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
                 )
             }
+        }
+    }
+
+    // Keep fullscreen orientation dynamically synchronized if video aspect ratio resolves mid-fullscreen
+    LaunchedEffect(playerState.isFullscreen, playerState.isPortraitVideo, isTablet) {
+        if (!playerState.isFullscreen) return@LaunchedEffect
+        val activity = context as? Activity ?: return@LaunchedEffect
+        activity.requestedOrientation = when {
+            isTablet -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            playerState.isPortraitVideo -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
 
@@ -8816,6 +8944,7 @@ fun BravoNativeYouTubePlayer(
     val pinchControlsVisibleRef = remember { mutableStateOf(false) }
     val pinchHapticFeedback = LocalHapticFeedback.current
     val currentIsFullscreenForZoom by rememberUpdatedState(playerState.isFullscreen)
+    val currentVideoAspectRatioForZoom by rememberUpdatedState(playerState.videoAspectRatio)
     val currentFullscreenZoomTarget by rememberUpdatedState(fullscreenZoomTarget)
     val currentFullscreenPanXTarget by rememberUpdatedState(fullscreenPanXTarget)
     val currentFullscreenPanYTarget by rememberUpdatedState(fullscreenPanYTarget)
@@ -8923,7 +9052,7 @@ fun BravoNativeYouTubePlayer(
 
             fun initFillSnapMetrics() {
                 val viewAspect = w / h
-                val videoAspect = 16f / 9f
+                val videoAspect = currentVideoAspectRatioForZoom.coerceIn(0.4f, 3.0f)
                 val computedFill = if (viewAspect >= videoAspect) {
                     viewAspect / videoAspect
                 } else {
@@ -9341,6 +9470,8 @@ fun BravoNativeYouTubePlayer(
         fun buildPlayerGestureModifier(isControlsOverlayLayer: Boolean): Modifier = Modifier.pointerInput(isControlsOverlayLayer) {
             val velocityTracker = VelocityTracker()
             val edgeGuardPx = 24.dp.toPx()
+            val swipeFullscreenDistancePx = 48.dp.toPx()
+            val swipeFullscreenMinFlickPx = 24.dp.toPx()
             val hold2xDelayMs = 300L
 
             awaitEachGesture {
@@ -9363,7 +9494,7 @@ fun BravoNativeYouTubePlayer(
                 val zone = when {
                     downPos.x < widthF * 0.25f -> 1 // Outer left 25%: Brightness
                     downPos.x > widthF * 0.75f -> 2 // Outer right 25%: Volume
-                    else -> 0 // Wide center 50% (0.25f..0.75f): Portrait minimize / Hold-for-2x / Tap
+                    else -> 0 // Wide center 50% (0.25f..0.75f): Minimize / Swipe-up fullscreen / Fullscreen exit / Hold-2x / Tap
                 }
 
                 val canSwipeBrightnessOrVolume = gesturesActive && !inEdgeGuard && (zone == 1 || zone == 2)
@@ -9375,10 +9506,27 @@ fun BravoNativeYouTubePlayer(
                     !currentIsDraggingSlider &&
                     currentDragDeltaCallback != null &&
                     !canSwipeBrightnessOrVolume
+                val canSwipeUpToFullscreen = !currentIsFullscreen &&
+                    zone == 0 &&
+                    !currentIsFullyMinimized &&
+                    !currentIsCompactMiniMode &&
+                    !currentIsInPipMode &&
+                    !currentIsDraggingSlider &&
+                    currentActiveInTreeMenu == InTreePlayerMenu.NONE
+                val canFullscreenSwipeDownExit = currentIsFullscreen &&
+                    zone == 0 &&
+                    currentFullscreenZoomTarget <= 1.01f &&
+                    !currentIsFullyMinimized &&
+                    !currentIsCompactMiniMode &&
+                    !currentIsInPipMode &&
+                    !currentIsDraggingSlider &&
+                    currentActiveInTreeMenu == InTreePlayerMenu.NONE
 
-                // mode: 0 = UNDECIDED, 1 = BRIGHTNESS, 2 = VOLUME, 3 = PORTRAIT_MINIMIZE, 4 = HOLD_2X, 5 = ABORTED
+                // mode: 0 = UNDECIDED, 1 = BRIGHTNESS, 2 = VOLUME, 3 = PORTRAIT_MINIMIZE,
+                //       4 = HOLD_2X, 5 = ABORTED, 6 = SWIPE_UP_TO_FULLSCREEN, 7 = SWIPE_DOWN_EXIT_FULLSCREEN
                 var mode = 0
                 var lastVelocityY = 0f
+                var lastSwipeTotalDy = 0f
                 var lastY = downPos.y
                 var currentBrightness = 0.5f
                 var volumeAccumulator = 0.5f
@@ -9489,7 +9637,7 @@ fun BravoNativeYouTubePlayer(
                                         gestureHudPercent = (volumeAccumulator * 100f).roundToInt().coerceIn(0, 100)
                                         change.consume()
                                     }
-                                } else if (canPortraitMinimize && verticalDominates) {
+                                } else if (canPortraitMinimize && verticalDominates && totalDy > 0f) {
                                     mode = 3
                                     velocityTracker.resetTracking()
                                     lastVelocityY = 0f
@@ -9498,6 +9646,20 @@ fun BravoNativeYouTubePlayer(
                                     if (stepDy.isFinite()) {
                                         currentDragDeltaCallback?.invoke(stepDy)
                                     }
+                                } else if (canSwipeUpToFullscreen && verticalDominates && totalDy < 0f) {
+                                    mode = 6
+                                    velocityTracker.resetTracking()
+                                    lastVelocityY = 0f
+                                    lastSwipeTotalDy = totalDy
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, pos)
+                                } else if (canFullscreenSwipeDownExit && verticalDominates && totalDy > 0f) {
+                                    mode = 7
+                                    velocityTracker.resetTracking()
+                                    lastVelocityY = 0f
+                                    lastSwipeTotalDy = totalDy
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, pos)
                                 } else {
                                     mode = 5
                                     break
@@ -9542,6 +9704,18 @@ fun BravoNativeYouTubePlayer(
                             if (stepDy.isFinite()) {
                                 deltaCb(stepDy)
                             }
+                        } else if (mode == 6 || mode == 7) {
+                            if (change.isConsumed || (mode == 7 && currentFullscreenZoomTarget > 1.01f)) {
+                                mode = 5
+                                break
+                            }
+                            change.consume()
+                            lastSwipeTotalDy = totalDy
+                            velocityTracker.addPosition(change.uptimeMillis, pos)
+                            val trackedVel = velocityTracker.calculateVelocity().y
+                            if (trackedVel.isFinite()) {
+                                lastVelocityY = trackedVel
+                            }
                         }
                     }
                 } finally {
@@ -9562,6 +9736,37 @@ fun BravoNativeYouTubePlayer(
                         4 -> {
                             isHold2xActive = false
                             NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+                        }
+                        6 -> {
+                            val trackedVel = velocityTracker.calculateVelocity().y
+                            val finalVel = if (trackedVel.isFinite() && kotlin.math.abs(trackedVel) > 1f) {
+                                trackedVel
+                            } else {
+                                lastVelocityY
+                            }
+                            if (!currentIsFullscreen &&
+                                (lastSwipeTotalDy <= -swipeFullscreenDistancePx ||
+                                    (finalVel < -500f && lastSwipeTotalDy <= -swipeFullscreenMinFlickPx))
+                            ) {
+                                markControlInteraction()
+                                NativeYouTubePlayerEngine.setFullscreen(true)
+                            }
+                        }
+                        7 -> {
+                            val trackedVel = velocityTracker.calculateVelocity().y
+                            val finalVel = if (trackedVel.isFinite() && kotlin.math.abs(trackedVel) > 1f) {
+                                trackedVel
+                            } else {
+                                lastVelocityY
+                            }
+                            if (currentIsFullscreen &&
+                                currentFullscreenZoomTarget <= 1.01f &&
+                                (lastSwipeTotalDy >= swipeFullscreenDistancePx ||
+                                    (finalVel > 500f && lastSwipeTotalDy >= swipeFullscreenMinFlickPx))
+                            ) {
+                                markControlInteraction()
+                                NativeYouTubePlayerEngine.setFullscreen(false)
+                            }
                         }
                     }
                 }
@@ -9661,6 +9866,77 @@ fun BravoNativeYouTubePlayer(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        // Compact YouTube-style Autoplay Next toggle pill (fades in/out with all top controls)
+                        val autoplayThumbOffset by animateDpAsState(
+                            targetValue = if (autoplayNextEnabled) 12.dp else 0.dp,
+                            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                            label = "bravo_autoplay_thumb_offset"
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (autoplayNextEnabled) playerPillActiveEmerald else playerPillFill,
+                            border = BorderStroke(
+                                1.dp,
+                                if (autoplayNextEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    val nextEnabled = !autoplayNextEnabled
+                                    MainActivity.setAutoplayNextEnabled(context, nextEnabled)
+                                    autoplayFeedbackText = if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
+                                    autoplayFeedbackTick = System.currentTimeMillis()
+                                }
+                                .testTag("native_yt_autoplay_button")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 6.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier
+                                        .width(28.dp)
+                                        .height(16.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            if (autoplayNextEnabled) {
+                                                Color.White.copy(alpha = 0.32f)
+                                            } else {
+                                                Color.White.copy(alpha = 0.18f)
+                                            }
+                                        )
+                                        .padding(1.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .offset(x = autoplayThumbOffset)
+                                            .size(14.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (autoplayNextEnabled) {
+                                                Icons.Rounded.PlayArrow
+                                            } else {
+                                                Icons.Rounded.Pause
+                                            },
+                                            contentDescription = if (autoplayNextEnabled) {
+                                                "Autoplay is ON"
+                                            } else {
+                                                "Autoplay is OFF"
+                                            },
+                                            tint = if (autoplayNextEnabled) playerPillActiveEmerald else Color(0xFF11161F),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // CC (Subtitles) Toggle Pill — OFF by default
                         val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
                         Surface(
@@ -10026,6 +10302,7 @@ fun BravoNativeYouTubePlayer(
                         BravoCenterPlayPauseButton(
                             isPlaying = playerState.isPlaying,
                             isLive = playerState.isLive,
+                            isEnded = playerState.isVideoEnded,
                             playerLiveCrimson = playerLiveCrimson,
                             playerPillActiveEmerald = playerPillActiveEmerald,
                             onTogglePlayPause = {
@@ -11122,6 +11399,54 @@ fun BravoNativeYouTubePlayer(
                 }
             }
         }
+
+        // Brief lightweight feedback pill when toggling Autoplay Next ("Autoplay is ON" / "Autoplay is OFF")
+        AnimatedVisibility(
+            visible = autoplayFeedbackText != null &&
+                !showZoomBadge &&
+                !isCompactMiniMode &&
+                !isFullyMinimized &&
+                !isInPipMode,
+            enter = fadeIn(tween(120)) + scaleIn(tween(120), initialScale = 0.94f),
+            exit = fadeOut(tween(220)) + scaleOut(tween(220), targetScale = 0.95f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = zoomBadgeTopPadding)
+                .zIndex(30f)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = playerPillFill,
+                border = BorderStroke(
+                    1.dp,
+                    if (autoplayNextEnabled) playerPillActiveEmerald.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.24f)
+                ),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("native_yt_autoplay_feedback_pill")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (autoplayNextEnabled) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = if (autoplayNextEnabled) ShieldEmerald else Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = autoplayFeedbackText.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -11134,6 +11459,7 @@ fun BravoNativeYouTubePlayer(
 private fun BravoCenterPlayPauseButton(
     isPlaying: Boolean,
     isLive: Boolean,
+    isEnded: Boolean = false,
     playerLiveCrimson: Color,
     playerPillActiveEmerald: Color,
     onTogglePlayPause: () -> Unit
@@ -11144,6 +11470,7 @@ private fun BravoCenterPlayPauseButton(
         animationSpec = tween(durationMillis = 120),
         label = "bravo_center_play_pause_alpha"
     )
+    val showReplay = !isPlaying && isEnded && !isLive
     Surface(
         shape = CircleShape,
         color = if (isLive) playerLiveCrimson else playerPillActiveEmerald,
@@ -11157,8 +11484,16 @@ private fun BravoCenterPlayPauseButton(
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (isPlaying) "Pause" else "Play",
+                imageVector = when {
+                    isPlaying -> Icons.Rounded.Pause
+                    showReplay -> Icons.Rounded.Replay
+                    else -> Icons.Rounded.PlayArrow
+                },
+                contentDescription = when {
+                    isPlaying -> "Pause"
+                    showReplay -> "Replay"
+                    else -> "Play"
+                },
                 tint = Color.White,
                 modifier = Modifier.size(30.dp)
             )

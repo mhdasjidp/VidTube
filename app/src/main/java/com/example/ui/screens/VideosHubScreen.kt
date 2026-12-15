@@ -18,6 +18,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode as AnimationRepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -1749,6 +1750,11 @@ fun VideosHubScreen(
         // Step 1 (Auto-end only): REPEAT_ONE replays seamlessly from 0 without reloading or losing isMusicSession
         if (!isManualNext && activeRepeatMode == RepeatMode.REPEAT_ONE) {
             return NativeYouTubePlayerEngine.replayCurrentFromStart()
+        }
+
+        // Gate automatic next-video playback on persisted Autoplay Next setting (manual Next still works)
+        if (!isManualNext && !MainActivity.autoplayNextEnabledState.value) {
+            return false
         }
 
         // Step 2: Pop the first item from Play Next queue if non-empty
@@ -4568,11 +4574,25 @@ private fun NativeVideoWatchOverlay(
             containerWidth
         }
         val expandedPlayerWidth = leftColumnWidth
-        val expandedPlayerHeight = when {
-            isTabletTwoColumnWatch -> minOf(leftColumnWidth * (9f / 16f), containerHeight * 0.68f)
-            isTabletPortraitWatch -> minOf(containerWidth * (9f / 16f), containerHeight * 0.42f)
-            else -> containerWidth * (9f / 16f)
+        val targetExpandedPlayerHeight = if (playerState.isPortraitVideo) {
+            val clampedPortraitAspect = playerState.videoAspectRatio.coerceIn(0.72f, 0.95f)
+            when {
+                isTabletTwoColumnWatch -> minOf(leftColumnWidth / clampedPortraitAspect, containerHeight * 0.68f)
+                isTabletPortraitWatch -> minOf(containerWidth / clampedPortraitAspect, containerHeight * 0.56f)
+                else -> minOf(containerWidth / clampedPortraitAspect, containerHeight * 0.68f)
+            }
+        } else {
+            when {
+                isTabletTwoColumnWatch -> minOf(leftColumnWidth * (9f / 16f), containerHeight * 0.68f)
+                isTabletPortraitWatch -> minOf(containerWidth * (9f / 16f), containerHeight * 0.42f)
+                else -> containerWidth * (9f / 16f)
+            }
         }
+        val expandedPlayerHeight by animateDpAsState(
+            targetValue = targetExpandedPlayerHeight,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "watch_adaptive_expanded_player_height"
+        )
         val expandedPlayerLeftX = 0.dp
         val expandedPlayerTopY = 0.dp
 

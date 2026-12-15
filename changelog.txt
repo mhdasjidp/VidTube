@@ -1,1 +1,1 @@
-- Removed the close (X) button next to the minimize button in the expanded video player to prevent accidental taps, while keeping minimize and the mini-player close button intact.
+- Added adaptive portrait video sizing (detected via WebView JS bridge) that smoothly expands inline vertical videos up to 68% of screen height, plus center-zone swipe-up to fullscreen, unzoomed fullscreen swipe-down exit, and true edge-to-edge portrait fullscreen for vertical videos.

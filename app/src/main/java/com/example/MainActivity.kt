@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity() {
         VidTubeMessagingService.syncTopicSubscriptionOnStartup(applicationContext)
         _pipEnabledState.value = isPipEnabled(applicationContext)
         _hdThumbnailsEnabledState.value = isHdThumbnailsEnabled(applicationContext)
+        _autoplayNextEnabledState.value = isAutoplayNextEnabled(applicationContext)
         handleUpdateNotificationIntent(intent)
 
         enableEdgeToEdge(
@@ -774,6 +775,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_IS_DARK_THEME = "is_dark_theme"
         private const val KEY_PIP_ENABLED = "pip_enabled"
         private const val KEY_HD_THUMBNAILS_ENABLED = "hd_thumbnails_enabled"
+        private const val KEY_AUTOPLAY_NEXT_ENABLED = "autoplay_next_enabled"
         private const val KEY_BACKGROUND_AUDIO_ENABLED = "background_audio_enabled"
 
         const val ACTION_PIP_TOGGLE_PLAY_PAUSE = "com.example.vidtube.action.PIP_TOGGLE_PLAY_PAUSE"
@@ -788,6 +790,9 @@ class MainActivity : ComponentActivity() {
 
         private val _hdThumbnailsEnabledState = MutableStateFlow(false)
         val hdThumbnailsEnabledState: StateFlow<Boolean> = _hdThumbnailsEnabledState.asStateFlow()
+
+        private val _autoplayNextEnabledState = MutableStateFlow(true)
+        val autoplayNextEnabledState: StateFlow<Boolean> = _autoplayNextEnabledState.asStateFlow()
 
         private val _isInPictureInPictureModeFlow = MutableStateFlow(false)
         val isInPictureInPictureModeFlow: StateFlow<Boolean> = _isInPictureInPictureModeFlow.asStateFlow()
@@ -828,6 +833,19 @@ class MainActivity : ComponentActivity() {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit().putBoolean(KEY_HD_THUMBNAILS_ENABLED, enabled).apply()
             _hdThumbnailsEnabledState.value = enabled
+        }
+
+        fun isAutoplayNextEnabled(context: Context): Boolean {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_AUTOPLAY_NEXT_ENABLED, true)
+            _autoplayNextEnabledState.value = enabled
+            return enabled
+        }
+
+        fun setAutoplayNextEnabled(context: Context, enabled: Boolean) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_AUTOPLAY_NEXT_ENABLED, enabled).apply()
+            _autoplayNextEnabledState.value = enabled
         }
 
         fun isBackgroundAudioEnabled(context: Context): Boolean {

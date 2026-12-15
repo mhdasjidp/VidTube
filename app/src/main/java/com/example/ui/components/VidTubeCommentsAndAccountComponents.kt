@@ -86,6 +86,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowRight
@@ -353,12 +354,14 @@ fun VidTubeOptionalAccountCardOverlay(
     val playerUiState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
     val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
     val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
+    val autoplayNextEnabled by MainActivity.autoplayNextEnabledState.collectAsStateWithLifecycle()
     val resumePlaybackEnabled by WatchProgressStore.resumeEnabled.collectAsStateWithLifecycle()
 
     LaunchedEffect(context) {
         NativeYouTubePlayerEngine.ensurePreferencesInitialized(context)
         MainActivity.isPipEnabled(context)
         MainActivity.isHdThumbnailsEnabled(context)
+        MainActivity.isAutoplayNextEnabled(context)
         WatchProgressStore.initialize(context)
         WatchProgressStore.isResumePlaybackEnabled(context)
     }
@@ -1215,6 +1218,83 @@ fun VidTubeOptionalAccountCardOverlay(
                                 checkedTrackColor = ShieldEmerald
                             ),
                             modifier = Modifier.testTag("vidtube_hd_thumbnails_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Autoplay Next toggle inside the Account / Settings sheet (default ON)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (autoplayNextEnabled) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            MainActivity.setAutoplayNextEnabled(
+                                context,
+                                !autoplayNextEnabled
+                            )
+                        }
+                        .testTag("vidtube_autoplay_next_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayCircle,
+                                contentDescription = null,
+                                tint = if (autoplayNextEnabled) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Autoplay Next",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Automatically play the next video when the current one ends",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = autoplayNextEnabled,
+                            onCheckedChange = { enabled ->
+                                MainActivity.setAutoplayNextEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_autoplay_next_switch")
                         )
                     }
                 }
