@@ -9641,7 +9641,7 @@ fun BravoNativeYouTubePlayer(
             modifier = Modifier
                 .fillMaxSize()
                 .align(Alignment.Center)
-                .zIndex(if (slotAIsForeground) 1f else 0f)
+                .zIndex(if (isShortsMode && slotAIsForeground) 0.2f else 0f)
         )
 
         // 1b. Scoped Secondary Shorts Preload WebView (Slot B) — mounted STRICTLY while Shorts is open,
@@ -9675,7 +9675,7 @@ fun BravoNativeYouTubePlayer(
                 modifier = Modifier
                     .fillMaxSize()
                     .align(Alignment.Center)
-                    .zIndex(if (slotBIsForeground) 1f else 0f)
+                    .zIndex(if (slotBIsForeground) 0.2f else 0f)
             )
         }
 
@@ -9702,6 +9702,7 @@ fun BravoNativeYouTubePlayer(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(1f)
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(Color(0xFF12161F), Color(0xFF0B0E14))
@@ -9910,6 +9911,7 @@ fun BravoNativeYouTubePlayer(
                         if (!change.pressed) {
                             if (mode == 0 && !change.isConsumed) {
                                 // Quick single tap
+                                change.consume()
                                 if (currentIsCompactMiniMode) {
                                     currentMiniTapCallback?.invoke()
                                 } else if (currentActiveInTreeMenu != InTreePlayerMenu.NONE) {
@@ -10067,6 +10069,7 @@ fun BravoNativeYouTubePlayer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(2f)
                     .background(Color.Transparent)
                     .then(buildPlayerGestureModifier(isControlsOverlayLayer = false))
                     .testTag("native_yt_tap_overlay")
@@ -10090,6 +10093,7 @@ fun BravoNativeYouTubePlayer(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(3f)
                     .graphicsLayer { alpha = controlsOverlayAlpha }
                     .background(if (shouldShowFullControls) Color(0x55000000) else Color.Transparent)
                     .then(
