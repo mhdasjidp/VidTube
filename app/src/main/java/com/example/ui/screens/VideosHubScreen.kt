@@ -2851,7 +2851,8 @@ fun VideosHubScreen(
                         loadFeed(category = fallbackCat, query = activeSearchQuery, forceRefresh = true)
                         onShowStatusNotice("Signed out — Browsing in Guest Mode")
                     }
-                }
+                },
+                onShowStatusNotice = onShowStatusNotice
             )
         }
 

@@ -16,10 +16,17 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -62,6 +69,7 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DataSaverOn
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -71,6 +79,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -331,7 +340,8 @@ fun VidTubeOptionalAccountCardOverlay(
     onDismiss: () -> Unit,
     onStartSignIn: () -> Unit,
     onSelectPersonalCategory: (VideoFeedCategory) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onShowStatusNotice: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -363,6 +373,7 @@ fun VidTubeOptionalAccountCardOverlay(
     var instantUpdateAlertsEnabled by remember(context) {
         mutableStateOf(VidTubeMessagingService.isInstantUpdateAlertsEnabled(context))
     }
+    var isAboutVidTubeVisible by remember { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -397,6 +408,7 @@ fun VidTubeOptionalAccountCardOverlay(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     BoxWithConstraints(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -1276,8 +1288,92 @@ fun VidTubeOptionalAccountCardOverlay(
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // "About VidTube" row at the very bottom of Settings
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { isAboutVidTubeVisible = true }
+                        .testTag("vidtube_settings_about_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "About VidTube",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "v${com.example.BuildConfig.VERSION_NAME} (Build ${com.example.BuildConfig.VERSION_CODE})",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = "Open About VidTube",
+                            tint = colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
             }
         }
+    }
+
+    AnimatedVisibility(
+        visible = isAboutVidTubeVisible,
+        enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+            scaleIn(
+                initialScale = 0.94f,
+                animationSpec = spring(
+                    dampingRatio = 0.86f,
+                    stiffness = Spring.StiffnessMedium
+                )
+            ),
+        exit = fadeOut(tween(140)) +
+            scaleOut(
+                targetScale = 0.96f,
+                animationSpec = tween(140)
+            ),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        VidTubeAboutOverlay(
+            onDismiss = { isAboutVidTubeVisible = false },
+            onShowStatusNotice = onShowStatusNotice
+        )
+    }
     }
 }
 

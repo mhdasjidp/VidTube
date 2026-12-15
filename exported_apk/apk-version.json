@@ -1,10 +1,8 @@
 {
-  "versionCode": 222,
-  "versionName": "1.0.222",
-  "publishedAt": "2026-12-15T01:50:45Z",
+  "versionCode": 225,
+  "versionName": "1.0.225",
+  "publishedAt": "2026-12-15T02:52:04Z",
   "changelog": [
-    "Enabled interactive liking and unliking on top-level comments and replies via YouTube session auth with optimistic UI updates and Guest sign-in prompt.",
-    "Fixed pull-to-refresh reliability across Home, Music, Subscriptions, Channel, and Playlist feeds with guaranteed state cleanup and fresh network reloads.",
-    "Removed the redundant top-right refresh button from app headers for a cleaner toolbar layout."
+    "Added an About VidTube section at the bottom of Settings that opens an in-tree dark frosted overlay with app details, dynamic version/build info, Free for everyone badge, and tappable developer contact email."
   ]
 }
