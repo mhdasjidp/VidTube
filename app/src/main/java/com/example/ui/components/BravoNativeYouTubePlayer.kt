@@ -88,6 +88,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
@@ -2070,6 +2071,9 @@ object NativeYouTubePlayerEngine {
                         }, 600);
                     }
                     checkFallbackFirstFrame(v);
+                    if (typeof window.__vidtubeScheduleAudioTrackPoll === 'function') {
+                        window.__vidtubeScheduleAudioTrackPoll(false);
+                    }
                     if (window.BravoPlayerBridge) {
                         window.BravoPlayerBridge.onStateChanged(1);
                     }
@@ -2672,88 +2676,197 @@ object NativeYouTubePlayerEngine {
                 audioTrackRetryTimers = [];
             }
 
+            function resolveAudioTrackPlayer() {
+                var candidates = [];
+                try {
+                    var mp = document.getElementById('movie_player');
+                    if (mp) candidates.push(mp);
+                } catch (_) {}
+                try {
+                    var h5 = document.querySelector('.html5-video-player');
+                    if (h5 && candidates.indexOf(h5) === -1) candidates.push(h5);
+                } catch (_) {}
+                try {
+                    if (window.bravoPlayer && candidates.indexOf(window.bravoPlayer) === -1) {
+                        candidates.push(window.bravoPlayer);
+                    }
+                } catch (_) {}
+                for (var i = 0; i < candidates.length; i++) {
+                    var p = candidates[i];
+                    if (p && typeof p.getAvailableAudioTracks === 'function') {
+                        return p;
+                    }
+                }
+                return candidates.length > 0 ? candidates[0] : null;
+            }
+
+            function extractAudioTrackVideoId(player) {
+                try {
+                    if (player && typeof player.getVideoData === 'function') {
+                        var vd = player.getVideoData();
+                        if (vd && typeof vd.video_id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(vd.video_id.trim())) {
+                            return vd.video_id.trim();
+                        }
+                    }
+                } catch (_) {}
+                try {
+                    if (expectedVideoId && /^[A-Za-z0-9_-]{11}$/.test(expectedVideoId)) {
+                        return expectedVideoId;
+                    }
+                    if (window.__bravoCurrentVideoId && /^[A-Za-z0-9_-]{11}$/.test(String(window.__bravoCurrentVideoId).trim())) {
+                        return String(window.__bravoCurrentVideoId).trim();
+                    }
+                    var embedMatch = location.pathname.match(/\/embed\/([A-Za-z0-9_-]{11})/);
+                    if (embedMatch && embedMatch[1]) return embedMatch[1];
+                    var qMatch = location.search.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+                    if (qMatch && qMatch[1]) return qMatch[1];
+                } catch (_) {}
+                return '';
+            }
+
+            function extractAudioTextValue(val) {
+                if (!val) return '';
+                if (typeof val === 'string') return val.trim();
+                if (typeof val === 'object') {
+                    if (typeof val.simpleText === 'string' && val.simpleText.trim()) {
+                        return val.simpleText.trim();
+                    }
+                    if (Array.isArray(val.runs) && val.runs.length > 0) {
+                        var joined = '';
+                        for (var r = 0; r < val.runs.length; r++) {
+                            if (val.runs[r] && typeof val.runs[r].text === 'string') {
+                                joined += val.runs[r].text;
+                            }
+                        }
+                        if (joined.trim()) return joined.trim();
+                    }
+                }
+                return '';
+            }
+
             function extractAudioTrackInfo(track, fallbackIdx) {
                 var name = '';
                 var id = '';
                 var isDefault = false;
-                if (!track) return { name: '', id: '', isDefault: false };
+                if (!track || typeof track !== 'object') return { name: '', id: '', isDefault: false };
                 try {
                     if (typeof track.getLanguageInfo === 'function') {
                         var langInfo = track.getLanguageInfo();
-                        if (langInfo) {
-                            if (typeof langInfo.name === 'string' && langInfo.name.trim()) {
-                                name = langInfo.name.trim();
-                            }
-                            if (typeof langInfo.id === 'string' && langInfo.id.trim()) {
-                                id = langInfo.id.trim();
-                            }
-                            if (langInfo.isDefault === true) {
-                                isDefault = true;
-                            }
+                        if (langInfo && typeof langInfo === 'object') {
+                            name = extractAudioTextValue(langInfo.name) || extractAudioTextValue(langInfo.displayName) || name;
+                            id = extractAudioTextValue(langInfo.id) || extractAudioTextValue(langInfo.languageCode) || id;
+                            if (langInfo.isDefault === true) isDefault = true;
                         }
                     }
                 } catch (_) {}
                 try {
                     if (!name) {
-                        var directName = track.displayName || track.name || track.languageName || '';
-                        if (typeof directName === 'string' && directName.trim()) {
-                            name = directName.trim();
-                        }
-                    }
-                    if (!id && typeof track.id === 'string' && track.id.trim()) {
-                        id = track.id.trim();
+                        name = extractAudioTextValue(track.displayName) ||
+                            extractAudioTextValue(track.name) ||
+                            extractAudioTextValue(track.languageName) || '';
                     }
                     if (track.isDefault === true || track.audioIsDefault === true) {
                         isDefault = true;
                     }
                 } catch (_) {}
-                // Fallback for minified/obfuscated internal YouTube AudioTrack wrapper objects
-                if (!name || !id) {
+                // Inspect Object.values(track) (up to depth 2) for YouTube's minified/obfuscated AudioTrackInfo descriptor
+                function scanNestedTrackObject(obj, depth) {
+                    if (!obj || typeof obj !== 'object' || depth > 2) return;
+                    var vals = [];
                     try {
-                        var keys = Object.keys(track);
-                        for (var k = 0; k < keys.length; k++) {
-                            var val = track[keys[k]];
-                            if (val && typeof val === 'object' && !Array.isArray(val)) {
-                                if (!name) {
-                                    var nestedName = val.name || val.displayName || val.languageName || '';
-                                    if (typeof nestedName === 'string' && nestedName.trim()) {
-                                        name = nestedName.trim();
-                                    }
-                                }
-                                if (!id && typeof val.id === 'string' && val.id.trim()) {
-                                    id = val.id.trim();
-                                }
-                                if (val.isDefault === true || val.audioIsDefault === true) {
-                                    isDefault = true;
-                                }
+                        vals = Object.values(obj);
+                    } catch (_) {
+                        try {
+                            var ks = Object.keys(obj);
+                            for (var ki = 0; ki < ks.length; ki++) vals.push(obj[ks[ki]]);
+                        } catch (__) {}
+                    }
+                    // Pass A: Prefer any nested object exposing BOTH .name/.displayName AND .id/.languageCode
+                    for (var i = 0; i < vals.length; i++) {
+                        var cand = vals[i];
+                        if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+                            var cName = extractAudioTextValue(cand.name) ||
+                                extractAudioTextValue(cand.displayName) ||
+                                extractAudioTextValue(cand.languageName);
+                            var cId = extractAudioTextValue(cand.id) || extractAudioTextValue(cand.languageCode);
+                            if (cName && cId) {
+                                if (!name) name = cName;
+                                if (!id) id = cId;
+                                if (cand.isDefault === true || cand.audioIsDefault === true) isDefault = true;
+                                return;
                             }
                         }
-                    } catch (_) {}
+                    }
+                    // Pass B: Accept single field match or descend one level deeper
+                    for (var j = 0; j < vals.length; j++) {
+                        var cand2 = vals[j];
+                        if (cand2 && typeof cand2 === 'object' && !Array.isArray(cand2)) {
+                            if (!name) {
+                                var lName = extractAudioTextValue(cand2.name) ||
+                                    extractAudioTextValue(cand2.displayName) ||
+                                    extractAudioTextValue(cand2.languageName);
+                                if (lName) name = lName;
+                            }
+                            if (!id) {
+                                var lId = extractAudioTextValue(cand2.id) || extractAudioTextValue(cand2.languageCode);
+                                if (lId) id = lId;
+                            }
+                            if (cand2.isDefault === true || cand2.audioIsDefault === true) isDefault = true;
+                            if ((!name || !id) && depth < 2) {
+                                scanNestedTrackObject(cand2, depth + 1);
+                            }
+                        }
+                    }
                 }
+                if (!name || !id) {
+                    try { scanNestedTrackObject(track, 1); } catch (_) {}
+                }
+                try {
+                    if (!id) {
+                        id = extractAudioTextValue(track.id) || extractAudioTextValue(track.languageCode) || '';
+                    }
+                } catch (_) {}
                 if (!name) {
                     name = id || ('Track ' + (fallbackIdx + 1));
                 }
                 return { name: name, id: id, isDefault: isDefault };
             }
 
+            function emitAudioTracksReport(vid, json) {
+                try {
+                    if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                        window.BravoPlayerBridge.onAudioTracksUpdated(String(vid || ''), json);
+                    }
+                } catch (_) {}
+                try {
+                    if (window.parent && window.parent !== window) {
+                        window.parent.postMessage(JSON.stringify({
+                            __vidtubeAudioTracksReported: true,
+                            videoId: String(vid || ''),
+                            tracksJson: json
+                        }), '*');
+                    }
+                } catch (_) {}
+            }
+
             function pollAndReportAudioTracks(forceReport) {
                 try {
-                    var player = document.getElementById('movie_player');
+                    var player = resolveAudioTrackPlayer();
                     if (!player || typeof player.getAvailableAudioTracks !== 'function') {
                         return 0;
                     }
-                    var vid = extractVideoKey(getActiveVideo());
-                    if (expectedVideoId && vid && vid !== 'default_video' && vid !== expectedVideoId) {
+                    var vid = extractAudioTrackVideoId(player);
+                    if (expectedVideoId && vid && vid !== expectedVideoId) {
                         return 0;
                     }
                     var tracks = player.getAvailableAudioTracks();
                     if (!Array.isArray(tracks) || tracks.length === 0) {
                         window.__vidtubeAudioTracks = [];
-                        if (forceReport && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                        if (forceReport) {
                             var emptySig = vid + '|0';
                             if (emptySig !== lastAudioTracksReportSig) {
                                 lastAudioTracksReportSig = emptySig;
-                                window.BravoPlayerBridge.onAudioTracksUpdated(String(vid || ''), '[]');
+                                emitAudioTracksReport(vid, '[]');
                             }
                         }
                         return 0;
@@ -2769,18 +2882,24 @@ object NativeYouTubePlayerEngine {
                         }
                     } catch (_) {}
                     var activeMeta = extractAudioTrackInfo(activeTrack, -1);
+                    var activeRawId = (activeTrack && activeTrack.id !== undefined && activeTrack.id !== null)
+                        ? String(activeTrack.id).trim()
+                        : '';
 
                     var payload = [];
                     var matchedActive = false;
                     for (var i = 0; i < tracks.length; i++) {
                         var t = tracks[i];
                         var meta = extractAudioTrackInfo(t, i);
+                        var rawId = (t && t.id !== undefined && t.id !== null) ? String(t.id).trim() : '';
                         var isActive = false;
                         if (activeTrack && t === activeTrack) {
                             isActive = true;
                         } else if (activeMeta.id && meta.id && activeMeta.id === meta.id) {
                             isActive = true;
-                        } else if (!activeMeta.id && activeMeta.name && meta.name && activeMeta.name === meta.name) {
+                        } else if (activeRawId && rawId && activeRawId === rawId) {
+                            isActive = true;
+                        } else if (activeMeta.name && meta.name && activeMeta.name === meta.name) {
                             isActive = true;
                         }
                         if (isActive) matchedActive = true;
@@ -2806,9 +2925,7 @@ object NativeYouTubePlayerEngine {
                     var sig = vid + '|' + json;
                     if (forceReport || sig !== lastAudioTracksReportSig) {
                         lastAudioTracksReportSig = sig;
-                        if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
-                            window.BravoPlayerBridge.onAudioTracksUpdated(String(vid || ''), json);
-                        }
+                        emitAudioTracksReport(vid, json);
                     }
                     return tracks.length;
                 } catch (_) {}
@@ -2821,16 +2938,21 @@ object NativeYouTubePlayerEngine {
                     lastAudioTracksReportSig = '';
                 }
                 clearAudioTrackRetryTimers();
-                var delays = [150, 650, 1500, 2800, 4500];
+                // Poll immediately and every 1s for up to 5s until tracks populate
+                var delays = [0, 1000, 2000, 3000, 4000, 5000];
+                var foundMultiple = false;
                 for (var i = 0; i < delays.length; i++) {
                     (function(delayMs, isLast) {
                         var tid = setTimeout(function() {
+                            if (foundMultiple) return;
                             var count = pollAndReportAudioTracks(isLast);
                             if (count > 1) {
-                                // One confirmation re-check in case active track settles slightly after load
+                                foundMultiple = true;
+                                clearAudioTrackRetryTimers();
+                                // One confirmation check 1s later in case active track settles after initial load
                                 var confirmId = setTimeout(function() {
                                     pollAndReportAudioTracks(false);
-                                }, 600);
+                                }, 1000);
                                 audioTrackRetryTimers.push(confirmId);
                             }
                         }, delayMs);
@@ -2838,6 +2960,8 @@ object NativeYouTubePlayerEngine {
                     })(delays[i], i === delays.length - 1);
                 }
             }
+
+            window.__vidtubeScheduleAudioTrackPoll = scheduleAudioTrackPolling;
 
             window.__vidtubePollAudioTracks = function() {
                 pollAndReportAudioTracks(true);
@@ -2847,7 +2971,7 @@ object NativeYouTubePlayerEngine {
                 var idx = Number(index);
                 if (!isFinite(idx) || idx < 0) return false;
                 idx = Math.floor(idx);
-                var player = document.getElementById('movie_player');
+                var player = resolveAudioTrackPlayer();
                 var tracks = window.__vidtubeAudioTracks;
                 if (!player || typeof player.setAudioTrack !== 'function') return false;
                 if (!Array.isArray(tracks) || idx >= tracks.length) {
@@ -2878,7 +3002,7 @@ object NativeYouTubePlayerEngine {
                 // Preserve playback position and playing state seamlessly after switching audio track
                 setTimeout(function() {
                     try {
-                        var p2 = document.getElementById('movie_player');
+                        var p2 = resolveAudioTrackPlayer();
                         var v2 = getActiveVideo();
                         if (savedTime > 0.5 && p2 && typeof p2.getCurrentTime === 'function') {
                             var nowTime = Number(p2.getCurrentTime()) || 0;
@@ -2901,11 +3025,11 @@ object NativeYouTubePlayerEngine {
                         }
                         pollAndReportAudioTracks(true);
                     } catch (_) {}
-                }, 180);
+                }, 200);
 
                 setTimeout(function() {
                     pollAndReportAudioTracks(true);
-                }, 650);
+                }, 700);
                 return true;
             };
 
@@ -2946,6 +3070,9 @@ object NativeYouTubePlayerEngine {
                         return;
                     }
                     if (data && data.__vidtubeTriggerDecoderWatchdog === true) {
+                        if (data.videoId && /^[A-Za-z0-9_-]{11}$/.test(String(data.videoId).trim())) {
+                            expectedVideoId = String(data.videoId).trim();
+                        }
                         var v = getActiveVideo();
                         checkAndReportFirstDecodedFrame(v, data.videoId);
                         scheduleDecoderWatchdog(data.videoId);
@@ -2953,7 +3080,14 @@ object NativeYouTubePlayerEngine {
                         return;
                     }
                     if (data && data.__vidtubePollAudioTracks === true) {
-                        pollAndReportAudioTracks(true);
+                        if (data.videoId && /^[A-Za-z0-9_-]{11}$/.test(String(data.videoId).trim())) {
+                            expectedVideoId = String(data.videoId).trim();
+                        }
+                        if (data.startPolling === true) {
+                            scheduleAudioTrackPolling(!!data.resetTracks);
+                        } else {
+                            pollAndReportAudioTracks(true);
+                        }
                         return;
                     }
                     if (data && data.__vidtubeSetAudioTrackCommand === true) {
@@ -4208,8 +4342,7 @@ object NativeYouTubePlayerEngine {
                 if (isShortsDualSlotActive && _activeShortsSlot.value != ShortsPlaybackSlot.SLOT_A) return@post
                 val current = _state.value
                 val cleanVid = reportedVideoId.trim()
-                if (cleanVid.isNotEmpty() &&
-                    cleanVid != "default_video" &&
+                if (cleanVid.length == 11 &&
                     !current.videoId.isNullOrBlank() &&
                     cleanVid != current.videoId
                 ) {
@@ -4236,6 +4369,11 @@ object NativeYouTubePlayerEngine {
                             }
                         }
                     }
+                }
+                // Never overwrite an already-detected multi-track list for the active video with an empty report
+                // (video switches clear availableAudioTracks directly in beginExtractionForVideo / playExtractedStream)
+                if (parsedTracks.isEmpty() && current.availableAudioTracks.size > 1) {
+                    return@post
                 }
                 if (parsedTracks != current.availableAudioTracks) {
                     _state.value = current.copy(availableAudioTracks = parsedTracks)
@@ -5698,6 +5836,15 @@ object NativeYouTubePlayerEngine {
                                         activeLang
                                     );
                                 }
+                            } else if (data && data.__vidtubeAudioTracksReported === true) {
+                                var reportedVid = String(data.videoId || window.__bravoCurrentVideoId || '').trim();
+                                var reportedTracksJson = (typeof data.tracksJson === 'string') ? data.tracksJson : '[]';
+                                if (reportedTracksJson.length > 2) {
+                                    window.__vidtubeAudioTracksReceivedForVid = reportedVid || String(window.__bravoCurrentVideoId || '');
+                                }
+                                if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                                    window.BravoPlayerBridge.onAudioTracksUpdated(reportedVid, reportedTracksJson);
+                                }
                             } else if (data && data.__vidtubeRequestDecoderSeekRecovery === true) {
                                 var recVid = String(data.videoId || window.__bravoCurrentVideoId || '').trim();
                                 var seekSec = Number(data.seekSec);
@@ -6393,10 +6540,219 @@ object NativeYouTubePlayerEngine {
 
                     window.bravoSetCaptions = window.__vidtubeSetCaptions;
 
+                    window.__vidtubeOuterAudioTracks = [];
+                    window.__vidtubeOuterAudioPollTimers = [];
+                    window.__vidtubeAudioTracksReceivedForVid = '';
+
+                    function clearOuterAudioPollTimers() {
+                        var arr = window.__vidtubeOuterAudioPollTimers || [];
+                        for (var i = 0; i < arr.length; i++) {
+                            try { clearTimeout(arr[i]); } catch (_) {}
+                        }
+                        window.__vidtubeOuterAudioPollTimers = [];
+                    }
+
+                    function extractOuterAudioText(val) {
+                        if (!val) return '';
+                        if (typeof val === 'string') return val.trim();
+                        if (typeof val === 'object') {
+                            if (typeof val.simpleText === 'string' && val.simpleText.trim()) return val.simpleText.trim();
+                            if (Array.isArray(val.runs) && val.runs.length > 0) {
+                                var s = '';
+                                for (var r = 0; r < val.runs.length; r++) {
+                                    if (val.runs[r] && typeof val.runs[r].text === 'string') s += val.runs[r].text;
+                                }
+                                if (s.trim()) return s.trim();
+                            }
+                        }
+                        return '';
+                    }
+
+                    function extractOuterAudioTrackInfo(track, fallbackIdx) {
+                        var name = '';
+                        var id = '';
+                        var isDefault = false;
+                        if (!track || typeof track !== 'object') return { name: '', id: '', isDefault: false };
+                        try {
+                            if (typeof track.getLanguageInfo === 'function') {
+                                var li = track.getLanguageInfo();
+                                if (li && typeof li === 'object') {
+                                    name = extractOuterAudioText(li.name) || extractOuterAudioText(li.displayName) || name;
+                                    id = extractOuterAudioText(li.id) || extractOuterAudioText(li.languageCode) || id;
+                                    if (li.isDefault === true) isDefault = true;
+                                }
+                            }
+                        } catch (_) {}
+                        try {
+                            if (!name) {
+                                name = extractOuterAudioText(track.displayName) ||
+                                    extractOuterAudioText(track.name) ||
+                                    extractOuterAudioText(track.languageName) || '';
+                            }
+                            if (track.isDefault === true || track.audioIsDefault === true) isDefault = true;
+                        } catch (_) {}
+                        function scanObj(obj, depth) {
+                            if (!obj || typeof obj !== 'object' || depth > 2) return;
+                            var vals = [];
+                            try { vals = Object.values(obj); } catch (_) {
+                                try {
+                                    var ks = Object.keys(obj);
+                                    for (var ki = 0; ki < ks.length; ki++) vals.push(obj[ks[ki]]);
+                                } catch (__) {}
+                            }
+                            for (var i = 0; i < vals.length; i++) {
+                                var c = vals[i];
+                                if (c && typeof c === 'object' && !Array.isArray(c)) {
+                                    var cn = extractOuterAudioText(c.name) || extractOuterAudioText(c.displayName) || extractOuterAudioText(c.languageName);
+                                    var ci = extractOuterAudioText(c.id) || extractOuterAudioText(c.languageCode);
+                                    if (cn && ci) {
+                                        if (!name) name = cn;
+                                        if (!id) id = ci;
+                                        if (c.isDefault === true || c.audioIsDefault === true) isDefault = true;
+                                        return;
+                                    }
+                                }
+                            }
+                            for (var j = 0; j < vals.length; j++) {
+                                var c2 = vals[j];
+                                if (c2 && typeof c2 === 'object' && !Array.isArray(c2)) {
+                                    if (!name) {
+                                        var ln = extractOuterAudioText(c2.name) || extractOuterAudioText(c2.displayName) || extractOuterAudioText(c2.languageName);
+                                        if (ln) name = ln;
+                                    }
+                                    if (!id) {
+                                        var li2 = extractOuterAudioText(c2.id) || extractOuterAudioText(c2.languageCode);
+                                        if (li2) id = li2;
+                                    }
+                                    if (c2.isDefault === true || c2.audioIsDefault === true) isDefault = true;
+                                    if ((!name || !id) && depth < 2) scanObj(c2, depth + 1);
+                                }
+                            }
+                        }
+                        if (!name || !id) {
+                            try { scanObj(track, 1); } catch (_) {}
+                        }
+                        try {
+                            if (!id) id = extractOuterAudioText(track.id) || extractOuterAudioText(track.languageCode) || '';
+                        } catch (_) {}
+                        if (!name) name = id || ('Track ' + (fallbackIdx + 1));
+                        return { name: name, id: id, isDefault: isDefault };
+                    }
+
+                    function pollOuterYtPlayerAudioTracks() {
+                        var candidates = [];
+                        if (window.bravoPlayer) candidates.push(window.bravoPlayer);
+                        try {
+                            var mp = document.getElementById('movie_player');
+                            if (mp && candidates.indexOf(mp) === -1) candidates.push(mp);
+                        } catch (_) {}
+                        for (var c = 0; c < candidates.length; c++) {
+                            var p = candidates[c];
+                            if (!p || typeof p.getAvailableAudioTracks !== 'function') continue;
+                            try {
+                                var tracks = p.getAvailableAudioTracks();
+                                if (!Array.isArray(tracks) || tracks.length === 0) continue;
+                                window.__vidtubeOuterAudioTracks = tracks;
+                                var activeTrack = (typeof p.getAudioTrack === 'function') ? p.getAudioTrack() : null;
+                                var activeMeta = extractOuterAudioTrackInfo(activeTrack, -1);
+                                var activeRawId = (activeTrack && activeTrack.id !== undefined && activeTrack.id !== null)
+                                    ? String(activeTrack.id).trim() : '';
+                                var payload = [];
+                                var matchedActive = false;
+                                for (var i = 0; i < tracks.length; i++) {
+                                    var t = tracks[i];
+                                    var meta = extractOuterAudioTrackInfo(t, i);
+                                    var rawId = (t && t.id !== undefined && t.id !== null) ? String(t.id).trim() : '';
+                                    var isActive = (activeTrack && t === activeTrack) ||
+                                        (!!activeMeta.id && !!meta.id && activeMeta.id === meta.id) ||
+                                        (!!activeRawId && !!rawId && activeRawId === rawId) ||
+                                        (!!activeMeta.name && !!meta.name && activeMeta.name === meta.name);
+                                    if (isActive) matchedActive = true;
+                                    payload.push({ index: i, name: meta.name, id: meta.id, isActive: isActive });
+                                }
+                                if (!matchedActive && payload.length > 0) {
+                                    var defIdx = 0;
+                                    for (var j = 0; j < tracks.length; j++) {
+                                        if (extractOuterAudioTrackInfo(tracks[j], j).isDefault) {
+                                            defIdx = j;
+                                            break;
+                                        }
+                                    }
+                                    payload[defIdx].isActive = true;
+                                }
+                                var vid = String(window.__bravoCurrentVideoId || '').trim();
+                                var json = JSON.stringify(payload);
+                                if (tracks.length > 1) {
+                                    window.__vidtubeAudioTracksReceivedForVid = vid;
+                                }
+                                if (window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onAudioTracksUpdated === 'function') {
+                                    window.BravoPlayerBridge.onAudioTracksUpdated(vid, json);
+                                }
+                                return tracks.length;
+                            } catch (_) {}
+                        }
+                        return 0;
+                    }
+
+                    function postAudioTrackPollToIframes(startPolling, resetTracks) {
+                        try {
+                            var frames = document.querySelectorAll('iframe');
+                            var msg = JSON.stringify({
+                                __vidtubePollAudioTracks: true,
+                                videoId: String(window.__bravoCurrentVideoId || '').trim(),
+                                startPolling: !!startPolling,
+                                resetTracks: !!resetTracks
+                            });
+                            for (var i = 0; i < frames.length; i++) {
+                                if (frames[i] && frames[i].contentWindow) {
+                                    frames[i].contentWindow.postMessage(msg, '*');
+                                }
+                            }
+                        } catch (_) {}
+                    }
+
+                    function scheduleOuterAudioTrackPolling(resetTracks) {
+                        var targetVid = String(window.__bravoCurrentVideoId || '').trim();
+                        if (resetTracks) {
+                            window.__vidtubeOuterAudioTracks = [];
+                            window.__vidtubeAudioTracksReceivedForVid = '';
+                        }
+                        clearOuterAudioPollTimers();
+                        postAudioTrackPollToIframes(true, !!resetTracks);
+                        var delays = [0, 1000, 2000, 3000, 4000, 5000];
+                        for (var i = 0; i < delays.length; i++) {
+                            (function(delayMs) {
+                                var tid = setTimeout(function() {
+                                    if (targetVid && String(window.__bravoCurrentVideoId || '').trim() !== targetVid) return;
+                                    var outerCount = pollOuterYtPlayerAudioTracks();
+                                    if (outerCount > 1) {
+                                        clearOuterAudioPollTimers();
+                                        return;
+                                    }
+                                    if (window.__vidtubeAudioTracksReceivedForVid !== targetVid || !targetVid) {
+                                        postAudioTrackPollToIframes(false, false);
+                                    }
+                                }, delayMs);
+                                window.__vidtubeOuterAudioPollTimers.push(tid);
+                            })(delays[i]);
+                        }
+                    }
+
                     window.__vidtubeSetAudioTrack = function(index) {
                         var idx = Number(index);
                         if (!isFinite(idx) || idx < 0) return false;
                         idx = Math.floor(idx);
+                        var handledOuter = false;
+                        try {
+                            var outerTracks = window.__vidtubeOuterAudioTracks;
+                            var p = window.bravoPlayer || document.getElementById('movie_player');
+                            if (p && typeof p.setAudioTrack === 'function' && Array.isArray(outerTracks) && idx < outerTracks.length && outerTracks[idx]) {
+                                p.setAudioTrack(outerTracks[idx]);
+                                handledOuter = true;
+                                setTimeout(function() { pollOuterYtPlayerAudioTracks(); }, 250);
+                                setTimeout(function() { pollOuterYtPlayerAudioTracks(); }, 750);
+                            }
+                        } catch (_) {}
                         try {
                             var frames = document.querySelectorAll('iframe');
                             var msg = JSON.stringify({
@@ -6410,19 +6766,12 @@ object NativeYouTubePlayerEngine {
                             }
                             return true;
                         } catch (_) {}
-                        return false;
+                        return handledOuter;
                     };
 
                     window.__vidtubePollAudioTracks = function() {
-                        try {
-                            var frames = document.querySelectorAll('iframe');
-                            var msg = JSON.stringify({ __vidtubePollAudioTracks: true });
-                            for (var i = 0; i < frames.length; i++) {
-                                if (frames[i] && frames[i].contentWindow) {
-                                    frames[i].contentWindow.postMessage(msg, '*');
-                                }
-                            }
-                        } catch (_) {}
+                        pollOuterYtPlayerAudioTracks();
+                        postAudioTrackPollToIframes(false, false);
                     };
 
                     window.bravoSetQuality = function(level, skipSeekFlush) {
@@ -6777,6 +7126,7 @@ object NativeYouTubePlayerEngine {
                                 window.__vidtubeSetCaptions(false);
                                 window.enforceBravoUnmute();
                                 startFirstFrameWatcher();
+                                scheduleOuterAudioTrackPolling(true);
                             }
                         }
 
@@ -6868,6 +7218,7 @@ object NativeYouTubePlayerEngine {
                                             event.target.playVideo();
                                         }
                                         startFirstFrameWatcher();
+                                        scheduleOuterAudioTrackPolling(true);
                                         if (window.__vidtubeIsLive) {
                                             startLiveStallWatcher();
                                         }
@@ -6883,6 +7234,7 @@ object NativeYouTubePlayerEngine {
                                         window.__vidtubeCaptionsEnabled,
                                         window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode
                                     );
+                                    scheduleOuterAudioTrackPolling(false);
                                 },
                                 onStateChange: function(event) {
                                     if (event.data === 1 || event.data === 3 || event.data === 5) {
@@ -6963,6 +7315,7 @@ object NativeYouTubePlayerEngine {
                                                 }
                                             }
                                         } catch (_) {}
+                                        scheduleOuterAudioTrackPolling(false);
                                         reportAvailableQualities(event.target);
                                         reportActiveVideoMetadata(event.target);
                                         detectAndReportLiveStatus(event.target);
@@ -9956,9 +10309,7 @@ fun BravoNativeYouTubePlayer(
     // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
     BackHandler(enabled = !isShortsMode && (playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE)) {
         markControlInteraction()
-        if (activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
-            activeInTreeMenu = InTreePlayerMenu.QUALITY
-        } else if (activeInTreeMenu != InTreePlayerMenu.NONE) {
+        if (activeInTreeMenu != InTreePlayerMenu.NONE) {
             activeInTreeMenu = InTreePlayerMenu.NONE
         } else {
             NativeYouTubePlayerEngine.setFullscreen(false)
@@ -10651,6 +11002,59 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
 
+                        // Multi-Language Audio Track Selector Pill (shown alongside CC, Quality & Speed when > 1 track)
+                        if (playerState.availableAudioTracks.size > 1) {
+                            val audioTrackMenuOpen = activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
+                            val audioTrackPillLabel = if (playerState.isFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
+                                playerState.activeAudioTrackLabel.split(" ").firstOrNull().orEmpty().take(10).ifBlank { "Audio" }
+                            } else {
+                                "Audio"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (audioTrackMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (audioTrackMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                ),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        markControlInteraction()
+                                        activeInTreeMenu = if (audioTrackMenuOpen) {
+                                            InTreePlayerMenu.NONE
+                                        } else {
+                                            InTreePlayerMenu.AUDIO_TRACK
+                                        }
+                                    }
+                                    .testTag("native_yt_audio_track_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.RecordVoiceOver,
+                                        contentDescription = "Audio Track",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = audioTrackPillLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        ),
+                                        color = Color.White,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+
                         // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
                         val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
                         Surface(
@@ -11144,18 +11548,21 @@ fun BravoNativeYouTubePlayer(
                             }
                         }
 
-                        if (activeInTreeMenu != InTreePlayerMenu.AUDIO_TRACK) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        // In-Tree Tab Switcher: Subtitles | Quality | Speed
+                        // In-Tree Tab Switcher: Subtitles | Quality | [Audio] | Speed
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            listOf(
-                                InTreePlayerMenu.SUBTITLES to "Subtitles",
-                                InTreePlayerMenu.QUALITY to "Quality",
-                                InTreePlayerMenu.SPEED to "Speed"
-                            ).forEach { (menuTab, tabTitle) ->
+                            val menuTabs = buildList {
+                                add(InTreePlayerMenu.SUBTITLES to "Subtitles")
+                                add(InTreePlayerMenu.QUALITY to "Quality")
+                                if (playerState.availableAudioTracks.size > 1) {
+                                    add(InTreePlayerMenu.AUDIO_TRACK to "Audio")
+                                }
+                                add(InTreePlayerMenu.SPEED to "Speed")
+                            }
+                            menuTabs.forEach { (menuTab, tabTitle) ->
                                 val isTabSelected = activeInTreeMenu == menuTab
                                 val tabBgColor by animateColorAsState(
                                     targetValue = if (isTabSelected) Color(0xCC11161F) else playerPanelChipUnselected,
@@ -11195,7 +11602,6 @@ fun BravoNativeYouTubePlayer(
                                     }
                                 }
                             }
-                        }
                         }
 
                         Spacer(modifier = Modifier.height(6.dp))
