@@ -50,9 +50,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
-import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -122,7 +119,6 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
@@ -4326,8 +4322,6 @@ private fun NativeVideoWatchOverlay(
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     }
     val lastReportedPipSourceRect = remember { AndroidRect() }
-    var pipOverlayControlsVisible by remember(item.videoId) { mutableStateOf(true) }
-    var pipOverlayInteractionTick by remember(item.videoId) { mutableLongStateOf(System.currentTimeMillis()) }
     var showGuestLikePrompt by remember(item.videoId, authState.isSignedIn) { mutableStateOf(false) }
     var dislikeCountText by remember(item.videoId) {
         mutableStateOf(ReturnYouTubeDislikeRepository.getCachedFormattedDislikes(item.videoId))
@@ -4357,23 +4351,6 @@ private fun NativeVideoWatchOverlay(
             val fetchedDesc = YouTubeVideoDescriptionRepository.fetchDescription(item.videoId)
             videoDescription = fetchedDesc
             isLoadingDescription = false
-        }
-    }
-
-    LaunchedEffect(
-        pipOverlayControlsVisible,
-        playerState.isPlaying,
-        playerState.isInTreeMenuOpen,
-        pipOverlayInteractionTick,
-        isInPipMode
-    ) {
-        if (!isInPipMode &&
-            pipOverlayControlsVisible &&
-            playerState.isPlaying &&
-            !playerState.isInTreeMenuOpen
-        ) {
-            delay(3500L)
-            pipOverlayControlsVisible = false
         }
     }
 
@@ -5455,69 +5432,28 @@ private fun NativeVideoWatchOverlay(
 
         val currentIsInPipMode by rememberUpdatedState(isInPipMode)
         val currentIsFullyMinimizedForPip by rememberUpdatedState(isFullyMinimized)
-        val currentIsInTreeMenuOpenForPip by rememberUpdatedState(playerState.isInTreeMenuOpen)
-        val topControlBandPx = with(density) { 44.dp.toPx() }
-        val bottomControlBandPx = with(density) { 56.dp.toPx() }
-        val tapSlopPx = with(density) { 18.dp.toPx() }
 
-        val pipBoundsAndTapObserverModifier = Modifier
-            .onGloballyPositioned { coordinates ->
-                if (currentIsInPipMode || currentIsFullyMinimizedForPip || !coordinates.isAttached) return@onGloballyPositioned
-                val windowBounds = coordinates.boundsInWindow()
-                val left = windowBounds.left.roundToInt()
-                val top = windowBounds.top.roundToInt()
-                val right = windowBounds.right.roundToInt()
-                val bottom = windowBounds.bottom.roundToInt()
-                if (right > left && bottom > top &&
-                    (lastReportedPipSourceRect.left != left ||
-                        lastReportedPipSourceRect.top != top ||
-                        lastReportedPipSourceRect.right != right ||
-                        lastReportedPipSourceRect.bottom != bottom)
-                ) {
-                    lastReportedPipSourceRect.set(left, top, right, bottom)
-                    (context as? MainActivity)?.updatePipSourceRect(AndroidRect(lastReportedPipSourceRect))
-                }
+        val pipBoundsObserverModifier = Modifier.onGloballyPositioned { coordinates ->
+            if (currentIsInPipMode || currentIsFullyMinimizedForPip || !coordinates.isAttached) return@onGloballyPositioned
+            val windowBounds = coordinates.boundsInWindow()
+            val left = windowBounds.left.roundToInt()
+            val top = windowBounds.top.roundToInt()
+            val right = windowBounds.right.roundToInt()
+            val bottom = windowBounds.bottom.roundToInt()
+            if (right > left && bottom > top &&
+                (lastReportedPipSourceRect.left != left ||
+                    lastReportedPipSourceRect.top != top ||
+                    lastReportedPipSourceRect.right != right ||
+                    lastReportedPipSourceRect.bottom != bottom)
+            ) {
+                lastReportedPipSourceRect.set(left, top, right, bottom)
+                (context as? MainActivity)?.updatePipSourceRect(AndroidRect(lastReportedPipSourceRect))
             }
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    var downX = 0f
-                    var downY = 0f
-                    var trackingDown = false
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val firstChange = event.changes.firstOrNull() ?: continue
-                        if (firstChange.changedToDownIgnoreConsumed()) {
-                            downX = firstChange.position.x
-                            downY = firstChange.position.y
-                            trackingDown = true
-                        } else if (trackingDown && firstChange.changedToUpIgnoreConsumed()) {
-                            trackingDown = false
-                            if (!currentIsInPipMode && !currentIsFullyMinimizedForPip) {
-                                val dx = kotlin.math.abs(firstChange.position.x - downX)
-                                val dy = kotlin.math.abs(firstChange.position.y - downY)
-                                if (dx <= tapSlopPx && dy <= tapSlopPx) {
-                                    val inMiddleBand = downY > topControlBandPx &&
-                                        downY < (size.height - bottomControlBandPx)
-                                    val inPipButtonHitZone = downX >= (size.width - with(density) { 52.dp.toPx() }) &&
-                                        downY in with(density) { 38.dp.toPx() }..with(density) { 86.dp.toPx() }
-                                    if (!inPipButtonHitZone) {
-                                        if (inMiddleBand && !currentIsInTreeMenuOpenForPip) {
-                                            pipOverlayControlsVisible = !pipOverlayControlsVisible
-                                        } else {
-                                            pipOverlayControlsVisible = true
-                                        }
-                                        pipOverlayInteractionTick = System.currentTimeMillis()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        }
 
         Box(
             contentAlignment = Alignment.Center,
-            modifier = playerBoxModifier.then(pipBoundsAndTapObserverModifier)
+            modifier = playerBoxModifier.then(pipBoundsObserverModifier)
         ) {
             BravoNativeYouTubePlayer(
                 tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
@@ -5545,60 +5481,12 @@ private fun NativeVideoWatchOverlay(
                     if (!isInPipMode && !isShortsOverlayMode) {
                         onExpandFromMiniPlayer()
                     }
+                },
+                showManualPipButton = isPipSupported && pipEnabled,
+                onEnterPip = {
+                    (context as? MainActivity)?.enterVidTubePip()
                 }
             )
-
-            val shouldShowManualPipButton = isPipSupported &&
-                pipEnabled &&
-                !isInPipMode &&
-                !isShortsOverlayMode &&
-                !isCompactMiniModeForPlayer &&
-                !isFullyMinimized &&
-                !playerState.isAudioOnlyMode &&
-                !playerState.isInTreeMenuOpen &&
-                playerState.isVideoReadyForDisplay &&
-                (pipOverlayControlsVisible || !playerState.isPlaying)
-            val manualPipButtonAlpha by animateFloatAsState(
-                targetValue = if (shouldShowManualPipButton) 1f else 0f,
-                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                label = "watch_manual_pip_button_alpha"
-            )
-
-            if (manualPipButtonAlpha > 0.005f) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 38.dp, end = 2.dp)
-                        .size(48.dp)
-                        .graphicsLayer { alpha = manualPipButtonAlpha }
-                        .clickable(
-                            enabled = shouldShowManualPipButton,
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            pipOverlayInteractionTick = System.currentTimeMillis()
-                            (context as? MainActivity)?.enterVidTubePip()
-                        }
-                        .testTag("watch_pip_button")
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xCC11161F),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.PictureInPictureAlt,
-                                contentDescription = "Picture-in-Picture",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
-            }
         }
 
         // Layer 2 (Thumbnail-Only Rounded Mini-Player Card — Zero Live Video Behind Mini-Player):

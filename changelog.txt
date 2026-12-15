@@ -1,1 +1,1 @@
-- Added smooth fullscreen-only 2-finger pinch-to-zoom (1.0x–4.0x with Original and Zoomed to fill snaps, GPU graphicsLayer scaling, auto-fading top zoom badge, and automatic reset on fullscreen exit or video change).
+- Moved the floating Picture-in-Picture (PiP) button inside the main video player controls overlay so it fades in and out in lockstep with all other controls (both while playing and paused).

@@ -89,6 +89,7 @@ import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
@@ -10196,7 +10197,9 @@ fun BravoNativeYouTubePlayer(
     isShortsMode: Boolean = false,
     onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
     onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
-    onCompactMiniPlayerTap: (() -> Unit)? = null
+    onCompactMiniPlayerTap: (() -> Unit)? = null,
+    showManualPipButton: Boolean = false,
+    onEnterPip: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
@@ -11525,6 +11528,49 @@ fun BravoNativeYouTubePlayer(
                         .align(Alignment.BottomCenter)
                         .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)
                 )
+
+                // Floating Picture-in-Picture (PiP) button inside the same controls overlay so it fades
+                // in/out in exact lockstep with all other player controls (both while playing and paused)
+                if (showManualPipButton &&
+                    onEnterPip != null &&
+                    !isInPipMode &&
+                    !playerState.isAudioOnlyMode &&
+                    activeInTreeMenu == InTreePlayerMenu.NONE &&
+                    playerState.isVideoReadyForDisplay
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 38.dp, end = 2.dp)
+                            .size(48.dp)
+                            .clickable(
+                                enabled = shouldShowFullControls,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                markControlInteraction()
+                                onEnterPip()
+                            }
+                            .testTag("watch_pip_button")
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = playerPillFill,
+                            border = BorderStroke(1.dp, playerPillBorder),
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PictureInPictureAlt,
+                                    contentDescription = "Picture-in-Picture",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
