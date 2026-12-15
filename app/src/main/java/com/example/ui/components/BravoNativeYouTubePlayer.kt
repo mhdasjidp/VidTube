@@ -7882,6 +7882,7 @@ fun BravoNativeYouTubePlayer(
     modifier: Modifier = Modifier,
     isCompactMiniMode: Boolean = false,
     isFullyMinimized: Boolean = false,
+    isShortsMode: Boolean = false,
     onPortraitVerticalDragDelta: ((deltaPx: Float) -> Unit)? = null,
     onPortraitVerticalDragEnd: ((velocityPxPerSec: Float) -> Unit)? = null,
     onCompactMiniPlayerTap: (() -> Unit)? = null
@@ -7986,7 +7987,7 @@ fun BravoNativeYouTubePlayer(
     }
 
     // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
-    BackHandler(enabled = playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE) {
+    BackHandler(enabled = !isShortsMode && (playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE)) {
         markControlInteraction()
         if (activeInTreeMenu != InTreePlayerMenu.NONE) {
             activeInTreeMenu = InTreePlayerMenu.NONE
@@ -8104,7 +8105,8 @@ fun BravoNativeYouTubePlayer(
         )
 
         // Shared controls visibility & smooth cross-fade alpha (auto-hides in Audio-Only mode too)
-        val shouldShowFullControls = !isCompactMiniMode &&
+        val shouldShowFullControls = !isShortsMode &&
+            !isCompactMiniMode &&
             !isFullyMinimized &&
             (controlsVisible || !playerState.isPlaying || playerState.showReconnectLivePill || playerState.isLiveStreamEnded) &&
             (playerState.isVideoReadyForDisplay || playerState.isPlaying)
@@ -8486,7 +8488,7 @@ fun BravoNativeYouTubePlayer(
         }
 
         // 3. Transparent Tap-Anywhere, Brightness/Volume Swipe, Hold-for-2x & Portrait Minimize Gesture Catcher
-        if (!isFullyMinimized) {
+        if (!isFullyMinimized && !isShortsMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -8970,7 +8972,8 @@ fun BravoNativeYouTubePlayer(
         // 5. In-Tree Compose Box Overlay Panel for Video Quality, Subtitles & Playback Speed
         //    (Zero separate Android PopupWindow/Dialog — status bar NEVER pops out and video alignment NEVER shifts!)
         AnimatedVisibility(
-            visible = !isCompactMiniMode &&
+            visible = !isShortsMode &&
+                !isCompactMiniMode &&
                 activeInTreeMenu != InTreePlayerMenu.NONE &&
                 (playerState.isVideoReadyForDisplay || playerState.stream != null),
             enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
@@ -9609,15 +9612,18 @@ fun BravoNativeYouTubePlayer(
         //    Isolated in a leaf composable so 500ms progress polling never recomposes the root player,
         //    and hard-guarded to force-dismiss whenever `isVideoReadyForDisplay`, `isPlaying`, or
         //    `currentTimeSeconds > 0.3f` (`positionMs > 300L`).
-        BravoVideoLoadingCurtainOverlay(
-            playerState = playerState,
-            isCompactMiniMode = isCompactMiniMode,
-            coolEcoMode = coolEcoMode,
-            tabId = tabId,
-            playerPillActiveEmerald = playerPillActiveEmerald,
-            playerPanelChipUnselected = playerPanelChipUnselected,
-            onSwitchToWebPlayer = onSwitchToWebPlayer
-        )
+        //    Skipped in Shorts mode where VidTubeShortsOverlay renders the 0ms-snap full-screen Coil thumbnail curtain.
+        if (!isShortsMode) {
+            BravoVideoLoadingCurtainOverlay(
+                playerState = playerState,
+                isCompactMiniMode = isCompactMiniMode,
+                coolEcoMode = coolEcoMode,
+                tabId = tabId,
+                playerPillActiveEmerald = playerPillActiveEmerald,
+                playerPanelChipUnselected = playerPanelChipUnselected,
+                onSwitchToWebPlayer = onSwitchToWebPlayer
+            )
+        }
 
         // Centered Dark Frosted Brightness / Volume Gesture HUD Pill (visible while dragging + 600ms after release)
         AnimatedVisibility(

@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.lerp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -97,6 +98,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -204,6 +206,7 @@ import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
+import com.example.browser.ShortFeedItem
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
 import com.example.browser.VideoFeedCategory
@@ -217,6 +220,7 @@ import com.example.browser.YouTubeChannelRepository
 import com.example.browser.YouTubeCommentItem
 import com.example.browser.YouTubeFeedRepository
 import com.example.browser.YouTubeQualityOption
+import com.example.browser.YouTubeShortsRepository
 import com.example.browser.YouTubeStreamExtractor
 import com.example.browser.YouTubeVideoDescriptionRepository
 import com.example.ui.components.BravoNativeYouTubePlayer
@@ -232,6 +236,7 @@ import com.example.ui.components.VidTubeInTreeCommentsPanel
 import com.example.ui.components.VidTubeLogoMark
 import com.example.ui.components.VidTubeOptionalAccountCardOverlay
 import com.example.ui.components.VidTubeOptionalGoogleSignInOverlay
+import com.example.ui.components.VidTubeShortsOverlay
 import com.example.ui.components.VidTubeSubscribedChannelsStrip
 import com.example.ui.components.VidTubeTopBarAccountButton
 import com.example.ui.components.VideoCommentsUiState
@@ -423,6 +428,21 @@ fun VideosHubScreen(
 
     // Active Channel Page state (renders smoothly beneath Watch/Mini-Player overlay)
     var activeChannelTarget by remember { mutableStateOf<ChannelTarget?>(null) }
+
+    // Native VerticalPager Shorts Viewer state (reuses single permanently mounted BackgroundAwareWebView)
+    var isShortsViewerOpen by remember { mutableStateOf(false) }
+    var shortsItems by remember { mutableStateOf<List<ShortFeedItem>>(emptyList()) }
+    var shortsContinuationToken by remember { mutableStateOf<String?>(null) }
+    var isLoadingShortsInitial by remember { mutableStateOf(false) }
+    var isLoadingShortsMore by remember { mutableStateOf(false) }
+    var shortsErrorMessage by remember { mutableStateOf<String?>(null) }
+    var shortsLoadJob by remember { mutableStateOf<Job?>(null) }
+    var shortsPaginationJob by remember { mutableStateOf<Job?>(null) }
+    val hydratingShortIds = remember { mutableSetOf<String>() }
+    var preShortsWatchItem by remember { mutableStateOf<VideoFeedItem?>(null) }
+    var preShortsWasExpanded by remember { mutableStateOf(false) }
+    var preShortsWasMusicSession by remember { mutableStateOf(false) }
+    var preShortsWasAudioOnly by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -1817,18 +1837,234 @@ fun VideosHubScreen(
         return true
     }
 
+    fun playShortInSingleWebView(short: ShortFeedItem, forceReload: Boolean = false) {
+        if (short.videoId.isBlank()) return
+        val videoItem = short.toVideoFeedItem()
+        val alreadyActive = !forceReload &&
+            NativeYouTubePlayerEngine.state.value.videoId == short.videoId &&
+            activeWatchItem?.videoId == short.videoId &&
+            !NativeYouTubePlayerEngine.state.value.hasFatalPlaybackError
+        activeWatchItem = videoItem
+        isExtractionFailedDrm = false
+        extractionFailureReason = ""
+        isCommentsPanelOpen = false
+        if (!alreadyActive) {
+            val stream = YouTubeStreamExtractor.buildFromFeedItem(videoItem)
+            NativeYouTubePlayerEngine.playExtractedStream(
+                context = context,
+                tabId = VIDEOS_HUB_VIRTUAL_TAB_ID,
+                stream = stream,
+                coolEcoMode = coolEcoMode,
+                overrideQuality = YouTubeQualityOption.Q_360P,
+                startSeconds = 0,
+                isMusicSession = false
+            )
+        }
+        if (commentsUiState.videoId != short.videoId) {
+            loadInitialCommentsForVideo(videoId = short.videoId, sortOrder = CommentSortOrder.TOP)
+        }
+    }
+
+    fun hydrateShortMetadataAsync(short: ShortFeedItem) {
+        val vid = short.videoId
+        if (vid.isBlank() || !short.needsMetadataHydration || !hydratingShortIds.add(vid)) return
+        coroutineScope.launch {
+            try {
+                val hydrated = YouTubeShortsRepository.hydrateShortMetadata(short)
+                shortsItems = shortsItems.map { existing ->
+                    if (existing.videoId == vid) hydrated else existing
+                }
+                if (isShortsViewerOpen && activeWatchItem?.videoId == vid) {
+                    activeWatchItem = hydrated.toVideoFeedItem()
+                }
+            } finally {
+                hydratingShortIds.remove(vid)
+            }
+        }
+    }
+
+    fun loadInitialShortsFeed(seedShort: ShortFeedItem? = null) {
+        shortsLoadJob?.cancel()
+        shortsPaginationJob?.cancel()
+        isLoadingShortsInitial = true
+        isLoadingShortsMore = false
+        shortsErrorMessage = null
+        if (seedShort != null) {
+            shortsItems = listOf(seedShort)
+            playShortInSingleWebView(seedShort)
+            hydrateShortMetadataAsync(seedShort)
+        }
+        shortsLoadJob = coroutineScope.launch {
+            try {
+                val result = YouTubeShortsRepository.fetchShortsFeed(seedShort = seedShort)
+                result.onSuccess { page ->
+                    if (page.items.isNotEmpty()) {
+                        shortsItems = page.items
+                        shortsContinuationToken = page.continuationToken
+                        shortsErrorMessage = null
+                        if (isShortsViewerOpen && seedShort == null) {
+                            playShortInSingleWebView(page.items.first())
+                        }
+                    } else if (shortsItems.isEmpty()) {
+                        shortsErrorMessage = "No Shorts available right now. Check your connection and try again."
+                    }
+                }.onFailure { err ->
+                    if (shortsItems.isEmpty()) {
+                        shortsErrorMessage = err.message ?: "Couldn't load Shorts right now."
+                    }
+                }
+            } finally {
+                isLoadingShortsInitial = false
+            }
+        }
+    }
+
+    fun loadMoreShortsFeed() {
+        if (!isShortsViewerOpen || isLoadingShortsMore || isLoadingShortsInitial) return
+        val existingIds = shortsItems.map { it.videoId }.toSet()
+        val currentToken = shortsContinuationToken
+        val fallbackSeed = shortsItems.lastOrNull()?.videoId
+        isLoadingShortsMore = true
+        shortsPaginationJob?.cancel()
+        shortsPaginationJob = coroutineScope.launch {
+            try {
+                val result = YouTubeShortsRepository.fetchShortsFeed(
+                    continuationToken = currentToken,
+                    excludeVideoIds = existingIds,
+                    fallbackSeedVideoId = fallbackSeed
+                )
+                result.onSuccess { page ->
+                    val appended = page.items.filter { it.videoId !in existingIds }
+                    if (appended.isNotEmpty()) {
+                        shortsItems = shortsItems + appended
+                    }
+                    shortsContinuationToken = page.continuationToken
+                }
+            } finally {
+                isLoadingShortsMore = false
+            }
+        }
+    }
+
+    fun openShortsViewer(seedShort: ShortFeedItem? = null) {
+        focusManager.clearFocus()
+        isCommentsPanelOpen = false
+        isAllChannelsOverlayOpen = false
+        if (!isShortsViewerOpen) {
+            preShortsWatchItem = activeWatchItem
+            preShortsWasExpanded = isWatchSheetExpanded
+            preShortsWasMusicSession = isMusicSession
+            preShortsWasAudioOnly = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode
+        }
+        if (NativeYouTubePlayerEngine.state.value.isFullscreen) {
+            NativeYouTubePlayerEngine.setFullscreen(false)
+        }
+        isShortsViewerOpen = true
+        if (seedShort != null || shortsItems.isEmpty()) {
+            loadInitialShortsFeed(seedShort = seedShort)
+        } else {
+            playShortInSingleWebView(shortsItems.first(), forceReload = true)
+        }
+    }
+
+    fun closeShortsViewer(forChannelNavigation: Boolean = false) {
+        shortsLoadJob?.cancel()
+        shortsPaginationJob?.cancel()
+        NativeYouTubePlayerEngine.endTemporarySpeedBoost()
+        isCommentsPanelOpen = false
+        isShortsViewerOpen = false
+
+        val restoreItem = preShortsWatchItem
+        val restoreExpanded = preShortsWasExpanded
+        val restoreMusic = preShortsWasMusicSession
+        val restoreAudioOnly = preShortsWasAudioOnly
+        preShortsWatchItem = null
+        preShortsWasExpanded = false
+        preShortsWasMusicSession = false
+        preShortsWasAudioOnly = false
+
+        if (restoreItem != null && restoreItem.videoId.isNotBlank()) {
+            startNativeVideoPlayback(
+                item = restoreItem,
+                audioOnly = restoreAudioOnly,
+                preserveMusicSession = false,
+                preserveMiniState = false,
+                recordPreviousInHistory = false,
+                overrideMusicSession = restoreMusic
+            )
+            if (forChannelNavigation || !restoreExpanded) {
+                isWatchSheetExpanded = false
+                coroutineScope.launch {
+                    playerExpandFraction.snapTo(0f)
+                }
+            }
+        } else {
+            dismissActivePlayerAnimated()
+        }
+    }
+
+    fun isLikelyShortCard(item: VideoFeedItem): Boolean {
+        if (item.isLive) return false
+        if (item.durationText.equals("SHORTS", ignoreCase = true)) return true
+        val lowerTitle = item.title.lowercase()
+        val hasShortHashtag = lowerTitle.contains("#shorts") || lowerTitle.contains("#short")
+        if (!hasShortHashtag) return false
+        val parts = item.durationText.trim().split(":")
+        val totalSec = when (parts.size) {
+            2 -> (parts[0].toIntOrNull() ?: 99) * 60 + (parts[1].toIntOrNull() ?: 0)
+            else -> 999
+        }
+        return totalSec in 1..62
+    }
+
+    fun playVideoOrShortFromCard(item: VideoFeedItem) {
+        if (isLikelyShortCard(item)) {
+            openShortsViewer(
+                seedShort = ShortFeedItem(
+                    videoId = item.videoId,
+                    title = item.title,
+                    channelName = item.channelName,
+                    channelId = item.channelId,
+                    channelAvatarUrl = item.channelAvatarUrl,
+                    thumbnailUrl = item.thumbnailUrl,
+                    viewCountText = item.viewCountText
+                )
+            )
+        } else {
+            startNativeVideoPlayback(item, audioOnly = false)
+        }
+    }
+
+    val currentIsShortsViewerOpen by rememberUpdatedState(isShortsViewerOpen)
+
     DisposableEffect(Unit) {
         NativeYouTubePlayerEngine.onVideoEndedListener = {
-            advancePlaybackQueue(isManualNext = false)
+            if (currentIsShortsViewerOpen) {
+                NativeYouTubePlayerEngine.replayCurrentFromStart()
+            } else {
+                advancePlaybackQueue(isManualNext = false)
+            }
         }
         MainActivity.onPipNextVideoRequested = {
-            advancePlaybackQueue(isManualNext = true)
+            if (currentIsShortsViewerOpen) {
+                NativeYouTubePlayerEngine.replayCurrentFromStart()
+            } else {
+                advancePlaybackQueue(isManualNext = true)
+            }
         }
         com.example.MediaPlaybackService.onSkipNextCallback = { _ ->
-            advancePlaybackQueue(isManualNext = true)
+            if (currentIsShortsViewerOpen) {
+                NativeYouTubePlayerEngine.replayCurrentFromStart()
+            } else {
+                advancePlaybackQueue(isManualNext = true)
+            }
         }
         com.example.MediaPlaybackService.onSkipPreviousCallback = { _ ->
-            playPreviousOrRestart()
+            if (currentIsShortsViewerOpen) {
+                NativeYouTubePlayerEngine.replayCurrentFromStart()
+            } else {
+                playPreviousOrRestart()
+            }
         }
         onDispose {
             NativeYouTubePlayerEngine.onVideoEndedListener = null
@@ -1879,7 +2115,7 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isShortsViewerOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
             updateUiState.isPopupVisible -> {
@@ -1893,6 +2129,12 @@ fun VideosHubScreen(
             }
             isAllChannelsOverlayOpen -> {
                 isAllChannelsOverlayOpen = false
+            }
+            isShortsViewerOpen && isCommentsPanelOpen -> {
+                isCommentsPanelOpen = false
+            }
+            isShortsViewerOpen -> {
+                closeShortsViewer()
             }
             isCommentsPanelOpen && (isWatchSheetExpanded || playerExpandFraction.value > 0.5f) -> {
                 isCommentsPanelOpen = false
@@ -1972,11 +2214,12 @@ fun VideosHubScreen(
                 }
             )
 
-            // 2. Horizontal Category Chips Row (Guest: All, Music, ...; Signed In: Home, Subscriptions, Music, History, Watch Later, Liked)
+            // 2. Horizontal Category Chips Row (Preserves strict 5 personal tabs + Shorts action pill)
             VideosCategoryChipsRow(
                 selectedCategory = selectedCategory,
                 isSignedIn = authState.isSignedIn,
                 hasCustomSearch = activeSearchQuery.isNotEmpty(),
+                onOpenShorts = { openShortsViewer() },
                 onSelectCategory = { category ->
                     focusManager.clearFocus()
                     if (activeSearchQuery.isNotEmpty()) {
@@ -2295,7 +2538,7 @@ fun VideosHubScreen(
                                         ) { _, item ->
                                             VidMateVideoCard(
                                                 item = item,
-                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                onPlayVideo = { playVideoOrShortFromCard(item) },
                                                 onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
                                                 onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
                                                     { enqueuePlayNext(item) }
@@ -2410,7 +2653,7 @@ fun VideosHubScreen(
                                         ) { _, item ->
                                             VidMateVideoCard(
                                                 item = item,
-                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                onPlayVideo = { playVideoOrShortFromCard(item) },
                                                 onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
                                                 onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
                                                     { enqueuePlayNext(item) }
@@ -2502,7 +2745,7 @@ fun VideosHubScreen(
                     watchedProgressMap = watchedProgressMap,
                     onBack = { activeChannelTarget = null },
                     onPlayVideo = { channelVideo ->
-                        startNativeVideoPlayback(channelVideo, audioOnly = false)
+                        playVideoOrShortFromCard(channelVideo)
                     },
                     onPlayAudioBackground = { channelVideo ->
                         startNativeVideoPlayback(channelVideo, audioOnly = true)
@@ -2556,9 +2799,23 @@ fun VideosHubScreen(
             }
         }
 
-        // 4. Zero-Detach Permanent Watch View & Morphing Mini-Player Sheet
-        //    (Single BackgroundAwareWebView / AndroidView stays mounted across Fullscreen, Expanded Watch, and Minimized Mini-Player!)
-        activeWatchItem?.let { currentVideo ->
+        // 4. Zero-Detach Permanent Watch View, Morphing Mini-Player Sheet & Native VerticalPager Shorts Overlay
+        //    (Single BackgroundAwareWebView / AndroidView stays mounted across Fullscreen, Expanded Watch, Minimized Mini-Player, PiP, and Shorts!)
+        val watchOverlayItem = activeWatchItem ?: if (isShortsViewerOpen) {
+            VideoFeedItem(
+                videoId = "",
+                title = "Shorts",
+                channelName = "",
+                channelAvatarUrl = "",
+                thumbnailUrl = "",
+                durationText = "SHORTS",
+                viewCountText = "",
+                publishedTimeText = ""
+            )
+        } else {
+            null
+        }
+        watchOverlayItem?.let { currentVideo ->
             NativeVideoWatchOverlay(
                 item = currentVideo,
                 isExpanded = isWatchSheetExpanded,
@@ -2712,6 +2969,122 @@ fun VideosHubScreen(
                 },
                 onOpenChannel = { target ->
                     openChannelPage(target)
+                },
+                isShortsOverlayMode = isShortsViewerOpen,
+                shortsOverlayContent = {
+                    VidTubeShortsOverlay(
+                        shorts = shortsItems,
+                        isLoadingInitial = isLoadingShortsInitial,
+                        isLoadingMore = isLoadingShortsMore,
+                        errorMessage = shortsErrorMessage,
+                        authState = authState,
+                        commentsState = commentsUiState,
+                        isCommentsPanelOpen = isCommentsPanelOpen,
+                        onRetryInitial = { loadInitialShortsFeed() },
+                        onLoadMoreShorts = { loadMoreShortsFeed() },
+                        onSettledShortChanged = { _, settledShort ->
+                            playShortInSingleWebView(settledShort)
+                        },
+                        onHydrateShort = { candidate ->
+                            hydrateShortMetadataAsync(candidate)
+                        },
+                        onCloseShorts = { closeShortsViewer() },
+                        onToggleVideoLike = {
+                            if (currentVideo.videoId.isNotBlank()) {
+                                handleToggleVideoLike(currentVideo.videoId)
+                            }
+                        },
+                        onOpenComments = {
+                            isCommentsPanelOpen = true
+                            if (currentVideo.videoId.isNotBlank() &&
+                                commentsUiState.comments.isEmpty() &&
+                                !commentsUiState.isLoadingInitial &&
+                                !commentsUiState.commentsDisabled
+                            ) {
+                                loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
+                            }
+                        },
+                        onCloseComments = {
+                            isCommentsPanelOpen = false
+                            autoFocusCommentComposer = false
+                        },
+                        onSelectCommentSort = { nextSort ->
+                            if (currentVideo.videoId.isNotBlank()) {
+                                val explicitToken = when (nextSort) {
+                                    CommentSortOrder.TOP -> commentsUiState.topCommentsToken
+                                    CommentSortOrder.NEWEST -> commentsUiState.newestCommentsToken
+                                }
+                                loadInitialCommentsForVideo(
+                                    videoId = currentVideo.videoId,
+                                    sortOrder = nextSort,
+                                    explicitSortToken = explicitToken
+                                )
+                            }
+                        },
+                        onLoadMoreComments = { loadMoreCommentsForActiveVideo() },
+                        onToggleCommentReplies = { comment -> toggleRepliesForComment(comment) },
+                        onLoadMoreCommentReplies = { comment, nextToken ->
+                            loadMoreRepliesForComment(comment, nextToken)
+                        },
+                        onRetryLoadComments = {
+                            if (currentVideo.videoId.isNotBlank()) {
+                                loadInitialCommentsForVideo(currentVideo.videoId, commentsUiState.sortOrder)
+                            }
+                        },
+                        onStartSignIn = { YouTubeAuthManager.startOptionalSignInFlow() },
+                        onSubmitNewComment = { text ->
+                            if (currentVideo.videoId.isNotBlank()) {
+                                handleSubmitNewComment(currentVideo.videoId, text)
+                            }
+                        },
+                        onSelectCommentReplyTarget = { targetComment ->
+                            commentsUiState = commentsUiState.copy(
+                                replyTargetComment = targetComment,
+                                postErrorMessage = null,
+                                postSuccessMessage = null
+                            )
+                        },
+                        onSubmitCommentReply = { parentComment, replyText ->
+                            handleSubmitCommentReply(parentComment, replyText)
+                        },
+                        onToggleCommentLike = { targetComment, parentCommentId ->
+                            handleToggleCommentLike(targetComment, parentCommentId)
+                        },
+                        onClearCommentPostNotice = {
+                            if (commentsUiState.postErrorMessage != null || commentsUiState.postSuccessMessage != null) {
+                                commentsUiState = commentsUiState.copy(
+                                    postErrorMessage = null,
+                                    postSuccessMessage = null
+                                )
+                            }
+                        },
+                        onShareShort = { shortItem ->
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, shortItem.title.ifBlank { "YouTube Short" })
+                                putExtra(
+                                    Intent.EXTRA_TEXT,
+                                    buildString {
+                                        if (shortItem.title.isNotBlank()) {
+                                            append(shortItem.title)
+                                            append("\n")
+                                        }
+                                        append("https://youtube.com/shorts/${shortItem.videoId}")
+                                    }
+                                )
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "Share Short"))
+                            }
+                        },
+                        onOpenChannel = { target ->
+                            closeShortsViewer(forChannelNavigation = true)
+                            openChannelPage(target)
+                        },
+                        onRetryActiveShortPlayback = { shortItem ->
+                            playShortInSingleWebView(shortItem, forceReload = true)
+                        }
+                    )
                 }
             )
         }
@@ -3405,6 +3778,7 @@ private fun VideosCategoryChipsRow(
     selectedCategory: VideoFeedCategory,
     isSignedIn: Boolean,
     hasCustomSearch: Boolean,
+    onOpenShorts: () -> Unit,
     onSelectCategory: (VideoFeedCategory) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -3430,11 +3804,11 @@ private fun VideosCategoryChipsRow(
             .background(colorScheme.surface)
             .testTag("videos_category_chips_row")
     ) {
-        items(
+        itemsIndexed(
             items = visibleCategories,
-            key = { "category_chip_${it.name}" },
-            contentType = { "category_chip" }
-        ) { category ->
+            key = { _, it -> "category_chip_${it.name}" },
+            contentType = { _, _ -> "category_chip" }
+        ) { index, category ->
             val isSelected = !hasCustomSearch && category == selectedCategory
             val bgColor by animateColorAsState(
                 targetValue = if (isSelected) colorScheme.primary else colorScheme.surfaceVariant,
@@ -3452,42 +3826,87 @@ private fun VideosCategoryChipsRow(
                 label = "category_chip_border_${category.name}"
             )
 
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = bgColor,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = borderColor
-                ),
-                tonalElevation = 0.dp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSelectCategory(category) }
-                    .testTag("videos_chip_${category.name.lowercase()}")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = bgColor,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = borderColor
+                    ),
+                    tonalElevation = 0.dp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectCategory(category) }
+                        .testTag("videos_chip_${category.name.lowercase()}")
                 ) {
-                    if (category == VideoFeedCategory.MUSIC) {
-                        Icon(
-                            imageVector = Icons.Rounded.MusicNote,
-                            contentDescription = "Music",
-                            tint = contentColor,
-                            modifier = Modifier.size(16.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
+                    ) {
+                        if (category == VideoFeedCategory.MUSIC) {
+                            Icon(
+                                imageVector = Icons.Rounded.MusicNote,
+                                contentDescription = "Music",
+                                tint = contentColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = category.label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                fontSize = 13.5.sp
+                            ),
+                            color = contentColor,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
-                    Text(
-                        text = category.label,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                            fontSize = 13.5.sp
+                }
+
+                // Clean Shorts launcher pill right after Home/All (preserves strict 5 personal tabs)
+                if (index == 0) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colorScheme.surfaceVariant,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = Color(0xFFE60000).copy(alpha = 0.55f)
                         ),
-                        color = contentColor,
-                        maxLines = 1,
-                        softWrap = false
-                    )
+                        tonalElevation = 0.dp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenShorts)
+                            .testTag("videos_chip_shorts")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = "Shorts",
+                                tint = Color(0xFFE60000),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Shorts",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp
+                                ),
+                                color = colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -4098,7 +4517,9 @@ private fun NativeVideoWatchOverlay(
     onOpenInBrowserTab: (videoId: String) -> Unit,
     onCopyLink: (videoId: String) -> Unit,
     onShareVideo: (VideoFeedItem) -> Unit,
-    onOpenChannel: (ChannelTarget) -> Unit
+    onOpenChannel: (ChannelTarget) -> Unit,
+    isShortsOverlayMode: Boolean = false,
+    shortsOverlayContent: (@Composable BoxScope.() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -4127,12 +4548,14 @@ private fun NativeVideoWatchOverlay(
         mutableStateOf(YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId) == null)
     }
 
-    LaunchedEffect(item.videoId) {
+    LaunchedEffect(item.videoId, isShortsOverlayMode) {
+        if (item.videoId.isBlank() || isShortsOverlayMode) return@LaunchedEffect
         val fetchedDislikes = ReturnYouTubeDislikeRepository.fetchFormattedDislikes(item.videoId)
         dislikeCountText = fetchedDislikes
     }
 
-    LaunchedEffect(item.videoId) {
+    LaunchedEffect(item.videoId, isShortsOverlayMode) {
+        if (item.videoId.isBlank() || isShortsOverlayMode) return@LaunchedEffect
         val cachedDesc = YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId)
         if (cachedDesc != null) {
             videoDescription = cachedDesc
@@ -4168,7 +4591,7 @@ private fun NativeVideoWatchOverlay(
 
     val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
     val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
-    val isFullyMinimized = !isInPipMode && !playerState.isFullscreen && expandFraction <= 0.02f
+    val isFullyMinimized = !isInPipMode && !isShortsOverlayMode && !playerState.isFullscreen && expandFraction <= 0.02f
 
     BoxWithConstraints(
         modifier = Modifier
@@ -4724,7 +5147,7 @@ private fun NativeVideoWatchOverlay(
 
         // Layer 0 (Watch Backdrop + Watch Content Below / Beside Player):
         // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
-        if (!isInPipMode && !playerState.isFullscreen && expandFraction > 0.01f) {
+        if (!isInPipMode && !playerState.isFullscreen && !isShortsOverlayMode && expandFraction > 0.01f) {
             val contentAlpha = ((expandFraction - 0.14f) / 0.86f).coerceIn(0f, 1f)
             val contentTranslationYPx = (1f - expandFraction) * maxVerticalDragPx
 
@@ -5203,9 +5626,9 @@ private fun NativeVideoWatchOverlay(
             else -> (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
         }
 
-        val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
+        val isCompactMiniModeForPlayer = isInPipMode || (!isShortsOverlayMode && !playerState.isFullscreen && expandFraction < 0.72f)
         val playerBoxModifier = when {
-            isInPipMode || playerState.isFullscreen -> {
+            isInPipMode || playerState.isFullscreen || isShortsOverlayMode -> {
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black)
@@ -5315,18 +5738,19 @@ private fun NativeVideoWatchOverlay(
                     .align(Alignment.Center),
                 isCompactMiniMode = isCompactMiniModeForPlayer,
                 isFullyMinimized = isFullyMinimized,
+                isShortsMode = isShortsOverlayMode,
                 onPortraitVerticalDragDelta = { deltaPx ->
-                    if (!isInPipMode) {
+                    if (!isInPipMode && !isShortsOverlayMode) {
                         handleVerticalDragDelta(deltaPx)
                     }
                 },
                 onPortraitVerticalDragEnd = { velocityY ->
-                    if (!isInPipMode) {
+                    if (!isInPipMode && !isShortsOverlayMode) {
                         handleVerticalDragEnd(velocityY)
                     }
                 },
                 onCompactMiniPlayerTap = {
-                    if (!isInPipMode) {
+                    if (!isInPipMode && !isShortsOverlayMode) {
                         onExpandFromMiniPlayer()
                     }
                 }
@@ -5335,6 +5759,7 @@ private fun NativeVideoWatchOverlay(
             val shouldShowManualPipButton = isPipSupported &&
                 pipEnabled &&
                 !isInPipMode &&
+                !isShortsOverlayMode &&
                 !isCompactMiniModeForPlayer &&
                 !isFullyMinimized &&
                 !playerState.isAudioOnlyMode &&
@@ -5389,7 +5814,7 @@ private fun NativeVideoWatchOverlay(
         // Inside the left slot (Modifier.padding(6.dp)), renders ONLY the current video's 16:9 thumbnail (96.dp x 54.dp)
         // clipped with Modifier.clip(RoundedCornerShape(11.dp)) over an obsidian #0B0E14 placeholder.
         // Includes an inset 2.dp playback progress bar strictly inside the bottom edge of the clipped card.
-        if (!isInPipMode && !playerState.isFullscreen && expandFraction < 0.98f) {
+        if (!isInPipMode && !playerState.isFullscreen && !isShortsOverlayMode && expandFraction < 0.98f) {
             val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
             val miniMetadataAlpha = (((miniProgress - 0.16f) / 0.84f) * (1f - dismissProgress)).coerceIn(0f, 1f)
             val currentCardX = lerp(expandedPlayerLeftX, miniBarLeftX, miniProgress)
@@ -5620,6 +6045,11 @@ private fun NativeVideoWatchOverlay(
                     )
                 }
             }
+        }
+
+        // Layer 3 (Native VerticalPager Shorts Overlay layered cleanly above Layer 1's single WebView)
+        if (isShortsOverlayMode && !isInPipMode) {
+            shortsOverlayContent?.invoke(this)
         }
     }
 }

@@ -1,1 +1,1 @@
-- Added an About VidTube section at the bottom of Settings that opens an in-tree dark frosted overlay with app details, dynamic version/build info, Free for everyone badge, and tappable developer contact email.
+- Added a fast, ad-free, zero-delay Shorts viewer powered by a native VerticalPager and the existing single WebView with 0ms-snap thumbnail curtains, instant video switching, auto-looping, tap-to-pause, long-press 2x speed, Like/Return YouTube Dislike counts, in-tree Comments, Share, and clickable channel pages.
