@@ -1,8 +1,8 @@
 {
-  "versionCode": 267,
-  "versionName": "1.0.267",
-  "publishedAt": "2026-12-15T12:05:01Z",
+  "versionCode": 271,
+  "versionName": "1.0.271",
+  "publishedAt": "2026-12-15T15:00:18Z",
   "changelog": [
-    "Added an optional HD Thumbnails toggle (default OFF) in Account settings to load crisp 720p (`hq720.jpg`) video thumbnails across feeds, search, channel pages, and Up Next with automatic `hqdefault.jpg` fallback."
+    "Removed the close (X) button next to the minimize button in the expanded video player to prevent accidental taps, while keeping minimize and the mini-player close button intact."
   ]
 }

@@ -4806,48 +4806,23 @@ private fun NativeVideoWatchOverlay(
 
                     Spacer(modifier = Modifier.width(12.dp))
 
-                    // Compact 32.dp Circular Minimize & Close Buttons with 8.dp separation (zero overlapping borders)
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Compact 32.dp Circular Minimize Button (close button kept strictly on minimized mini-player bar)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(colorScheme.surfaceVariant)
+                            .border(1.dp, colorScheme.outline, CircleShape)
+                            .clickable(onClick = onMinimizeToMiniPlayer)
+                            .testTag("watch_minimize_button")
                     ) {
-                        // Minimize to Mini-Player Button (32.dp diameter, 18.dp icon)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(colorScheme.surfaceVariant)
-                                .border(1.dp, colorScheme.outline, CircleShape)
-                                .clickable(onClick = onMinimizeToMiniPlayer)
-                                .testTag("watch_minimize_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Minimize to mini-player",
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        // Close Player Button (32.dp diameter, 16.dp icon)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(colorScheme.surfaceVariant)
-                                .border(1.dp, colorScheme.outline, CircleShape)
-                                .clickable(onClick = onClosePlayer)
-                                .testTag("watch_close_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close player",
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Minimize to mini-player",
+                            tint = colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
 
