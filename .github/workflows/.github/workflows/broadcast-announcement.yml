@@ -1,0 +1,69 @@
+name: Send VidTube Announcement
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: 'Announcement Title'
+        required: true
+        type: string
+      message:
+        description: 'Announcement Message'
+        required: true
+        type: string
+      topic:
+        description: 'FCM Topic (match your app topic)'
+        required: true
+        type: string
+        default: 'vidtube_updates'
+      link:
+        description: 'Optional URL (leave blank if none)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  send-broadcast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install firebase-admin
+        run: pip install firebase-admin
+
+      - name: Send FCM Broadcast
+        env:
+          # Replace FIREBASE_SERVICE_ACCOUNT with the exact secret name from your update workflow
+          FIREBASE_SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          MSG_TITLE: ${{ inputs.title }}
+          MSG_BODY: ${{ inputs.message }}
+          MSG_TOPIC: ${{ inputs.topic }}
+          MSG_LINK: ${{ inputs.link }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, firebase_admin
+          from firebase_admin import credentials, messaging
+
+          cred_dict = json.loads(os.environ["FIREBASE_SA_JSON"])
+          firebase_admin.initialize_app(credentials.Certificate(cred_dict))
+
+          payload = messaging.Message(
+              notification=messaging.Notification(
+                  title=os.environ["MSG_TITLE"],
+                  body=os.environ["MSG_BODY"],
+              ),
+              data={
+                  "type": "announcement",
+                  "title": os.environ["MSG_TITLE"],
+                  "body": os.environ["MSG_BODY"],
+                  "link": os.environ["MSG_LINK"],
+              },
+              topic=os.environ["MSG_TOPIC"],
+          )
+
+          response = messaging.send(payload)
+          print("Broadcast sent successfully:", response)
+          EOF
