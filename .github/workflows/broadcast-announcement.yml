@@ -64,6 +64,9 @@ jobs:
                   "body": os.environ["MSG_BODY"],
                   "link": os.environ["MSG_LINK"],
               },
+              android=messaging.AndroidConfig(
+                  priority="high",
+              ),
               topic=os.environ["MSG_TOPIC"],
           )
 
