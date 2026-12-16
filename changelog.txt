@@ -1,1 +1,1 @@
-- Removed the persistent bottom version strip and feed-bottom version footer cards from `VideosHubScreen` so video feeds extend cleanly to the bottom while keeping version details inside About and Account settings.
+Fixed monochrome notification icon
