@@ -1,2 +1,2 @@
-- Added Sleep Timer & Advanced Sleep Timer (`SleepTimerManager`) using `SystemClock.elapsedRealtime()` for accurate foreground, background, and screen-off countdowns with `10m–60m` presets, `End of video`, custom durations (`5 min`–`3h`), smooth 10-second audio fade-out with automatic volume restore, Finish Current Video, quick `+5 min`/`+10 min` extend, and Autoplay Next suppression.
-- Added a compact Sleep Timer button and live countdown badge inside the player top controls bar opening a frosted in-tree Compose Sleep Timer overlay.
+- Lowered video thumbnail views and duration badge background opacity to a lighter translucent black (`46%`) with tighter padding (`6.dp × 2.dp`) and `6.dp` rounded corners so thumbnail content underneath stays readable.
+- Added a subtle drop shadow to crisp white SemiBold views and duration badge text for high legibility over bright thumbnails across feed, search, channel, and playlist video cards.

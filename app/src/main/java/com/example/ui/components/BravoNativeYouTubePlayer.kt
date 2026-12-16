@@ -10021,7 +10021,14 @@ fun BravoNativeYouTubePlayer(
                     )
             ) {
                 // Top Control Bar anchored strictly at TopCenter with fullscreen status-bar / cutout safe-area padding
-                // and a smooth top gradient scrim so pills never crowd or collide with camera cutouts.
+                // and a smooth top gradient scrim so uniform pills remain crisp and never crowd camera cutouts.
+                val topControlPillHeight = 32.dp
+                val topControlPillShape = RoundedCornerShape(10.dp)
+                val topControlLabelStyle = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.5.sp
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -10041,438 +10048,399 @@ fun BravoNativeYouTubePlayer(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = if (isLandscapeFullscreen) Arrangement.SpaceBetween else Arrangement.End,
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        if (isLandscapeFullscreen) {
+                            Text(
+                                text = playerState.stream?.title ?: "Loading video…",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp)
+                            )
+                        }
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = if (isLandscapeFullscreen) {
-                                Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp)
-                            } else {
-                                Modifier.padding(end = 6.dp)
-                            }
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
                         ) {
+                            // Sleep Timer Pill (icon-only when OFF; shows compact live countdown / "End of video" when active)
+                            val sleepMenuOpen = activeInTreeMenu == InTreePlayerMenu.SLEEP_TIMER
+                            val sleepActive = sleepTimerState.isActive
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = playerPillActiveEmerald,
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
-                            ) {
-                                Text(
-                                    text = "AD-FREE",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 9.sp
-                                    ),
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                )
-                            }
-                            if (isLandscapeFullscreen) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = playerState.stream?.title ?: "Loading video…",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState())
-                    ) {
-                        // Sleep Timer Pill (icon-only when OFF; shows compact live countdown / "End of video" when active)
-                        val sleepMenuOpen = activeInTreeMenu == InTreePlayerMenu.SLEEP_TIMER
-                        val sleepActive = sleepTimerState.isActive
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (sleepActive || sleepMenuOpen) playerPillActiveEmerald else playerPillFill,
-                            border = BorderStroke(
-                                1.dp,
-                                if (sleepActive || sleepMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                            ),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    activeInTreeMenu = if (sleepMenuOpen) {
-                                        InTreePlayerMenu.NONE
-                                    } else {
-                                        InTreePlayerMenu.SLEEP_TIMER
-                                    }
-                                }
-                                .testTag("native_yt_sleep_timer_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = if (sleepActive) 8.dp else 7.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Bedtime,
-                                    contentDescription = if (sleepActive) {
-                                        "Sleep Timer active: ${sleepTimerState.formatCompactLabel()}"
-                                    } else {
-                                        "Sleep Timer"
-                                    },
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                if (sleepActive) {
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = sleepTimerState.formatCompactLabel(),
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 11.sp
-                                        ),
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        modifier = Modifier.testTag("native_yt_sleep_timer_badge")
-                                    )
-                                }
-                            }
-                        }
-
-                        // Compact YouTube-style Autoplay Next toggle pill (fades in/out with all top controls)
-                        val autoplayThumbOffset by animateDpAsState(
-                            targetValue = if (autoplayNextEnabled) 12.dp else 0.dp,
-                            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                            label = "bravo_autoplay_thumb_offset"
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (autoplayNextEnabled) playerPillActiveEmerald else playerPillFill,
-                            border = BorderStroke(
-                                1.dp,
-                                if (autoplayNextEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                            ),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    val nextEnabled = !autoplayNextEnabled
-                                    MainActivity.setAutoplayNextEnabled(context, nextEnabled)
-                                    autoplayFeedbackText = if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
-                                    autoplayFeedbackTick = System.currentTimeMillis()
-                                }
-                                .testTag("native_yt_autoplay_button")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.CenterStart,
-                                    modifier = Modifier
-                                        .width(28.dp)
-                                        .height(16.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(
-                                            if (autoplayNextEnabled) {
-                                                Color.White.copy(alpha = 0.32f)
-                                            } else {
-                                                Color.White.copy(alpha = 0.18f)
-                                            }
-                                        )
-                                        .padding(1.dp)
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .offset(x = autoplayThumbOffset)
-                                            .size(14.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White)
-                                    ) {
-                                        Icon(
-                                            imageVector = if (autoplayNextEnabled) {
-                                                Icons.Rounded.PlayArrow
-                                            } else {
-                                                Icons.Rounded.Pause
-                                            },
-                                            contentDescription = if (autoplayNextEnabled) {
-                                                "Autoplay is ON"
-                                            } else {
-                                                "Autoplay is OFF"
-                                            },
-                                            tint = if (autoplayNextEnabled) playerPillActiveEmerald else Color(0xFF11161F),
-                                            modifier = Modifier.size(10.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // CC (Subtitles) Toggle Pill — OFF by default
-                        val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
-                            border = BorderStroke(
-                                1.dp,
-                                if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                            ),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    if (!playerState.captionsEnabled &&
-                                        playerState.isVideoReadyForDisplay &&
-                                        playerState.availableCaptionTracks.isEmpty()
-                                    ) {
-                                        activeInTreeMenu = if (subtitlesMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.SUBTITLES
-                                        }
-                                    }
-                                    NativeYouTubePlayerEngine.toggleCaptions()
-                                }
-                                .testTag("native_yt_cc_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (playerState.captionsEnabled) {
-                                        Icons.Rounded.ClosedCaption
-                                    } else {
-                                        Icons.Rounded.ClosedCaptionDisabled
-                                    },
-                                    contentDescription = if (playerState.captionsEnabled) "Disable Subtitles" else "Enable Subtitles",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                val activeLang = playerState.activeCaptionLanguageCode
-                                val ccPillLabel = if (playerState.captionsEnabled && !activeLang.isNullOrBlank()) {
-                                    "CC•${activeLang.uppercase()}"
-                                } else {
-                                    "CC"
-                                }
-                                Text(
-                                    text = ccPillLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp
-                                    ),
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-
-                        // Multi-Language Audio Track Selector Pill (shown alongside CC, Quality & Speed when > 1 track)
-                        if (playerState.availableAudioTracks.size > 1) {
-                            val audioTrackMenuOpen = activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
-                            val audioTrackPillLabel = if (isLandscapeFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
-                                playerState.activeAudioTrackLabel.split(" ").firstOrNull().orEmpty().take(10).ifBlank { "Audio" }
-                            } else {
-                                "Audio"
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (audioTrackMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                shape = topControlPillShape,
+                                color = if (sleepActive || sleepMenuOpen) playerPillActiveEmerald else playerPillFill,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (audioTrackMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                    if (sleepActive || sleepMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
                                 ),
                                 modifier = Modifier
-                                    .height(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
                                     .clickable {
                                         markControlInteraction()
-                                        activeInTreeMenu = if (audioTrackMenuOpen) {
+                                        activeInTreeMenu = if (sleepMenuOpen) {
                                             InTreePlayerMenu.NONE
                                         } else {
-                                            InTreePlayerMenu.AUDIO_TRACK
+                                            InTreePlayerMenu.SLEEP_TIMER
                                         }
                                     }
-                                    .testTag("native_yt_audio_track_button")
+                                    .testTag("native_yt_sleep_timer_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = if (sleepActive) 8.dp else 9.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bedtime,
+                                        contentDescription = if (sleepActive) {
+                                            "Sleep Timer active: ${sleepTimerState.formatCompactLabel()}"
+                                        } else {
+                                            "Sleep Timer"
+                                        },
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    if (sleepActive) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = sleepTimerState.formatCompactLabel(),
+                                            style = topControlLabelStyle,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.testTag("native_yt_sleep_timer_badge")
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Compact YouTube-style Autoplay Next toggle pill (fades in/out with all top controls)
+                            val autoplayThumbOffset by animateDpAsState(
+                                targetValue = if (autoplayNextEnabled) 13.dp else 0.dp,
+                                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                                label = "bravo_autoplay_thumb_offset"
+                            )
+                            Surface(
+                                shape = topControlPillShape,
+                                color = if (autoplayNextEnabled) playerPillActiveEmerald else playerPillFill,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (autoplayNextEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                ),
+                                modifier = Modifier
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        val nextEnabled = !autoplayNextEnabled
+                                        MainActivity.setAutoplayNextEnabled(context, nextEnabled)
+                                        autoplayFeedbackText = if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
+                                        autoplayFeedbackTick = System.currentTimeMillis()
+                                    }
+                                    .testTag("native_yt_autoplay_button")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.CenterStart,
+                                        modifier = Modifier
+                                            .width(30.dp)
+                                            .height(17.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(
+                                                if (autoplayNextEnabled) {
+                                                    Color.White.copy(alpha = 0.32f)
+                                                } else {
+                                                    Color.White.copy(alpha = 0.18f)
+                                                }
+                                            )
+                                            .padding(1.dp)
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .offset(x = autoplayThumbOffset)
+                                                .size(15.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.White)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (autoplayNextEnabled) {
+                                                    Icons.Rounded.PlayArrow
+                                                } else {
+                                                    Icons.Rounded.Pause
+                                                },
+                                                contentDescription = if (autoplayNextEnabled) {
+                                                    "Autoplay is ON"
+                                                } else {
+                                                    "Autoplay is OFF"
+                                                },
+                                                tint = if (autoplayNextEnabled) playerPillActiveEmerald else Color(0xFF11161F),
+                                                modifier = Modifier.size(10.5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // CC (Subtitles) Toggle Pill — OFF by default
+                            val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
+                            Surface(
+                                shape = topControlPillShape,
+                                color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                ),
+                                modifier = Modifier
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        if (!playerState.captionsEnabled &&
+                                            playerState.isVideoReadyForDisplay &&
+                                            playerState.availableCaptionTracks.isEmpty()
+                                        ) {
+                                            activeInTreeMenu = if (subtitlesMenuOpen) {
+                                                InTreePlayerMenu.NONE
+                                            } else {
+                                                InTreePlayerMenu.SUBTITLES
+                                            }
+                                        }
+                                        NativeYouTubePlayerEngine.toggleCaptions()
+                                    }
+                                    .testTag("native_yt_cc_button")
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(horizontal = 8.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.RecordVoiceOver,
-                                        contentDescription = "Audio Track",
+                                        imageVector = if (playerState.captionsEnabled) {
+                                            Icons.Rounded.ClosedCaption
+                                        } else {
+                                            Icons.Rounded.ClosedCaptionDisabled
+                                        },
+                                        contentDescription = if (playerState.captionsEnabled) "Disable Subtitles" else "Enable Subtitles",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    val activeLang = playerState.activeCaptionLanguageCode
+                                    val ccPillLabel = if (playerState.captionsEnabled && !activeLang.isNullOrBlank()) {
+                                        "CC•${activeLang.uppercase()}"
+                                    } else {
+                                        "CC"
+                                    }
+                                    Text(
+                                        text = ccPillLabel,
+                                        style = topControlLabelStyle,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // Multi-Language Audio Track Selector Pill (shown alongside CC, Quality & Speed when > 1 track)
+                            if (playerState.availableAudioTracks.size > 1) {
+                                val audioTrackMenuOpen = activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
+                                val audioTrackPillLabel = if (isLandscapeFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
+                                    playerState.activeAudioTrackLabel.split(" ").firstOrNull().orEmpty().take(10).ifBlank { "Audio" }
+                                } else {
+                                    "Audio"
+                                }
+                                Surface(
+                                    shape = topControlPillShape,
+                                    color = if (audioTrackMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (audioTrackMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                    ),
+                                    modifier = Modifier
+                                        .height(topControlPillHeight)
+                                        .clip(topControlPillShape)
+                                        .clickable {
+                                            markControlInteraction()
+                                            activeInTreeMenu = if (audioTrackMenuOpen) {
+                                                InTreePlayerMenu.NONE
+                                            } else {
+                                                InTreePlayerMenu.AUDIO_TRACK
+                                            }
+                                        }
+                                        .testTag("native_yt_audio_track_button")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.RecordVoiceOver,
+                                            contentDescription = "Audio Track",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = audioTrackPillLabel,
+                                            style = topControlLabelStyle,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
+                            val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
+                            Surface(
+                                shape = topControlPillShape,
+                                color = if (qualityMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (qualityMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                ),
+                                modifier = Modifier
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        activeInTreeMenu = if (qualityMenuOpen) {
+                                            InTreePlayerMenu.NONE
+                                        } else {
+                                            InTreePlayerMenu.QUALITY
+                                        }
+                                    }
+                                    .testTag("native_yt_quality_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.HighQuality,
+                                        contentDescription = "Stream Quality",
                                         tint = Color.White,
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = audioTrackPillLabel,
+                                        text = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
+                                            "144p (Data Saver)"
+                                        } else {
+                                            playerState.resolvedQualityBadge
+                                        },
+                                        style = topControlLabelStyle,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // Playback Speed Selector Pill (locked to 1x when at live edge on a live stream)
+                            val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
+                            val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
+                            Surface(
+                                shape = topControlPillShape,
+                                color = if (speedMenuOpen) playerPillActiveBlue else playerPillFill,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (speedMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                ),
+                                modifier = Modifier
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
+                                    .clickable(enabled = !isLiveSpeedLocked) {
+                                        markControlInteraction()
+                                        activeInTreeMenu = if (speedMenuOpen) {
+                                            InTreePlayerMenu.NONE
+                                        } else {
+                                            InTreePlayerMenu.SPEED
+                                        }
+                                    }
+                                    .testTag("native_yt_speed_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Speed,
+                                        contentDescription = "Playback Speed",
+                                        tint = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    val speedLabel = if (isLiveSpeedLocked) {
+                                        "1x"
+                                    } else if (playerState.playbackSpeed % 1f == 0f) {
+                                        "${playerState.playbackSpeed.toInt()}x"
+                                    } else {
+                                        "${playerState.playbackSpeed}x"
+                                    }
+                                    Text(
+                                        text = speedLabel,
+                                        style = topControlLabelStyle,
+                                        color = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // Compact "Web Player" fallback pill
+                            Surface(
+                                shape = topControlPillShape,
+                                color = playerPillFill,
+                                border = BorderStroke(1.dp, playerPillBorder),
+                                modifier = Modifier
+                                    .height(topControlPillHeight)
+                                    .clip(topControlPillShape)
+                                    .clickable {
+                                        markControlInteraction()
+                                        val vid = playerState.videoId.orEmpty()
+                                        NativeYouTubePlayerEngine.setFullscreen(false)
+                                        NativeYouTubePlayerEngine.releaseOrHideForTab(tabId)
+                                        if (vid.isNotBlank()) {
+                                            onSwitchToWebPlayer(vid)
+                                        }
+                                    }
+                                    .testTag("native_yt_web_fallback_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Language,
+                                        contentDescription = "Switch to Web Player",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isLandscapeFullscreen) "Web Player" else "Web",
                                         style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
                                             fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp
+                                            fontSize = 11.5.sp
                                         ),
                                         color = Color.White,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
                         }
-
-                        // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
-                        val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (qualityMenuOpen) playerPillActiveEmerald else playerPillFill,
-                            border = BorderStroke(
-                                1.dp,
-                                if (qualityMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                            ),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    activeInTreeMenu = if (qualityMenuOpen) {
-                                        InTreePlayerMenu.NONE
-                                    } else {
-                                        InTreePlayerMenu.QUALITY
-                                    }
-                                }
-                                .testTag("native_yt_quality_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.HighQuality,
-                                    contentDescription = "Stream Quality",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
-                                        "144p (Data Saver)"
-                                    } else {
-                                        playerState.resolvedQualityBadge
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
-                                    ),
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-
-                        // Playback Speed Selector Pill (locked to 1x when at live edge on a live stream)
-                        val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
-                        val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (speedMenuOpen) playerPillActiveBlue else playerPillFill,
-                            border = BorderStroke(
-                                1.dp,
-                                if (speedMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                            ),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(enabled = !isLiveSpeedLocked) {
-                                    markControlInteraction()
-                                    activeInTreeMenu = if (speedMenuOpen) {
-                                        InTreePlayerMenu.NONE
-                                    } else {
-                                        InTreePlayerMenu.SPEED
-                                    }
-                                }
-                                .testTag("native_yt_speed_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Speed,
-                                    contentDescription = "Playback Speed",
-                                    tint = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                val speedLabel = if (isLiveSpeedLocked) {
-                                    "1x"
-                                } else if (playerState.playbackSpeed % 1f == 0f) {
-                                    "${playerState.playbackSpeed.toInt()}x"
-                                } else {
-                                    "${playerState.playbackSpeed}x"
-                                }
-                                Text(
-                                    text = speedLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
-                                    ),
-                                    color = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-
-                        // Compact "Web Player" fallback pill
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = playerPillFill,
-                            border = BorderStroke(1.dp, playerPillBorder),
-                            modifier = Modifier
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    markControlInteraction()
-                                    val vid = playerState.videoId.orEmpty()
-                                    NativeYouTubePlayerEngine.setFullscreen(false)
-                                    NativeYouTubePlayerEngine.releaseOrHideForTab(tabId)
-                                    if (vid.isNotBlank()) {
-                                        onSwitchToWebPlayer(vid)
-                                    }
-                                }
-                                .testTag("native_yt_web_fallback_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Language,
-                                    contentDescription = "Switch to Web Player",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (isLandscapeFullscreen) "Web Player" else "Web",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
-                                    ),
-                                    color = Color.White,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
                     }
                 }
 
@@ -10673,7 +10641,7 @@ fun BravoNativeYouTubePlayer(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .then(fullscreenTopSafeModifier)
-                            .padding(top = if (playerState.isFullscreen) 46.dp else 38.dp, end = 2.dp)
+                            .padding(top = if (playerState.isFullscreen) 48.dp else 40.dp, end = 2.dp)
                             .size(48.dp)
                             .clickable(
                                 enabled = shouldShowFullControls,
@@ -10686,10 +10654,10 @@ fun BravoNativeYouTubePlayer(
                             .testTag("watch_pip_button")
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = topControlPillShape,
                             color = playerPillFill,
                             border = BorderStroke(1.dp, playerPillBorder),
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(

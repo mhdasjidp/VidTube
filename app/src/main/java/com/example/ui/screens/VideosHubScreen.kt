@@ -170,6 +170,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.boundsInWindow
@@ -4031,11 +4032,17 @@ fun VidMateVideoCard(
                     )
             )
 
-            // Bottom-left semi-transparent badge showing view count (e.g., "14K views")
+            val thumbnailBadgeShadow = Shadow(
+                color = Color.Black.copy(alpha = 0.75f),
+                offset = Offset(0f, 1f),
+                blurRadius = 3f
+            )
+
+            // Bottom-left lighter translucent badge showing view count (e.g., "14K views")
             if (item.viewCountText.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = Color(0xCC000000),
+                    color = Color.Black.copy(alpha = 0.46f),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 10.dp, bottom = 9.dp)
@@ -4044,15 +4051,16 @@ fun VidMateVideoCard(
                         text = item.viewCountText,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.5.sp
+                            fontSize = 11.5.sp,
+                            shadow = thumbnailBadgeShadow
                         ),
                         color = Color.White,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
             }
 
-            // Bottom-right dark pill badge showing actual video/song duration or LIVE status
+            // Bottom-right lighter translucent pill badge showing actual video/song duration or LIVE status
             val isLiveCard = item.isLive || item.duration.equals("LIVE", ignoreCase = true)
             val cleanDurationLabel = item.duration.trim().takeIf {
                 it.isNotBlank() &&
@@ -4069,7 +4077,7 @@ fun VidMateVideoCard(
             if (badgeLabel.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = if (isLiveCard) VidTubeBrandRed else Color(0xCC000000),
+                    color = if (isLiveCard) VidTubeBrandRed else Color.Black.copy(alpha = 0.46f),
                     border = if (isLiveCard) {
                         BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
                     } else {
@@ -4088,7 +4096,7 @@ fun VidMateVideoCard(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         if (isLiveCard) {
                             Box(
@@ -4103,9 +4111,10 @@ fun VidMateVideoCard(
                             text = badgeLabel,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = if (isLiveCard) FontWeight.Bold else FontWeight.SemiBold,
                                 fontSize = 11.5.sp,
-                                fontFeatureSettings = "tnum"
+                                fontFeatureSettings = "tnum",
+                                shadow = thumbnailBadgeShadow
                             ),
                             color = Color.White,
                             maxLines = 1,
