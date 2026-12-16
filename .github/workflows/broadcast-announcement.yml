@@ -37,7 +37,7 @@ jobs:
       - name: Send FCM Broadcast
         env:
           # Replace FIREBASE_SERVICE_ACCOUNT with the exact secret name from your update workflow
-          FIREBASE_SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_SA_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
           MSG_TITLE: ${{ inputs.title }}
           MSG_BODY: ${{ inputs.message }}
           MSG_TOPIC: ${{ inputs.topic }}
