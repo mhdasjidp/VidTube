@@ -2071,6 +2071,7 @@ fun VideosHubScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .navigationBarsPadding()
                 .graphicsLayer {
                     alpha = if (isPipFullBleed) 0f else 1f
                 }
@@ -2318,21 +2319,6 @@ fun VideosHubScreen(
                                                         }
                                                     }
                                                 }
-
-                                                item(
-                                                    key = "grid_about_version_footer",
-                                                    contentType = "about_footer",
-                                                    span = { GridItemSpan(maxLineSpan) }
-                                                ) {
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .height(56.dp)
-                                                    ) {
-                                                        VidTubeAboutVersionFooter()
-                                                    }
-                                                }
                                             }
                                         } else {
                                             val feedListState = rememberLazyListState()
@@ -2442,13 +2428,6 @@ fun VideosHubScreen(
                                                             )
                                                         }
                                                     }
-                                                }
-
-                                                item(
-                                                    key = "phone_about_version_footer",
-                                                    contentType = "about_footer"
-                                                ) {
-                                                    VidTubeAboutVersionFooter()
                                                 }
                                             }
                                         }
@@ -2783,9 +2762,6 @@ fun VideosHubScreen(
                     )
                 }
             }
-
-            // Persistent Settings / About Version Footer Bar using semantic BravoTheme colors
-            VidTubeCompactVersionFooterBar()
         }
 
         // 3b. Native YouTube-Style Channel Page (layered cleanly beneath Watch/Mini-Player overlay
@@ -5365,12 +5341,6 @@ private fun NativeVideoWatchOverlay(
                                         onOpenComposerInPanel = onOpenCommentsPanelWithComposer
                                     )
                                 }
-                                item(
-                                    key = "tablet_watch_about_footer",
-                                    contentType = "about_footer"
-                                ) {
-                                    VidTubeAboutVersionFooter()
-                                }
                             }
                         }
                     }
@@ -5642,13 +5612,6 @@ private fun NativeVideoWatchOverlay(
                                         hdThumbnailsEnabled = hdThumbnailsEnabled
                                     )
                                 }
-                            }
-
-                            item(
-                                key = "portrait_watch_about_footer",
-                                contentType = "about_footer"
-                            ) {
-                                VidTubeAboutVersionFooter()
                             }
                         }
 
@@ -6629,88 +6592,6 @@ private fun shareYouTubeVideo(context: Context, item: VideoFeedItem) {
     }
     runCatching {
         context.startActivity(Intent.createChooser(shareIntent, "Share video"))
-    }
-}
-
-@Composable
-private fun VidTubeAboutVersionFooter(modifier: Modifier = Modifier) {
-    val colorScheme = MaterialTheme.colorScheme
-    val versionLabel = "VidTube v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colorScheme.surface,
-        border = BorderStroke(1.dp, colorScheme.outlineVariant),
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(top = 6.dp, bottom = 4.dp)
-            .testTag("vidtube_about_version_footer")
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                VidTubeLogoMark(
-                    modifier = Modifier.size(width = 22.dp, height = 16.dp)
-                )
-                Text(
-                    text = versionLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 11.5.sp
-                    ),
-                    color = colorScheme.onSurface
-                )
-            }
-            Text(
-                text = "AD-FREE • MAX AUDIO",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.sp
-                ),
-                color = colorScheme.primary
-            )
-        }
-    }
-}
-
-@Composable
-private fun VidTubeCompactVersionFooterBar() {
-    val colorScheme = MaterialTheme.colorScheme
-    val versionLabel = "VidTube v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colorScheme.surface)
-            .navigationBarsPadding()
-            .testTag("vidtube_compact_version_bar")
-    ) {
-        HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.6f))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 5.dp)
-        ) {
-            Text(
-                text = versionLabel,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 10.5.sp
-                ),
-                color = colorScheme.onSurfaceVariant
-            )
-        }
     }
 }
 

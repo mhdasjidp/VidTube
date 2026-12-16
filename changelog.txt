@@ -1,2 +1,1 @@
-- Lowered video thumbnail views and duration badge background opacity to a lighter translucent black (`46%`) with tighter padding (`6.dp × 2.dp`) and `6.dp` rounded corners so thumbnail content underneath stays readable.
-- Added a subtle drop shadow to crisp white SemiBold views and duration badge text for high legibility over bright thumbnails across feed, search, channel, and playlist video cards.
+- Removed the persistent bottom version strip and feed-bottom version footer cards from `VideosHubScreen` so video feeds extend cleanly to the bottom while keeping version details inside About and Account settings.
