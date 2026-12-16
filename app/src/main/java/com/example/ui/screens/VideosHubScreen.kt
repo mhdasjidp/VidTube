@@ -219,6 +219,7 @@ import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SearchHistoryStore
+import com.example.browser.SleepTimerManager
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
 import com.example.browser.VideoFeedCategory
@@ -525,6 +526,7 @@ fun VideosHubScreen(
         LocalPlaylistStore.initialize(context)
         MusicTasteStore.initialize(context)
         SearchHistoryStore.initialize(context)
+        SleepTimerManager.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
         withFrameNanos { }
@@ -1846,7 +1848,11 @@ fun VideosHubScreen(
 
     DisposableEffect(Unit) {
         NativeYouTubePlayerEngine.onVideoEndedListener = {
-            advancePlaybackQueue(isManualNext = false)
+            if (SleepTimerManager.isAutoplaySuppressed()) {
+                false
+            } else {
+                advancePlaybackQueue(isManualNext = false)
+            }
         }
         MainActivity.onPipNextVideoRequested = {
             advancePlaybackQueue(isManualNext = true)

@@ -76,12 +76,14 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -169,6 +171,7 @@ import com.example.MainActivity
 import com.example.MediaPlaybackService
 import com.example.browser.BackgroundAwareWebView
 import com.example.browser.ExtractedYouTubeStream
+import com.example.browser.SleepTimerManager
 import com.example.browser.VideoFeedItem
 import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeQualityOption
@@ -223,7 +226,8 @@ enum class InTreePlayerMenu {
     SUBTITLES,
     QUALITY,
     SPEED,
-    AUDIO_TRACK
+    AUDIO_TRACK,
+    SLEEP_TIMER
 }
 
 @Immutable
@@ -3994,7 +3998,13 @@ object NativeYouTubePlayerEngine {
                             if (endedVid.isNotBlank()) {
                                 WatchProgressStore.removeProgress(endedVid)
                             }
-                            val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
+                            val handledBySleepTimer = SleepTimerManager.onVideoEndedReached()
+                            val didAdvance = if (handledBySleepTimer) {
+                                restoreSleepTimerVolume()
+                                false
+                            } else {
+                                onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
+                            }
                             if (!didAdvance) {
                                 _state.value = _state.value.copy(
                                     isPlaying = false,
@@ -4560,7 +4570,10 @@ object NativeYouTubePlayerEngine {
 
     private fun tryAutoPlayNextCandidateOnMain(): Boolean {
         val current = _state.value
-        if (current.isLive || !MainActivity.autoplayNextEnabledState.value) {
+        if (current.isLive ||
+            !MainActivity.autoplayNextEnabledState.value ||
+            SleepTimerManager.isAutoplaySuppressed()
+        ) {
             return false
         }
         val currentVid = current.videoId ?: currentLoadedVideoId
@@ -5045,6 +5058,9 @@ object NativeYouTubePlayerEngine {
         isMusicSession: Boolean = false
     ) {
         ensurePrefsLoaded(context)
+        SleepTimerManager.initialize(context)
+        ensureSleepTimerHooksBound()
+        SleepTimerManager.onUserManualPlaybackResumed()
         lastCoolEcoMode = coolEcoMode
         val webView = getOrCreatePlayerWebView(context).apply {
             isPlayerSessionActive = true
@@ -8164,9 +8180,11 @@ object NativeYouTubePlayerEngine {
             syncForegroundService(isPlaying = false)
         } else {
             if (_state.value.isVideoEnded && !_state.value.isLive) {
+                SleepTimerManager.onUserManualPlaybackResumed()
                 replayCurrentFromStart()
                 return
             }
+            SleepTimerManager.onUserManualPlaybackResumed()
             internalAllowPause = false
             webView.isPlayerSessionActive = true
             webView.userExplicitlyPaused = false
@@ -8191,6 +8209,133 @@ object NativeYouTubePlayerEngine {
                 null
             )
             syncForegroundService(isPlaying = true)
+        }
+    }
+
+    private fun ensureSleepTimerHooksBound() {
+        SleepTimerManager.onApplyAudioVolume = { fraction ->
+            setSleepTimerVolume(fraction)
+        }
+        SleepTimerManager.onRestoreAudioVolume = {
+            restoreSleepTimerVolume()
+        }
+        SleepTimerManager.onPausePlaybackForSleepTimer = {
+            pauseForSleepTimer()
+        }
+    }
+
+    fun setSleepTimerVolume(fraction: Float) {
+        if (_state.value.isMuted) return
+        val webView = playerWebView ?: return
+        val clamped = fraction.coerceIn(0f, 1f)
+        val ytVol = (clamped * 100f).roundToInt().coerceIn(0, 100)
+        val js = """
+            (function() {
+                try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        try {
+                            if (iframes[i].contentWindow) {
+                                iframes[i].contentWindow.postMessage({ __vidtubeFadeCmd: 'snapVolume', volume: $clamped }, '*');
+                            }
+                        } catch (_) {}
+                    }
+                    var v = document.querySelector('video');
+                    if (v) {
+                        try { v.volume = $clamped; } catch (_) {}
+                    }
+                    if (!window.__vidtubeIframeFadeReady && window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                        try { window.bravoPlayer.setVolume($ytVol); } catch (_) {}
+                    }
+                } catch (_) {}
+            })();
+        """.trimIndent()
+        mainHandler.post {
+            runCatching { webView.evaluateJavascript(js, null) }
+        }
+    }
+
+    fun restoreSleepTimerVolume() {
+        if (_state.value.isMuted) return
+        val webView = playerWebView ?: return
+        val js = """
+            (function() {
+                try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        try {
+                            if (iframes[i].contentWindow) {
+                                iframes[i].contentWindow.postMessage({ __vidtubeFadeCmd: 'resetVolume' }, '*');
+                            }
+                        } catch (_) {}
+                    }
+                    var v = document.querySelector('video');
+                    if (v) {
+                        try { v.volume = 1.0; } catch (_) {}
+                    }
+                    if (window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                        try { window.bravoPlayer.setVolume(100); } catch (_) {}
+                    }
+                } catch (_) {}
+            })();
+        """.trimIndent()
+        mainHandler.post {
+            runCatching { webView.evaluateJavascript(js, null) }
+        }
+    }
+
+    fun pauseForSleepTimer() {
+        mainHandler.post {
+            endTemporarySpeedBoost()
+            val webView = playerWebView
+            flushWatchProgress(force = true)
+            clearMidPlaybackBufferingOnMain()
+            qualitySwitchResumeGuardUntilMs = 0L
+            pipExitResumeGuardUntilMs = 0L
+            webView?.userExplicitlyPaused = true
+            _state.value = _state.value.copy(isPlaying = false, isBuffering = false)
+            if (webView != null) {
+                val restoreAfterPause = !_state.value.isMuted
+                val js = """
+                    (function() {
+                        try {
+                            window.__bravoUserPaused = true;
+                            window.__vidtubeUserPaused = true;
+                            if (window.bravoPause) {
+                                window.bravoPause(true);
+                            } else if (window.bravoPlayer && typeof window.bravoPlayer.pauseVideo === 'function') {
+                                window.bravoPlayer.pauseVideo();
+                            } else {
+                                var v = document.querySelector('video');
+                                if (v) v.pause();
+                            }
+                            if ($restoreAfterPause) {
+                                setTimeout(function() {
+                                    try {
+                                        var iframes = document.querySelectorAll('iframe');
+                                        for (var i = 0; i < iframes.length; i++) {
+                                            try {
+                                                if (iframes[i].contentWindow) {
+                                                    iframes[i].contentWindow.postMessage({ __vidtubeFadeCmd: 'resetVolume' }, '*');
+                                                }
+                                            } catch (_) {}
+                                        }
+                                        var lv = document.querySelector('video');
+                                        if (lv) lv.volume = 1.0;
+                                        if (window.bravoPlayer && typeof window.bravoPlayer.setVolume === 'function') {
+                                            window.bravoPlayer.setVolume(100);
+                                        }
+                                    } catch (_) {}
+                                }, 90);
+                            }
+                        } catch (_) {}
+                    })();
+                """.trimIndent()
+                runCatching { webView.evaluateJavascript(js, null) }
+                val title = _state.value.stream?.title.orEmpty()
+                webView.androidMediaBridge?.onMediaStateChanged(false, title)
+            }
+            syncForegroundService(isPlaying = false)
         }
     }
 
@@ -8768,8 +8913,26 @@ fun BravoNativeYouTubePlayer(
     var lastControlInteractionMs by remember { mutableLongStateOf(0L) }
     var wasFullscreen by remember { mutableStateOf(playerState.isFullscreen) }
     val autoplayNextEnabled by MainActivity.autoplayNextEnabledState.collectAsStateWithLifecycle()
+    val sleepTimerState by SleepTimerManager.state.collectAsStateWithLifecycle()
     var autoplayFeedbackText by remember { mutableStateOf<String?>(null) }
     var autoplayFeedbackTick by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        SleepTimerManager.initialize(context)
+    }
+
+    DisposableEffect(Unit) {
+        val feedbackCallback: (String) -> Unit = { msg ->
+            autoplayFeedbackText = msg
+            autoplayFeedbackTick = System.currentTimeMillis()
+        }
+        SleepTimerManager.onSleepTimerFeedback = feedbackCallback
+        onDispose {
+            if (SleepTimerManager.onSleepTimerFeedback === feedbackCallback) {
+                SleepTimerManager.onSleepTimerFeedback = null
+            }
+        }
+    }
 
     val markControlInteraction = {
         lastControlInteractionMs = SystemClock.uptimeMillis()
@@ -8778,7 +8941,7 @@ fun BravoNativeYouTubePlayer(
 
     LaunchedEffect(autoplayFeedbackTick) {
         if (autoplayFeedbackText != null) {
-            delay(1600L)
+            delay(1800L)
             autoplayFeedbackText = null
         }
     }
@@ -9921,8 +10084,63 @@ fun BravoNativeYouTubePlayer(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
                     ) {
+                        // Sleep Timer Pill (icon-only when OFF; shows compact live countdown / "End of video" when active)
+                        val sleepMenuOpen = activeInTreeMenu == InTreePlayerMenu.SLEEP_TIMER
+                        val sleepActive = sleepTimerState.isActive
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (sleepActive || sleepMenuOpen) playerPillActiveEmerald else playerPillFill,
+                            border = BorderStroke(
+                                1.dp,
+                                if (sleepActive || sleepMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    markControlInteraction()
+                                    activeInTreeMenu = if (sleepMenuOpen) {
+                                        InTreePlayerMenu.NONE
+                                    } else {
+                                        InTreePlayerMenu.SLEEP_TIMER
+                                    }
+                                }
+                                .testTag("native_yt_sleep_timer_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = if (sleepActive) 8.dp else 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Bedtime,
+                                    contentDescription = if (sleepActive) {
+                                        "Sleep Timer active: ${sleepTimerState.formatCompactLabel()}"
+                                    } else {
+                                        "Sleep Timer"
+                                    },
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                if (sleepActive) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = sleepTimerState.formatCompactLabel(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        modifier = Modifier.testTag("native_yt_sleep_timer_badge")
+                                    )
+                                }
+                            }
+                        }
+
                         // Compact YouTube-style Autoplay Next toggle pill (fades in/out with all top controls)
                         val autoplayThumbOffset by animateDpAsState(
                             targetValue = if (autoplayNextEnabled) 12.dp else 0.dp,
@@ -10595,6 +10813,7 @@ fun BravoNativeYouTubePlayer(
                                         InTreePlayerMenu.QUALITY -> "Video Quality"
                                         InTreePlayerMenu.SPEED -> "Playback Speed"
                                         InTreePlayerMenu.AUDIO_TRACK -> "Audio Track"
+                                        InTreePlayerMenu.SLEEP_TIMER -> "Sleep Timer"
                                         InTreePlayerMenu.NONE -> ""
                                     },
                                     style = MaterialTheme.typography.labelLarge.copy(
@@ -11290,6 +11509,46 @@ fun BravoNativeYouTubePlayer(
                                 }
                             }
 
+                            InTreePlayerMenu.SLEEP_TIMER -> {
+                                VidTubeSleepTimerMenuContent(
+                                    sleepState = sleepTimerState,
+                                    playerPillFill = playerPillFill,
+                                    playerPillBorder = playerPillBorder,
+                                    playerPillActiveEmerald = playerPillActiveEmerald,
+                                    playerPillActiveBlue = playerPillActiveBlue,
+                                    playerPanelChipUnselected = playerPanelChipUnselected,
+                                    onSelectPresetMinutes = { mins ->
+                                        SleepTimerManager.startCountdown(mins, context)
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                    },
+                                    onSelectEndOfVideo = {
+                                        SleepTimerManager.startEndOfVideo(context)
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                    },
+                                    onExtendMinutes = { extra ->
+                                        SleepTimerManager.extendByMinutes(extra)
+                                    },
+                                    onTurnOff = {
+                                        SleepTimerManager.cancel(showFeedback = true)
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                    },
+                                    onCustomMinutesChanged = { customMins ->
+                                        SleepTimerManager.setCustomDurationMinutes(customMins, context)
+                                    },
+                                    onStartCustomDuration = { customMins ->
+                                        SleepTimerManager.startCountdown(customMins, context)
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                    },
+                                    onToggleFadeOutAudio = { enabled ->
+                                        SleepTimerManager.setFadeOutAudio(enabled, context)
+                                    },
+                                    onToggleFinishCurrentVideo = { enabled ->
+                                        SleepTimerManager.setFinishCurrentVideo(enabled, context)
+                                    },
+                                    onInteraction = markControlInteraction
+                                )
+                            }
+
                             InTreePlayerMenu.NONE -> Unit
                         }
                     }
@@ -11501,14 +11760,20 @@ fun BravoNativeYouTubePlayer(
                 shadowElevation = 6.dp,
                 modifier = Modifier.testTag("native_yt_autoplay_feedback_pill")
             ) {
+                val isSleepFeedback = autoplayFeedbackText?.contains("sleep", ignoreCase = true) == true ||
+                    autoplayFeedbackText?.contains("end of video", ignoreCase = true) == true
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Icon(
-                        imageVector = if (autoplayNextEnabled) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        imageVector = when {
+                            isSleepFeedback -> Icons.Rounded.Bedtime
+                            autoplayNextEnabled -> Icons.Rounded.PlayArrow
+                            else -> Icons.Rounded.Pause
+                        },
                         contentDescription = null,
-                        tint = if (autoplayNextEnabled) ShieldEmerald else Color.White,
+                        tint = if (isSleepFeedback || autoplayNextEnabled) ShieldEmerald else Color.White,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
