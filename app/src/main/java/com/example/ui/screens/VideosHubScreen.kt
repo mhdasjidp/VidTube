@@ -1908,7 +1908,7 @@ fun VideosHubScreen(
     // 5. If activeSearchQuery is non-empty, clear search back to category feed
     // 6. Otherwise return to Browser Mode (or let system back exit normally in standalone Videos app)
     val isPlayerMostlyExpanded by remember {
-        derivedStateOf { playerExpandFraction.value > 0.5f }
+        derivedStateOf { activeWatchItem != null && playerExpandFraction.value > 0.5f }
     }
     BackHandler(
         enabled = !isPlayerFullscreen &&
