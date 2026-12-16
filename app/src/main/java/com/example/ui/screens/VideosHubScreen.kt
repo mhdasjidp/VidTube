@@ -189,10 +189,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -216,6 +218,7 @@ import com.example.browser.LocalPlaylistStore
 import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
+import com.example.browser.SearchHistoryStore
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
 import com.example.browser.VideoFeedCategory
@@ -245,6 +248,7 @@ import com.example.ui.components.VidTubeInTreeCommentsPanel
 import com.example.ui.components.VidTubeLogoMark
 import com.example.ui.components.VidTubeOptionalAccountCardOverlay
 import com.example.ui.components.VidTubeOptionalGoogleSignInOverlay
+import com.example.ui.components.VidTubeSearchHistoryPanel
 import com.example.ui.components.VidTubeSubscribedChannelsStrip
 import com.example.ui.components.VidTubeTopBarAccountButton
 import com.example.ui.components.VideoCommentsUiState
@@ -354,6 +358,12 @@ fun VideosHubScreen(
     var activeVideoCardOptions by remember { mutableStateOf<VideoCardOptionsRequest?>(null) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
+    var isSearchFocused by remember { mutableStateOf(false) }
+    var searchTopBarHeightPx by remember { mutableFloatStateOf(0f) }
+    val searchHistory by SearchHistoryStore.history.collectAsStateWithLifecycle()
+    val filteredSearchHistory by remember(searchInput, searchHistory) {
+        derivedStateOf { SearchHistoryStore.filterMatches(searchInput, searchHistory) }
+    }
 
     var feedItems by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var loadedFeedKey by remember { mutableStateOf("") }
@@ -514,6 +524,7 @@ fun VideosHubScreen(
         WatchProgressStore.initialize(context)
         LocalPlaylistStore.initialize(context)
         MusicTasteStore.initialize(context)
+        SearchHistoryStore.initialize(context)
         YouTubeAuthManager.initialize(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
         withFrameNanos { }
@@ -1895,9 +1906,13 @@ fun VideosHubScreen(
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (isSearchFocused || activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
     ) {
         when {
+            isSearchFocused -> {
+                isSearchFocused = false
+                focusManager.clearFocus()
+            }
             activeVideoCardOptions != null -> {
                 activeVideoCardOptions = null
             }
@@ -2462,40 +2477,64 @@ fun VideosHubScreen(
                         .testTag("vidtube_collapsible_top_header")
                 ) {
                     // 1. Top Search & Navigation Bar
-                    VideosHubTopBar(
-                        searchInput = searchInput,
-                        onSearchInputChanged = {
-                            searchInput = it
-                            resetHeaderToVisible()
-                        },
-                        onSearchFocused = { resetHeaderToVisible() },
-                        onSubmitSearch = {
-                            focusManager.clearFocus()
-                            resetHeaderToVisible()
-                            activeSearchQuery = searchInput.trim()
-                        },
-                        onClearSearch = {
-                            searchInput = ""
-                            resetHeaderToVisible()
-                            if (activeSearchQuery.isNotEmpty()) {
-                                activeSearchQuery = ""
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onSizeChanged { size ->
+                                val measuredTop = size.height.toFloat()
+                                if (measuredTop > 0f && measuredTop != searchTopBarHeightPx) {
+                                    searchTopBarHeightPx = measuredTop
+                                }
                             }
-                        },
-                        onBackToBrowser = onBackToBrowser,
-                        isStandaloneVideosApp = isStandaloneVideosApp,
-                        isDarkTheme = isDarkTheme,
-                        onToggleTheme = onToggleTheme,
-                        isUpdateAvailable = updateUiState.isUpdateAvailable,
-                        onOpenUpdatePopup = {
-                            focusManager.clearFocus()
-                            UpdateChecker.openUpdatePopup()
-                        },
-                        authState = authState,
-                        onOpenAccountCard = {
-                            focusManager.clearFocus()
-                            YouTubeAuthManager.openAccountCard()
-                        }
-                    )
+                    ) {
+                        VideosHubTopBar(
+                            searchInput = searchInput,
+                            onSearchInputChanged = {
+                                searchInput = it
+                                resetHeaderToVisible()
+                            },
+                            onSearchFocusChanged = { focused ->
+                                isSearchFocused = focused
+                                if (focused) {
+                                    resetHeaderToVisible()
+                                }
+                            },
+                            onSubmitSearch = {
+                                val trimmed = searchInput.trim()
+                                isSearchFocused = false
+                                focusManager.clearFocus()
+                                resetHeaderToVisible()
+                                searchInput = trimmed
+                                activeSearchQuery = trimmed
+                                if (trimmed.isNotEmpty()) {
+                                    SearchHistoryStore.addQuery(trimmed, context)
+                                }
+                            },
+                            onClearSearch = {
+                                searchInput = ""
+                                resetHeaderToVisible()
+                                if (activeSearchQuery.isNotEmpty()) {
+                                    activeSearchQuery = ""
+                                }
+                            },
+                            onBackToBrowser = onBackToBrowser,
+                            isStandaloneVideosApp = isStandaloneVideosApp,
+                            isDarkTheme = isDarkTheme,
+                            onToggleTheme = onToggleTheme,
+                            isUpdateAvailable = updateUiState.isUpdateAvailable,
+                            onOpenUpdatePopup = {
+                                isSearchFocused = false
+                                focusManager.clearFocus()
+                                UpdateChecker.openUpdatePopup()
+                            },
+                            authState = authState,
+                            onOpenAccountCard = {
+                                isSearchFocused = false
+                                focusManager.clearFocus()
+                                YouTubeAuthManager.openAccountCard()
+                            }
+                        )
+                    }
 
                     // 2. Horizontal Category Chips Row (Preserves strict 5 personal tabs)
                     VideosCategoryChipsRow(
@@ -2681,6 +2720,59 @@ fun VideosHubScreen(
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                         thickness = 0.5.dp
+                    )
+                }
+
+                // 2d. In-Tree Recent Searches Panel directly beneath the Search Bar (NEVER DropdownMenu or Popup)
+                val showSearchHistoryPanel = isSearchFocused &&
+                    filteredSearchHistory.isNotEmpty() &&
+                    !isPlayerFullscreen &&
+                    !isWatchSheetExpanded &&
+                    !isPlayerMostlyExpanded &&
+                    activeChannelTarget == null &&
+                    !authState.isAccountCardVisible &&
+                    !updateUiState.isPopupVisible &&
+                    activeVideoCardOptions == null &&
+                    saveToPlaylistTarget == null
+                val searchHistoryTopOffsetDp = with(LocalDensity.current) {
+                    (searchTopBarHeightPx + headerOffsetPx).coerceAtLeast(0f).toDp()
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showSearchHistoryPanel,
+                    enter = fadeIn(tween(140, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(110, easing = FastOutSlowInEasing)),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = searchHistoryTopOffsetDp)
+                ) {
+                    VidTubeSearchHistoryPanel(
+                        historyItems = filteredSearchHistory,
+                        searchInput = searchInput,
+                        onSelectQuery = { selectedQuery ->
+                            val trimmed = selectedQuery.trim()
+                            isSearchFocused = false
+                            focusManager.clearFocus()
+                            resetHeaderToVisible()
+                            searchInput = trimmed
+                            activeSearchQuery = trimmed
+                            if (trimmed.isNotEmpty()) {
+                                SearchHistoryStore.addQuery(trimmed, context)
+                            }
+                        },
+                        onFillQuery = { fillQuery ->
+                            searchInput = fillQuery
+                            resetHeaderToVisible()
+                        },
+                        onRemoveQuery = { removeQuery ->
+                            SearchHistoryStore.removeQuery(removeQuery, context)
+                        },
+                        onClearAll = {
+                            SearchHistoryStore.clearAll(context)
+                        },
+                        onDismiss = {
+                            isSearchFocused = false
+                            focusManager.clearFocus()
+                        }
                     )
                 }
             }
@@ -3333,7 +3425,7 @@ fun VideosHubScreen(
 private fun VideosHubTopBar(
     searchInput: String,
     onSearchInputChanged: (String) -> Unit,
-    onSearchFocused: () -> Unit = {},
+    onSearchFocusChanged: (Boolean) -> Unit = {},
     onSubmitSearch: () -> Unit,
     onClearSearch: () -> Unit,
     onBackToBrowser: () -> Unit,
@@ -3349,6 +3441,12 @@ private fun VideosHubTopBar(
     val configuration = LocalConfiguration.current
     val isWideScreenTopBar = isStandaloneVideosApp && configuration.screenWidthDp >= 700
     val searchPlaceholderText = if (isStandaloneVideosApp) "Search VidTube..." else "Search videos..."
+    var searchFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = searchInput, selection = TextRange(searchInput.length)))
+    }
+    if (searchFieldValue.text != searchInput) {
+        searchFieldValue = TextFieldValue(text = searchInput, selection = TextRange(searchInput.length))
+    }
 
     @Composable
     fun SearchFieldPill(modifier: Modifier = Modifier) {
@@ -3383,8 +3481,13 @@ private fun VideosHubTopBar(
                     )
                 }
                 BasicTextField(
-                    value = searchInput,
-                    onValueChange = onSearchInputChanged,
+                    value = searchFieldValue,
+                    onValueChange = { updated ->
+                        searchFieldValue = updated
+                        if (updated.text != searchInput) {
+                            onSearchInputChanged(updated.text)
+                        }
+                    },
                     singleLine = true,
                     textStyle = TextStyle(
                         fontFamily = PlusJakartaSansFontFamily,
@@ -3397,9 +3500,7 @@ private fun VideosHubTopBar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                onSearchFocused()
-                            }
+                            onSearchFocusChanged(focusState.isFocused)
                         }
                         .testTag("videos_search_input")
                 )
