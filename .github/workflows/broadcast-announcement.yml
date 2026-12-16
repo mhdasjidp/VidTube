@@ -32,11 +32,10 @@ jobs:
           python-version: '3.11'
 
       - name: Install firebase-admin
-        run: pip install firebase-admin
+        run: pip install --quiet firebase-admin
 
       - name: Send FCM Broadcast
         env:
-          # Replace FIREBASE_SERVICE_ACCOUNT with the exact secret name from your update workflow
           FIREBASE_SA_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
           MSG_TITLE: ${{ inputs.title }}
           MSG_BODY: ${{ inputs.message }}
@@ -47,7 +46,11 @@ jobs:
           import json, os, firebase_admin
           from firebase_admin import credentials, messaging
 
-          cred_dict = json.loads(os.environ["FIREBASE_SA_JSON"])
+          raw_sa = os.environ.get("FIREBASE_SA_JSON", "").strip()
+          if not raw_sa:
+              raise SystemExit("ERROR: FCM_SERVICE_ACCOUNT_JSON secret is empty.")
+
+          cred_dict = json.loads(raw_sa)
           firebase_admin.initialize_app(credentials.Certificate(cred_dict))
 
           payload = messaging.Message(
