@@ -1069,16 +1069,14 @@ object YouTubeFeedRepository {
 
             val effectiveContinuation = continuationToken?.takeIf { it.isNotBlank() } ?: previousRefreshToken
 
-            val rawPage: VideoFeedPage = when {
+                    val rawPage: VideoFeedPage = when {
                 // 1. Continuation pagination or pull-to-refresh next-batch request
                 !effectiveContinuation.isNullOrBlank() -> {
-                // 1. Continuation pagination request
-                !continuationToken.isNullOrBlank() -> {
                     if (effectiveCategory.browseId != null && cleanQuery.isEmpty()) {
                         val browseAttempt = runSuspendCatching {
                             executeBrowseRequest(
                                 browseId = null,
-                                continuationToken = continuationToken
+                                continuationToken = effectiveContinuation
                             )
                         }
                         val browseContPage = browseAttempt.getOrNull()
@@ -1087,7 +1085,7 @@ object YouTubeFeedRepository {
                         } else {
                             val searchFallback = executeSearchRequest(
                                 query = null,
-                                continuationToken = continuationToken
+                                continuationToken = effectiveContinuation
                             )
                             if (searchFallback.items.isEmpty()) {
                                 browseAttempt.exceptionOrNull()?.let { throw it }
@@ -1098,7 +1096,7 @@ object YouTubeFeedRepository {
                         val searchAttempt = runSuspendCatching {
                             executeSearchRequest(
                                 query = null,
-                                continuationToken = continuationToken
+                                continuationToken = effectiveContinuation
                             )
                         }
                         val searchContPage = searchAttempt.getOrNull()
@@ -1107,7 +1105,7 @@ object YouTubeFeedRepository {
                         } else {
                             val browseFallback = executeBrowseRequest(
                                 browseId = null,
-                                continuationToken = continuationToken
+                                continuationToken = effectiveContinuation
                             )
                             if (browseFallback.items.isEmpty()) {
                                 searchAttempt.exceptionOrNull()?.let { throw it }
