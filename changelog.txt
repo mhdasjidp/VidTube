@@ -1,2 +1,2 @@
-Fixed missing channel profile pictures on multi-channel collaboration videos (avatarStackViewModel)
-​Added fallback avatar extraction for modern and compact YouTube feed renderers
+​Pressing the Back button while scrolled down in any feed now smoothly scrolls back to the top and restores the top bar (just like YouTube)
+​Pressing Back again at the top of the feed exits normally without interrupting Watch View, Comments, Search, or Channel Page back navigation
