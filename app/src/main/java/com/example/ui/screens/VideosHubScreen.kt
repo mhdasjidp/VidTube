@@ -1910,10 +1910,16 @@ fun VideosHubScreen(
     val isPlayerMostlyExpanded by remember {
         derivedStateOf { activeWatchItem != null && playerExpandFraction.value > 0.5f }
     }
+    var isFeedScrolledDown by remember { mutableStateOf(false) }
+    val scrollFeedToTopRef = remember {
+        object {
+            var scrollToTop: () -> Unit = {}
+        }
+    }
     BackHandler(
         enabled = !isPlayerFullscreen &&
             !authState.isSignInWebViewVisible &&
-            (isSearchFocused || activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty())
+            (isSearchFocused || activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty() || isFeedScrolledDown)
     ) {
         when {
             isSearchFocused -> {
@@ -1959,6 +1965,9 @@ fun VideosHubScreen(
             activeSearchQuery.isNotEmpty() -> {
                 searchInput = ""
                 activeSearchQuery = ""
+            }
+            isFeedScrolledDown -> {
+                scrollFeedToTopRef.scrollToTop()
             }
             else -> {
                 if (!isStandaloneVideosApp) {
@@ -2056,6 +2065,7 @@ fun VideosHubScreen(
         selectedLocalPlaylistId,
         authState.isSignedIn
     ) {
+        isFeedScrolledDown = false
         resetHeaderToVisible()
     }
 
@@ -2216,6 +2226,22 @@ fun VideosHubScreen(
                                                     feedGridState.firstVisibleItemIndex > 0 ||
                                                         feedGridState.firstVisibleItemScrollOffset >= headerHeightPx.roundToInt()
                                                 }
+                                                scrollFeedToTopRef.scrollToTop = {
+                                                    resetHeaderToVisible()
+                                                    coroutineScope.launch {
+                                                        feedGridState.animateScrollToItem(0)
+                                                    }
+                                                }
+                                            }
+                                            LaunchedEffect(feedGridState) {
+                                                snapshotFlow {
+                                                    feedGridState.firstVisibleItemIndex > 0 ||
+                                                        feedGridState.firstVisibleItemScrollOffset > 0
+                                                }
+                                                    .distinctUntilChanged()
+                                                    .collect { scrolled ->
+                                                        isFeedScrolledDown = scrolled
+                                                    }
                                             }
                                             LaunchedEffect(feedGridState, gridColumns) {
                                                 snapshotFlow {
@@ -2331,6 +2357,22 @@ fun VideosHubScreen(
                                                     feedListState.firstVisibleItemIndex > 0 ||
                                                         feedListState.firstVisibleItemScrollOffset >= headerHeightPx.roundToInt()
                                                 }
+                                                scrollFeedToTopRef.scrollToTop = {
+                                                    resetHeaderToVisible()
+                                                    coroutineScope.launch {
+                                                        feedListState.animateScrollToItem(0)
+                                                    }
+                                                }
+                                            }
+                                            LaunchedEffect(feedListState) {
+                                                snapshotFlow {
+                                                    feedListState.firstVisibleItemIndex > 0 ||
+                                                        feedListState.firstVisibleItemScrollOffset > 0
+                                                }
+                                                    .distinctUntilChanged()
+                                                    .collect { scrolled ->
+                                                        isFeedScrolledDown = scrolled
+                                                    }
                                             }
                                             LaunchedEffect(feedListState) {
                                                 snapshotFlow {
