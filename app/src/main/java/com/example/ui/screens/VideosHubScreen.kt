@@ -4745,7 +4745,7 @@ private fun NativeVideoWatchOverlay(
         val expandedPlayerTopY = 0.dp
 
         // Tablet docked mini-player anchors in the bottom-end (bottom-right) corner with widthIn(max = 400.dp) and 16.dp margin
-        val miniBarBottomMargin = if (isTablet) 16.dp else 38.dp
+               val miniBarBottomMargin = if (isTablet) 16.dp else 12.dp
         val miniBarHeight = 66.dp
         val miniPlayerVideoWidth = 96.dp
         val miniPlayerVideoHeight = 54.dp
