@@ -1,3 +1,1 @@
-Pull-to-refresh now loads a fresh batch of videos on Home, All, Trending, and category feeds
-​Discovery feeds now shuffle on app launch so you see new videos every time you reopen VidTube
-​Preserved chronological order for Subscriptions, History, Watch Later, Liked Videos, and search results
+​Positioned the phone mini-player closer to the bottom edge for a cleaner, more comfortable layout
