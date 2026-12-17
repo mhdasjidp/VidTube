@@ -1,1 +1,2 @@
-​Positioned the phone mini-player closer to the bottom edge for a cleaner, more comfortable layout
+Fixed missing channel profile pictures on multi-channel collaboration videos (avatarStackViewModel)
+​Added fallback avatar extraction for modern and compact YouTube feed renderers
