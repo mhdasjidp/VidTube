@@ -1049,19 +1049,29 @@ object YouTubeFeedRepository {
                 "$authPrefix:cat:${effectiveCategory.name}"
             }
 
-            if (forceRefresh && continuationToken == null) {
-                feedCache.remove(cacheKey)
-            } else if (!forceRefresh && continuationToken == null) {
-                feedCache[cacheKey]?.let { cached ->
-                    if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
-                        cached.page.items.isNotEmpty()
-                    ) {
-                        return@runSuspendCatching cached.page
+                       val isDiscoveryFeed = cleanQuery.isEmpty() &&
+                (!effectiveCategory.isPersonalSection || effectiveCategory == VideoFeedCategory.HOME)
+
+            val previousRefreshToken = if (forceRefresh && continuationToken == null) {
+                feedCache.remove(cacheKey)?.page?.continuationToken?.takeIf { isDiscoveryFeed && it.isNotBlank() }
+            } else {
+                if (!forceRefresh && continuationToken == null) {
+                    feedCache[cacheKey]?.let { cached ->
+                        if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
+                            cached.page.items.isNotEmpty()
+                        ) {
+                            return@runSuspendCatching cached.page
+                        }
                     }
                 }
+                null
             }
 
-            val page: VideoFeedPage = when {
+            val effectiveContinuation = continuationToken?.takeIf { it.isNotBlank() } ?: previousRefreshToken
+
+            val rawPage: VideoFeedPage = when {
+                // 1. Continuation pagination or pull-to-refresh next-batch request
+                !effectiveContinuation.isNullOrBlank() -> {
                 // 1. Continuation pagination request
                 !continuationToken.isNullOrBlank() -> {
                     if (effectiveCategory.browseId != null && cleanQuery.isEmpty()) {
@@ -1181,6 +1191,12 @@ object YouTubeFeedRepository {
                         continuationToken = null
                     )
                 }
+            }
+
+            val page = if (continuationToken == null && isDiscoveryFeed && rawPage.items.size > 1) {
+                rawPage.copy(items = rawPage.items.shuffled())
+            } else {
+                rawPage
             }
 
             if (continuationToken == null && page.items.isNotEmpty()) {
