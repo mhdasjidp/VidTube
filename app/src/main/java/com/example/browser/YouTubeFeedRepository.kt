@@ -2811,17 +2811,9 @@ object YouTubeFeedRepository {
             }
         }
 
-        val decoratedAvatarVm = metadataRows
-            ?.optJSONObject("image")
-            ?.optJSONObject("decoratedAvatarViewModel")
-        val avatarUrl = decoratedAvatarVm
-            ?.optJSONObject("avatar")
-            ?.optJSONObject("avatarViewModel")
-            ?.optJSONObject("image")
-            ?.optJSONArray("sources")
-            ?.optJSONObject(0)
-            ?.optString("url")
-            .orEmpty()
+        val avatarImageContainer = metadataRows?.optJSONObject("image")
+        val decoratedAvatarVm = avatarImageContainer?.optJSONObject("decoratedAvatarViewModel")
+        val avatarUrl = extractAvatarFromViewModelContainer(avatarImageContainer)
         val channelId = extractArtistBrowseIdFromEndpoint(
             decoratedAvatarVm
                 ?.optJSONObject("rendererContext")
@@ -3055,7 +3047,8 @@ object YouTubeFeedRepository {
     }
 
     private fun extractChannelAvatarUrl(renderer: JSONObject): String {
-        val supported = renderer.optJSONObject("channelThumbnailSupportedRenderers")
+        val supportedRenderer = renderer.optJSONObject("channelThumbnailSupportedRenderers")
+        val supported = supportedRenderer
             ?.optJSONObject("channelThumbnailWithLinkRenderer")
             ?.optJSONObject("thumbnail")
             ?.optJSONArray("thumbnails")
@@ -3063,6 +3056,16 @@ object YouTubeFeedRepository {
             val raw = supported.optJSONObject(0)?.optString("url").orEmpty()
             if (raw.isNotBlank()) return normalizeImageUrl(raw)
         }
+
+        extractAvatarFromViewModelContainer(renderer.optJSONObject("avatar"))
+            .takeIf { it.isNotBlank() }?.let { return it }
+
+        extractAvatarFromViewModelContainer(supportedRenderer)
+            .takeIf { it.isNotBlank() }?.let { return it }
+
+        extractCompactAvatarUrlFromArray(
+            renderer.optJSONObject("channelThumbnail")?.optJSONArray("thumbnails")
+        ).takeIf { it.isNotBlank() }?.let { return it }
 
         val ownerThumbs = renderer.optJSONObject("owner")
             ?.optJSONObject("thumbnail")
@@ -4819,6 +4822,37 @@ object YouTubeFeedRepository {
                 ?.optJSONObject("image")
                 ?.optJSONArray("sources")
         ).takeIf { it.isNotBlank() }?.let { return it }
+
+        val stackedAvatars = container.optJSONObject("avatarStackViewModel")?.optJSONArray("avatars")
+        if (stackedAvatars != null) {
+            for (i in 0 until stackedAvatars.length()) {
+                val entry = stackedAvatars.optJSONObject(i) ?: continue
+                extractCompactAvatarUrlFromArray(
+                    entry.optJSONObject("avatarViewModel")
+                        ?.optJSONObject("image")
+                        ?.optJSONArray("sources")
+                ).takeIf { it.isNotBlank() }?.let { return it }
+
+                extractCompactAvatarUrlFromArray(
+                    entry.optJSONObject("decoratedAvatarViewModel")
+                        ?.optJSONObject("avatar")
+                        ?.optJSONObject("avatarViewModel")
+                        ?.optJSONObject("image")
+                        ?.optJSONArray("sources")
+                ).takeIf { it.isNotBlank() }?.let { return it }
+
+                extractCompactAvatarUrlFromArray(
+                    entry.optJSONObject("avatar")
+                        ?.optJSONObject("avatarViewModel")
+                        ?.optJSONObject("image")
+                        ?.optJSONArray("sources")
+                ).takeIf { it.isNotBlank() }?.let { return it }
+
+                extractCompactAvatarUrlFromArray(
+                    entry.optJSONObject("image")?.optJSONArray("sources")
+                ).takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
 
         extractCompactAvatarUrlFromArray(
             container.optJSONObject("avatarViewModel")
