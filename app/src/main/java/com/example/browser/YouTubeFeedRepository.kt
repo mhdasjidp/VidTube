@@ -373,7 +373,8 @@ object YouTubeFeedRepository {
     private val relatedCache = ConcurrentHashMap<String, List<VideoFeedItem>>()
     private val musicUpNextCache = ConcurrentHashMap<String, List<VideoItem>>()
     private val channelVideosCache = ConcurrentHashMap<String, CachedPage>()
-    private val channelAvatarCache = ConcurrentHashMap<String, String>()
+       private val channelAvatarCache = ConcurrentHashMap<String, String>()
+    private val channelSubscriberCache = ConcurrentHashMap<String, String>()
     private val channelAvatarNegativeCache = ConcurrentHashMap<String, Long>()
     private val inFlightChannelAvatarRequests = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val channelAvatarLookupSemaphore = Semaphore(4)
@@ -404,6 +405,7 @@ object YouTubeFeedRepository {
         musicUpNextCache.clear()
         channelVideosCache.clear()
         channelAvatarCache.clear()
+        channelSubscriberCache.clear()
         channelAvatarNegativeCache.clear()
         cachedSubscribedChannels = emptyList()
         cachedSubscribedChannelsTimestampMs = 0L
@@ -5341,6 +5343,141 @@ object YouTubeFeedRepository {
 
         return ""
     }
+    fun getCachedChannelSubscriberCount(videoId: String, channelId: String = ""): String {
+        val cleanCid = channelId.trim()
+        if (cleanCid.isNotEmpty()) {
+            channelSubscriberCache["cid:$cleanCid"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val cleanVid = extractDirectStrictVideoId(videoId)
+        if (cleanVid.isNotEmpty()) {
+            channelSubscriberCache["vid:$cleanVid"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return ""
+    }
+
+    suspend fun fetchChannelSubscriberCount(
+        videoId: String,
+        channelId: String = ""
+    ): String = withContext(Dispatchers.IO) {
+        val cleanVid = extractDirectStrictVideoId(videoId)
+        val cleanCid = channelId.trim()
+
+        getCachedChannelSubscriberCount(cleanVid, cleanCid)
+            .takeIf { it.isNotBlank() }?.let { return@withContext it }
+
+        if (cleanVid.isNotEmpty()) {
+            val nextPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("videoId", cleanVid)
+            }
+            val nextRoot = runSuspendCatching {
+                postInnerTubeJson(NEXT_ENDPOINT, nextPayload, allowAuth = false)
+            }.getOrNull()
+            if (nextRoot != null) {
+                val (ownerBrowseId, subText) = extractSubscriberCountFromNextResponse(nextRoot)
+                if (subText.isNotBlank()) {
+                    channelSubscriberCache["vid:$cleanVid"] = subText
+                    val resolvedCid = ownerBrowseId.ifBlank { cleanCid }
+                    if (resolvedCid.isNotBlank()) {
+                        channelSubscriberCache["cid:$resolvedCid"] = subText
+                    }
+                    return@withContext subText
+                }
+            }
+        }
+
+        if (cleanCid.isNotEmpty()) {
+            val browsePayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", cleanCid)
+            }
+            val browseRoot = runSuspendCatching {
+                postInnerTubeJson(BROWSE_ENDPOINT, browsePayload, allowAuth = false)
+            }.getOrNull()
+            if (browseRoot != null) {
+                val subText = extractSubscriberCountFromBrowseResponse(browseRoot)
+                if (subText.isNotBlank()) {
+                    channelSubscriberCache["cid:$cleanCid"] = subText
+                    if (cleanVid.isNotEmpty()) {
+                        channelSubscriberCache["vid:$cleanVid"] = subText
+                    }
+                    return@withContext subText
+                }
+            }
+        }
+
+        ""
+    }
+
+    private fun extractSubscriberCountFromNextResponse(root: JSONObject): Pair<String, String> {
+        var foundBrowseId = ""
+        var foundSubs = ""
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 24 || foundSubs.isNotEmpty()) return
+            when (node) {
+                is JSONObject -> {
+                    val ownerRenderer = node.optJSONObject("videoOwnerRenderer")
+                    if (ownerRenderer != null) {
+                        val subs = extractText(ownerRenderer.optJSONObject("subscriberCountText")).trim()
+                        if (subs.isNotBlank()) {
+                            foundSubs = subs
+                            foundBrowseId = extractArtistBrowseIdFromEndpoint(
+                                ownerRenderer.optJSONObject("navigationEndpoint")
+                            )
+                            return
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext() && foundSubs.isEmpty()) {
+                        val key = keys.next()
+                        if (key == "secondaryResults" || key == "engagementPanels") continue
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (foundSubs.isNotEmpty()) break
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root.optJSONObject("contents") ?: root, 0)
+        return foundBrowseId to foundSubs
+    }
+
+    private fun extractSubscriberCountFromBrowseResponse(root: JSONObject): String {
+        val header = root.optJSONObject("header") ?: return ""
+        extractText(
+            header.optJSONObject("c4TabbedHeaderRenderer")?.optJSONObject("subscriberCountText")
+        ).trim().takeIf { it.isNotBlank() }?.let { return it }
+
+        val rows = header.optJSONObject("pageHeaderRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("pageHeaderViewModel")
+            ?.optJSONObject("metadata")
+            ?.optJSONObject("contentMetadataViewModel")
+            ?.optJSONArray("metadataRows")
+        if (rows != null) {
+            for (i in 0 until rows.length()) {
+                val parts = rows.optJSONObject(i)?.optJSONArray("metadataParts") ?: continue
+                for (j in 0 until parts.length()) {
+                    val text = parts.optJSONObject(j)
+                        ?.optJSONObject("text")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                    if (text.contains("subscriber", ignoreCase = true)) {
+                        return text
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
 
     private fun extractChannelAvatarFromNextResponse(root: JSONObject): Pair<String, String> {
         var foundBrowseId = ""
