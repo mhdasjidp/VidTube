@@ -1,2 +1,3 @@
-​Pressing the Back button while scrolled down in any feed now smoothly scrolls back to the top and restores the top bar (just like YouTube)
-​Pressing Back again at the top of the feed exits normally without interrupting Watch View, Comments, Search, or Channel Page back navigation
+Decluttered the video player overlay to show only essential controls: Play/Pause, Previous/Next, Captions (CC), Fullscreen, and Settings (Gear)
+​Added a smooth YouTube-style slide-up bottom sheet under the Gear icon for Quality, Playback Speed, Captions, Audio Track, Sleep Timer, Autoplay, Audio-Only Mode, Mute, and Picture-in-Picture
+​Removed the redundant Web Player button from the video overlay
