@@ -1,1 +1,2 @@
-Added YouTube link interception (youtube.com, youtu.be, m.youtube.com, music.youtube.com) and Share → VidTube support so external YouTube links open and play directly in VidTube
+Fixed caption language switching by passing YouTube's expected languageCode / vss_id payload to setOption
+​Synced the CC badge to read YouTube's actual active caption track and reset requested caption language when switching videos or disabling captions
