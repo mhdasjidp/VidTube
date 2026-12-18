@@ -1,2 +1,1 @@
-​Moved the player Settings (Gear) bottom sheet to the root watch overlay so it slides up smoothly from the bottom of the full screen instead of being clipped inside the 16:9 video box
-​Kept full navigation-bar safe-area padding and fullscreen compatibility across portrait and landscape modes
+Added YouTube link interception (youtube.com, youtu.be, m.youtube.com, music.youtube.com) and Share → VidTube support so external YouTube links open and play directly in VidTube
