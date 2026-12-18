@@ -1,3 +1,2 @@
-Decluttered the video player overlay to show only essential controls: Play/Pause, Previous/Next, Captions (CC), Fullscreen, and Settings (Gear)
-​Added a smooth YouTube-style slide-up bottom sheet under the Gear icon for Quality, Playback Speed, Captions, Audio Track, Sleep Timer, Autoplay, Audio-Only Mode, Mute, and Picture-in-Picture
-​Removed the redundant Web Player button from the video overlay
+​Moved the player Settings (Gear) bottom sheet to the root watch overlay so it slides up smoothly from the bottom of the full screen instead of being clipped inside the 16:9 video box
+​Kept full navigation-bar safe-area padding and fullscreen compatibility across portrait and landscape modes
