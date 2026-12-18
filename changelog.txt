@@ -1,2 +1,1 @@
-Fixed caption language switching by passing YouTube's expected languageCode / vss_id payload to setOption
-​Synced the CC badge to read YouTube's actual active caption track and reset requested caption language when switching videos or disabling captions
+​Added YouTube-style channel subscriber count display beneath the channel name on the video watch screen with in-memory caching
