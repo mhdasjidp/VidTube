@@ -4685,11 +4685,30 @@ private fun NativeVideoWatchOverlay(
     var isLoadingDescription by remember(item.videoId) {
         mutableStateOf(YouTubeVideoDescriptionRepository.getCachedDescription(item.videoId) == null)
     }
+    var channelSubscriberCountText by remember(item.videoId, item.channelId) {
+        mutableStateOf(
+            YouTubeFeedRepository.getCachedChannelSubscriberCount(
+                videoId = item.videoId,
+                channelId = item.channelId
+            )
+        )
+    }
 
     LaunchedEffect(item.videoId) {
         if (item.videoId.isBlank()) return@LaunchedEffect
         val fetchedDislikes = ReturnYouTubeDislikeRepository.fetchFormattedDislikes(item.videoId)
         dislikeCountText = fetchedDislikes
+    }
+
+    LaunchedEffect(item.videoId, item.channelId) {
+        if (item.videoId.isBlank() && item.channelId.isBlank()) return@LaunchedEffect
+        val fetchedSubs = YouTubeFeedRepository.fetchChannelSubscriberCount(
+            videoId = item.videoId,
+            channelId = item.channelId
+        )
+        if (fetchedSubs.isNotBlank()) {
+            channelSubscriberCountText = fetchedSubs
+        }
     }
 
     LaunchedEffect(item.videoId) {
@@ -5118,17 +5137,34 @@ private fun NativeVideoWatchOverlay(
                         channelName = item.channelName,
                         sizeDp = 36
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = item.channelName,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                                        Spacer(modifier = Modifier.width(10.dp))
+                    Column(
+                        verticalArrangement = Arrangement.Center,
                         modifier = Modifier.weight(1f)
-                    )
+                    ) {
+                        Text(
+                            text = item.channelName,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (channelSubscriberCountText.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(1.dp))
+                            Text(
+                                text = channelSubscriberCountText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.5.sp
+                                ),
+                                color = colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("watch_channel_subscriber_count")
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
