@@ -1,1 +1,1 @@
-​Added YouTube-style channel subscriber count display beneath the channel name on the video watch screen with in-memory caching
+Fixed Python indentation in the GitHub Actions FCM broadcast step and enabled high-priority notification delivery for instant update alerts
