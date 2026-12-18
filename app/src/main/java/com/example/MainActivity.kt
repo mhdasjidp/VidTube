@@ -77,6 +77,7 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.example.browser.YouTubeStreamExtractor
 import com.example.ui.components.NativePlayerUiState
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.screens.VideosHubScreen
@@ -194,7 +195,8 @@ class MainActivity : ComponentActivity() {
         _pipEnabledState.value = isPipEnabled(applicationContext)
         _hdThumbnailsEnabledState.value = isHdThumbnailsEnabled(applicationContext)
         _autoplayNextEnabledState.value = isAutoplayNextEnabled(applicationContext)
-        handleUpdateNotificationIntent(intent)
+                handleUpdateNotificationIntent(intent)
+        handleExternalYouTubeIntent(intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -406,10 +408,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
+       override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleUpdateNotificationIntent(intent)
+        handleExternalYouTubeIntent(intent)
+    }
+
+    private fun handleExternalYouTubeIntent(intent: Intent?) {
+        if (intent == null) return
+        val rawUrl = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            else -> null
+        }?.trim().orEmpty()
+        if (rawUrl.isBlank()) return
+        val videoId = YouTubeStreamExtractor.extractVideoId(rawUrl)
+        if (!videoId.isNullOrBlank()) {
+            _pendingExternalVideoIdFlow.value = videoId
+            intent.data = null
+            intent.removeExtra(Intent.EXTRA_TEXT)
+        }
     }
 
     private fun handleUpdateNotificationIntent(intent: Intent?) {
@@ -805,6 +824,14 @@ class MainActivity : ComponentActivity() {
 
         private val _isAudioOnlyMusicSessionFlow = MutableStateFlow(false)
         val isAudioOnlyMusicSessionFlow: StateFlow<Boolean> = _isAudioOnlyMusicSessionFlow.asStateFlow()
+
+        @Volatile
+               private val _pendingExternalVideoIdFlow = MutableStateFlow<String?>(null)
+        val pendingExternalVideoIdFlow: StateFlow<String?> = _pendingExternalVideoIdFlow.asStateFlow()
+
+        fun consumeExternalVideoId() {
+            _pendingExternalVideoIdFlow.value = null
+        }
 
         @Volatile
         var onPipNextVideoRequested: (() -> Unit)? = null
