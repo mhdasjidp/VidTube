@@ -825,7 +825,6 @@ class MainActivity : ComponentActivity() {
         private val _isAudioOnlyMusicSessionFlow = MutableStateFlow(false)
         val isAudioOnlyMusicSessionFlow: StateFlow<Boolean> = _isAudioOnlyMusicSessionFlow.asStateFlow()
 
-        @Volatile
                private val _pendingExternalVideoIdFlow = MutableStateFlow<String?>(null)
         val pendingExternalVideoIdFlow: StateFlow<String?> = _pendingExternalVideoIdFlow.asStateFlow()
 
