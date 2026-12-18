@@ -569,7 +569,9 @@ object NativeYouTubePlayerEngine {
      * Collected strictly inside leaf Watch-player composables so feeds never recompose.
      */
     private val _isMidPlaybackBuffering = MutableStateFlow(false)
-    val isMidPlaybackBuffering: StateFlow<Boolean> = _isMidPlaybackBuffering.asStateFlow()
+       val isMidPlaybackBuffering: StateFlow<Boolean> = _isMidPlaybackBuffering.asStateFlow()
+
+    val activeInTreeMenuState = mutableStateOf(InTreePlayerMenu.NONE)
 
     private val bufferingDebounceRunnable = Runnable {
         val current = _state.value
@@ -8895,7 +8897,8 @@ fun BravoNativeYouTubePlayer(
     onFullscreenSwipeDragEnd: ((isEnteringFullscreen: Boolean, committed: Boolean) -> Unit)? = null,
     onCompactMiniPlayerTap: (() -> Unit)? = null,
     showManualPipButton: Boolean = false,
-    onEnterPip: (() -> Unit)? = null
+        onEnterPip: (() -> Unit)? = null,
+    renderSettingsSheetLocally: Boolean = true
 ) {
     val context = LocalContext.current
     val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
@@ -8916,7 +8919,7 @@ fun BravoNativeYouTubePlayer(
     }
 
     var controlsVisible by remember { mutableStateOf(true) }
-    var activeInTreeMenu by remember { mutableStateOf(InTreePlayerMenu.NONE) }
+        var activeInTreeMenu by NativeYouTubePlayerEngine.activeInTreeMenuState
     var isDraggingSlider by remember { mutableStateOf(false) }
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var lastControlInteractionMs by remember { mutableLongStateOf(0L) }
@@ -10381,8 +10384,9 @@ fun BravoNativeYouTubePlayer(
         )
 
                // 5. Smooth YouTube-Style In-Tree Bottom Sheet for Settings, Quality, Speed, Captions, Audio Track & Sleep Timer
-        AnimatedVisibility(
-            visible = !isCompactMiniMode &&
+               AnimatedVisibility(
+            visible = renderSettingsSheetLocally &&
+                !isCompactMiniMode &&
                 activeInTreeMenu != InTreePlayerMenu.NONE &&
                 (playerState.isVideoReadyForDisplay || playerState.stream != null),
             enter = fadeIn(tween(180, easing = FastOutSlowInEasing)),
@@ -12076,6 +12080,752 @@ private fun BravoVideoLoadingCurtainOverlay(
                             Text("Open in Browser Tab", fontWeight = FontWeight.SemiBold)
                         }
                     }
+                }
+            }
+        }
+    }
+}
+@Composable
+fun BravoPlayerSettingsBottomSheet(
+    coolEcoMode: Boolean,
+    isCompactMiniMode: Boolean = false,
+    showManualPipButton: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val playerState by NativeYouTubePlayerEngine.state.collectAsStateWithLifecycle()
+    val sleepTimerState by SleepTimerManager.state.collectAsStateWithLifecycle()
+    val autoplayNextEnabled by MainActivity.autoplayNextEnabledState.collectAsStateWithLifecycle()
+    val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
+    var activeInTreeMenu by NativeYouTubePlayerEngine.activeInTreeMenuState
+    val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+
+    val playerPillFill = Color(0xCC11161F)
+    val playerPillBorder = Color.White.copy(alpha = 0.20f)
+    val playerPillActiveEmerald = Color(0xFF10B981)
+    val playerPillActiveBlue = Color(0xFF3B82F6)
+    val playerPanelChipUnselected = Color(0xFF1E2636)
+
+    AnimatedVisibility(
+        visible = !isCompactMiniMode &&
+            !isInPipMode &&
+            activeInTreeMenu != InTreePlayerMenu.NONE &&
+            (playerState.isVideoReadyForDisplay || playerState.stream != null),
+        enter = fadeIn(tween(180, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(150, easing = FastOutSlowInEasing)),
+        modifier = modifier
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.58f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    activeInTreeMenu = InTreePlayerMenu.NONE
+                }
+        ) {
+            val maxSheetHeight = (maxHeight * 0.72f).coerceAtLeast(240.dp)
+            val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
+            val speedLabel = if (isLiveSpeedLocked) {
+                "1x"
+            } else if (playerState.playbackSpeed % 1f == 0f) {
+                "${playerState.playbackSpeed.toInt()}x"
+            } else {
+                "${playerState.playbackSpeed}x"
+            }
+            val qualitySummary = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
+                "Data Saver (144p)"
+            } else {
+                playerState.resolvedQualityBadge
+            }
+            val captionsSummary = when {
+                playerState.captionsEnabled && !playerState.activeCaptionLanguageCode.isNullOrBlank() ->
+                    "On (${playerState.activeCaptionLanguageCode!!.uppercase()})"
+                playerState.captionsEnabled -> "On"
+                playerState.availableCaptionTracks.isEmpty() -> "Unavailable"
+                else -> "Off"
+            }
+
+            Surface(
+                shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                color = Color(0xF7181C24),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .animateEnterExit(
+                        enter = slideInVertically(
+                            animationSpec = tween(240, easing = FastOutSlowInEasing)
+                        ) { it },
+                        exit = slideOutVertically(
+                            animationSpec = tween(190, easing = FastOutSlowInEasing)
+                        ) { it }
+                    )
+                    .windowInsetsPadding(
+                        WindowInsets.navigationBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                    )
+                    .padding(horizontal = if (playerState.isFullscreen || isTablet) 16.dp else 8.dp)
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .heightIn(max = maxSheetHeight)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consume click inside sheet */ }
+                    .testTag("native_yt_settings_bottom_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(top = 2.dp, bottom = 8.dp)
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.28f))
+                    )
+
+                    if (activeInTreeMenu != InTreePlayerMenu.SETTINGS) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                IconButton(
+                                    onClick = { activeInTreeMenu = InTreePlayerMenu.SETTINGS },
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .testTag("native_yt_sheet_back_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Back to settings",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    text = when (activeInTreeMenu) {
+                                        InTreePlayerMenu.SUBTITLES -> "Captions"
+                                        InTreePlayerMenu.QUALITY -> "Quality"
+                                        InTreePlayerMenu.SPEED -> "Playback speed"
+                                        InTreePlayerMenu.AUDIO_TRACK -> "Audio track"
+                                        InTreePlayerMenu.SLEEP_TIMER -> "Sleep timer"
+                                        else -> ""
+                                    },
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            }
+                            IconButton(
+                                onClick = { activeInTreeMenu = InTreePlayerMenu.NONE },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close menu",
+                                    tint = Color(0xFFCBD5E1),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.12f),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    }
+
+                    when (activeInTreeMenu) {
+                        InTreePlayerMenu.SETTINGS -> {
+                            @Composable
+                            fun SettingsSheetRow(
+                                icon: androidx.compose.ui.graphics.vector.ImageVector,
+                                title: String,
+                                valueText: String = "",
+                                enabled: Boolean = true,
+                                highlightValue: Boolean = false,
+                                showChevron: Boolean = true,
+                                testTag: String? = null,
+                                onClick: () -> Unit
+                            ) {
+                                val contentAlpha = if (enabled) 1f else 0.45f
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = enabled, onClick = onClick)
+                                        .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+                                        .padding(horizontal = 8.dp, vertical = 11.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = title,
+                                            tint = Color.White.copy(alpha = contentAlpha),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = title,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 14.sp
+                                            ),
+                                            color = Color.White.copy(alpha = contentAlpha),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (valueText.isNotBlank()) {
+                                            Text(
+                                                text = valueText,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = if (highlightValue) FontWeight.Bold else FontWeight.Medium,
+                                                    fontSize = 12.sp
+                                                ),
+                                                color = if (highlightValue) {
+                                                    Color(0xFF34D399)
+                                                } else {
+                                                    Color(0xFFCBD5E1).copy(alpha = contentAlpha)
+                                                },
+                                                maxLines = 1
+                                            )
+                                        }
+                                        if (showChevron) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ChevronRight,
+                                                contentDescription = null,
+                                                tint = Color(0xFFCBD5E1).copy(alpha = contentAlpha),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.Tune,
+                                title = "Quality",
+                                valueText = qualitySummary,
+                                testTag = "native_yt_quality_button",
+                                onClick = { activeInTreeMenu = InTreePlayerMenu.QUALITY }
+                            )
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.Speed,
+                                title = "Playback speed",
+                                valueText = speedLabel,
+                                enabled = !isLiveSpeedLocked,
+                                testTag = "native_yt_speed_button",
+                                onClick = { activeInTreeMenu = InTreePlayerMenu.SPEED }
+                            )
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.ClosedCaption,
+                                title = "Captions",
+                                valueText = captionsSummary,
+                                highlightValue = playerState.captionsEnabled,
+                                testTag = "native_yt_sheet_captions_row",
+                                onClick = { activeInTreeMenu = InTreePlayerMenu.SUBTITLES }
+                            )
+                            if (playerState.availableAudioTracks.size > 1) {
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.RecordVoiceOver,
+                                    title = "Audio track",
+                                    valueText = playerState.activeAudioTrackLabel.ifBlank { "Default" },
+                                    testTag = "native_yt_audio_track_button",
+                                    onClick = { activeInTreeMenu = InTreePlayerMenu.AUDIO_TRACK }
+                                )
+                            }
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.Bedtime,
+                                title = "Sleep timer",
+                                valueText = if (sleepTimerState.isActive) sleepTimerState.formatCompactLabel() else "Off",
+                                highlightValue = sleepTimerState.isActive,
+                                testTag = "native_yt_sleep_timer_button",
+                                onClick = { activeInTreeMenu = InTreePlayerMenu.SLEEP_TIMER }
+                            )
+
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.10f),
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.PlayArrow,
+                                title = "Autoplay next",
+                                valueText = if (autoplayNextEnabled) "ON" else "OFF",
+                                highlightValue = autoplayNextEnabled,
+                                showChevron = false,
+                                testTag = "native_yt_autoplay_button",
+                                onClick = {
+                                    val nextEnabled = !autoplayNextEnabled
+                                    MainActivity.setAutoplayNextEnabled(context, nextEnabled)
+                                    SleepTimerManager.onSleepTimerFeedback?.invoke(
+                                        if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
+                                    )
+                                }
+                            )
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.GraphicEq,
+                                title = "Audio-only mode",
+                                valueText = if (playerState.isAudioOnlyMode) "ON" else "OFF",
+                                highlightValue = playerState.isAudioOnlyMode,
+                                showChevron = false,
+                                testTag = "native_yt_sheet_audio_only_row",
+                                onClick = {
+                                    val nextOpt = if (playerState.isAudioOnlyMode) {
+                                        NativeYouTubePlayerEngine.getLastNonAudioQuality()
+                                    } else {
+                                        YouTubeQualityOption.AUDIO_ONLY
+                                    }
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                    NativeYouTubePlayerEngine.selectQuality(
+                                        context = context,
+                                        option = nextOpt,
+                                        coolEcoMode = coolEcoMode
+                                    )
+                                }
+                            )
+                            SettingsSheetRow(
+                                icon = if (playerState.isMuted) {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                },
+                                title = "Mute audio",
+                                valueText = if (playerState.isMuted) "Muted" else "Off",
+                                highlightValue = playerState.isMuted,
+                                showChevron = false,
+                                testTag = "native_yt_mute_button",
+                                onClick = { NativeYouTubePlayerEngine.toggleMute() }
+                            )
+                            if (showManualPipButton && onEnterPip != null && !playerState.isAudioOnlyMode) {
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.PictureInPictureAlt,
+                                    title = "Picture-in-Picture",
+                                    valueText = "Open",
+                                    showChevron = false,
+                                    testTag = "watch_pip_button",
+                                    onClick = {
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                        onEnterPip()
+                                    }
+                                )
+                            }
+                        }
+
+                        InTreePlayerMenu.SUBTITLES -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val isOffSelected = !playerState.captionsEnabled
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isOffSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isOffSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { NativeYouTubePlayerEngine.setCaptionsEnabled(false) }
+                                        .testTag("native_yt_subtitle_off_option")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    ) {
+                                        Text(
+                                            text = "Off",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Medium,
+                                                fontSize = 12.sp
+                                            ),
+                                            color = Color.White
+                                        )
+                                        if (isOffSelected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (playerState.availableCaptionTracks.isEmpty()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = playerPanelChipUnselected,
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "No subtitles available for this video",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                            color = Color(0xFFCBD5E1),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                        )
+                                    }
+                                } else {
+                                    playerState.availableCaptionTracks.forEach { track ->
+                                        val isTrackSelected = playerState.captionsEnabled &&
+                                            (playerState.activeCaptionLanguageCode.equals(track.languageCode, ignoreCase = true) ||
+                                                (playerState.activeCaptionLanguageCode == null && track == playerState.availableCaptionTracks.first()))
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isTrackSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isTrackSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    NativeYouTubePlayerEngine.setCaptionsEnabled(
+                                                        enabled = true,
+                                                        languageCode = track.languageCode
+                                                    )
+                                                }
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                            ) {
+                                                Text(
+                                                    text = track.menuLabel,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = if (isTrackSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        fontSize = 12.sp
+                                                    ),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    color = Color.White
+                                                )
+                                                if (isTrackSelected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = null,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        InTreePlayerMenu.QUALITY -> {
+                            val allOptions = YouTubeQualityOption.resolveDynamicMenuOptions(
+                                playerState.availableYtQualityLevels
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                allOptions.chunked(2).forEach { rowItems ->
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        rowItems.forEach { option ->
+                                            val selected = playerState.selectedQuality == option
+                                            val optionDisplayLabel = YouTubeQualityOption.displayLabelForMenu(
+                                                option = option,
+                                                reportedYtLevels = playerState.availableYtQualityLevels
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (selected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                                        NativeYouTubePlayerEngine.selectQuality(
+                                                            context = context,
+                                                            option = option,
+                                                            coolEcoMode = coolEcoMode
+                                                        )
+                                                    }
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                                                ) {
+                                                    Text(
+                                                        text = optionDisplayLabel,
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontFamily = JetBrainsMonoFontFamily,
+                                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                            fontSize = 11.5.sp
+                                                        ),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = Color.White
+                                                    )
+                                                    if (selected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (rowItems.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                                HorizontalDivider(
+                                    color = Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = playerPillFill,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (playerState.maxAudioQualityEnabled) Color(0xFF34D399).copy(alpha = 0.55f) else Color.White.copy(alpha = 0.16f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { NativeYouTubePlayerEngine.toggleMaxAudioQuality(context) }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    ) {
+                                        Text(
+                                            text = "High-Quality Audio (Max Bitrate)",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+                                            color = Color.White,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = if (playerState.maxAudioQualityEnabled) "ON" else "OFF",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.Bold, fontSize = 11.sp),
+                                            color = if (playerState.maxAudioQualityEnabled) Color(0xFF34D399) else Color(0xFFCBD5E1)
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = playerPillFill,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (playerState.audioFadeEnabled) Color(0xFF34D399).copy(alpha = 0.55f) else Color.White.copy(alpha = 0.16f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { NativeYouTubePlayerEngine.toggleAudioFade(context) }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    ) {
+                                        Text(
+                                            text = "Smooth Audio Fade",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 12.sp),
+                                            color = Color.White,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = if (playerState.audioFadeEnabled) "ON" else "OFF",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.Bold, fontSize = 11.sp),
+                                            color = if (playerState.audioFadeEnabled) Color(0xFF34D399) else Color(0xFFCBD5E1)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        InTreePlayerMenu.SPEED -> {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                NativeYouTubePlayerEngine.playbackSpeeds.forEach { spd ->
+                                    val selected = kotlin.math.abs(playerState.playbackSpeed - spd) < 0.05f
+                                    val label = if (spd % 1f == 0f) "${spd.toInt()}x" else "${spd}x"
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) playerPillActiveBlue else playerPanelChipUnselected,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                activeInTreeMenu = InTreePlayerMenu.NONE
+                                                NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
+                                            }
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    fontSize = 12.5.sp
+                                                ),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        InTreePlayerMenu.AUDIO_TRACK -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                playerState.availableAudioTracks.forEach { track ->
+                                    val isSelected = track.isActive
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSelected) playerPillActiveEmerald else playerPanelChipUnselected,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                NativeYouTubePlayerEngine.selectAudioTrack(track.index)
+                                                activeInTreeMenu = InTreePlayerMenu.NONE
+                                            }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = track.name,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    fontSize = 12.sp
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = Color.White,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (isSelected) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "Active audio track",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        InTreePlayerMenu.SLEEP_TIMER -> {
+                            VidTubeSleepTimerMenuContent(
+                                sleepState = sleepTimerState,
+                                playerPillFill = playerPillFill,
+                                playerPillBorder = playerPillBorder,
+                                playerPillActiveEmerald = playerPillActiveEmerald,
+                                playerPillActiveBlue = playerPillActiveBlue,
+                                playerPanelChipUnselected = playerPanelChipUnselected,
+                                onSelectPresetMinutes = { mins ->
+                                    SleepTimerManager.startCountdown(mins, context)
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                },
+                                onSelectEndOfVideo = {
+                                    SleepTimerManager.startEndOfVideo(context)
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                },
+                                onExtendMinutes = { extra -> SleepTimerManager.extendByMinutes(extra) },
+                                onTurnOff = {
+                                    SleepTimerManager.cancel(showFeedback = true)
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                },
+                                onCustomMinutesChanged = { customMins ->
+                                    SleepTimerManager.setCustomDurationMinutes(customMins, context)
+                                },
+                                onStartCustomDuration = { customMins ->
+                                    SleepTimerManager.startCountdown(customMins, context)
+                                    activeInTreeMenu = InTreePlayerMenu.NONE
+                                },
+                                onToggleFadeOutAudio = { enabled ->
+                                    SleepTimerManager.setFadeOutAudio(enabled, context)
+                                },
+                                onToggleFinishCurrentVideo = { enabled ->
+                                    SleepTimerManager.setFinishCurrentVideo(enabled, context)
+                                },
+                                onInteraction = {}
+                            )
+                        }
+
+                        InTreePlayerMenu.NONE -> Unit
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
         }
