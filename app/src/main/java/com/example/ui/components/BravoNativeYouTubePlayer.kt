@@ -6370,12 +6370,22 @@ object NativeYouTubePlayerEngine {
                         return JSON.stringify(out);
                     }
 
-                    function notifyKotlinCaptionState() {
+                                    function notifyKotlinCaptionState() {
                         if (!window.BravoPlayerBridge || typeof window.BravoPlayerBridge.onCaptionStateChanged !== 'function') return;
                         try {
                             var tracksJson = serializeWrapperCaptionTracks(window.__vidtubeCaptionTracks);
-                            var activeCode = (window.__vidtubeCaptionsEnabled && window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode)
-                                ? String(window.__vidtubeSelectedTrack.languageCode)
+                            var actualCode = null;
+                            try {
+                                var p = window.bravoPlayer;
+                                if (p && typeof p.getOption === 'function') {
+                                    var curTrack = p.getOption('captions', 'track') || p.getOption('cc', 'track');
+                                    if (curTrack && curTrack.languageCode) {
+                                        actualCode = String(curTrack.languageCode).trim();
+                                    }
+                                }
+                            } catch (_) {}
+                            var activeCode = window.__vidtubeCaptionsEnabled
+                                ? (actualCode || (window.__vidtubeSelectedTrack && window.__vidtubeSelectedTrack.languageCode ? String(window.__vidtubeSelectedTrack.languageCode) : null))
                                 : null;
                             window.BravoPlayerBridge.onCaptionStateChanged(
                                 !!window.__vidtubeCaptionsEnabled,
@@ -6396,8 +6406,10 @@ object NativeYouTubePlayerEngine {
 
                         var p = window.bravoPlayer;
 
-                        if (!wantEnabled) {
+                                               if (!wantEnabled) {
                             window.__vidtubePendingCaptionApply = false;
+                            window.__vidtubeRequestedLanguageCode = null;
+                            window.__vidtubeSelectedTrack = null;
                             try {
                                 if (document.documentElement) {
                                     document.documentElement.classList.add('vidtube-cc-off');
@@ -6464,9 +6476,13 @@ object NativeYouTubePlayerEngine {
                             if (targetTrack) {
                                 window.__vidtubeSelectedTrack = targetTrack;
                                 window.__vidtubePendingCaptionApply = false;
-                                if (activeP && typeof activeP.setOption === 'function') {
-                                    try { activeP.setOption('captions', 'track', targetTrack); } catch (e) {}
-                                    try { activeP.setOption('cc', 'track', targetTrack); } catch (e2) {}
+                                                                if (activeP && typeof activeP.setOption === 'function') {
+                                    var ytTrackPayload = { languageCode: String(targetTrack.languageCode || desiredCode || '').trim() };
+                                    var trackVssId = String(targetTrack.vss_id || targetTrack.vssId || '').trim();
+                                    if (trackVssId) ytTrackPayload.vss_id = trackVssId;
+                                    if (targetTrack.kind) ytTrackPayload.kind = String(targetTrack.kind);
+                                    try { activeP.setOption('captions', 'track', ytTrackPayload); } catch (e) {}
+                                    try { activeP.setOption('cc', 'track', ytTrackPayload); } catch (e2) {}
                                 }
                                 postCaptionCommandToIframes({
                                     __vidtubeCaptionCommand: true,
@@ -6976,7 +6992,8 @@ object NativeYouTubePlayerEngine {
                         window.__vidtubeAvailableLevels = [];
                         window.__vidtubeCaptionsEnabled = false;
                         window.__bravoCaptionsEnabled = false;
-                        window.__vidtubeSelectedTrack = null;
+                                               window.__vidtubeSelectedTrack = null;
+                        window.__vidtubeRequestedLanguageCode = null;
                         window.__vidtubeCaptionTracks = [];
                         window.__vidtubePendingCaptionApply = false;
                         window.__vidtubeFirstPlayingCaptionEnforced = false;
