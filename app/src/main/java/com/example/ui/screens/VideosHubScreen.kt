@@ -340,6 +340,7 @@ fun VideosHubScreen(
         NativeYouTubePlayerEngine.state.map { it.isAudioOnlyMode }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = NativeYouTubePlayerEngine.state.value.isAudioOnlyMode)
     val isInPipMode by MainActivity.isInPictureInPictureModeFlow.collectAsStateWithLifecycle()
+    val pendingExternalVideoId by MainActivity.pendingExternalVideoIdFlow.collectAsStateWithLifecycle()
     val isTransitioningToPip by MainActivity.isTransitioningToPipFlow.collectAsStateWithLifecycle()
     val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
     val watchedProgressMap by WatchProgressStore.progressFractions.collectAsStateWithLifecycle()
@@ -1661,6 +1662,28 @@ fun VideosHubScreen(
         onShowStatusNotice(
             if (shuffle) "Shuffling \"$playlistTitle\"" else "Playing \"$playlistTitle\""
         )
+    }
+    LaunchedEffect(pendingExternalVideoId) {
+        val externalVideoId = pendingExternalVideoId
+        if (!externalVideoId.isNullOrBlank()) {
+            MainActivity.consumeExternalVideoId()
+            val matchedItem = feedItems.firstOrNull { it.videoId == externalVideoId }
+                ?: relatedVideos.firstOrNull { it.videoId == externalVideoId }
+                ?: VideoFeedItem(
+                    videoId = externalVideoId,
+                    title = "YouTube Video",
+                    channelName = "YouTube",
+                    channelAvatarUrl = "",
+                    thumbnailUrl = "https://i.ytimg.com/vi/$externalVideoId/hqdefault.jpg",
+                    durationText = "",
+                    viewCountText = "",
+                    publishedTimeText = ""
+                )
+            startNativeVideoPlayback(
+                item = matchedItem,
+                audioOnly = false
+            )
+        }
     }
 
     DisposableEffect(Unit) {
