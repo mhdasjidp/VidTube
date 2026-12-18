@@ -496,13 +496,9 @@ jobs:
           access_token = credentials.token
 
           url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
-                    payload = {
+          payload = {
               "message": {
                   "topic": "vidtube_updates",
-                  "notification": {
-                      "title": f"VidTube Update Available (v{version_name})",
-                      "body": first_changelog,
-                  },
                   "data": {
                       "versionCode": version_code,
                       "versionName": version_name,
@@ -510,10 +506,6 @@ jobs:
                   },
                   "android": {
                       "priority": "high",
-                      "notification": {
-                          "channel_id": "vidtube_updates",
-                          "icon": "ic_notification_vidtube",
-                      },
                   },
               }
           }
