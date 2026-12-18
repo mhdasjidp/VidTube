@@ -238,6 +238,7 @@ import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
 import com.example.browser.YouTubeVideoDescriptionRepository
 import com.example.ui.components.BravoNativeYouTubePlayer
+import com.example.ui.components.BravoPlayerSettingsBottomSheet
 import com.example.ui.components.CommentRepliesUiState
 import com.example.ui.components.GuestWatchLaterNoticeView
 import com.example.ui.components.MyPlaylistsSectionView
@@ -5881,10 +5882,11 @@ private fun NativeVideoWatchOverlay(
                         onExpandFromMiniPlayer()
                     }
                 },
-                showManualPipButton = isPipSupported && pipEnabled,
+                                showManualPipButton = isPipSupported && pipEnabled,
                 onEnterPip = {
                     (context as? MainActivity)?.enterVidTubePip()
-                }
+                },
+                renderSettingsSheetLocally = false
             )
         }
 
@@ -6118,12 +6120,26 @@ private fun NativeVideoWatchOverlay(
 
                     // Inset 2.dp playback progress bar isolated in a tiny leaf composable so 500ms playback ticks
                     // NEVER recompose NativeVideoWatchOverlay, feed grids, tablet Up Next, or Comments.
-                    MiniPlayerProgressBar(
+                                       MiniPlayerProgressBar(
                         isLive = isLiveInMiniPlayer,
                         modifier = Modifier.align(Alignment.BottomStart)
                     )
                 }
             }
+        }
+
+        if (!isInPipMode) {
+            BravoPlayerSettingsBottomSheet(
+                coolEcoMode = coolEcoMode,
+                isCompactMiniMode = isCompactMiniModeForPlayer,
+                showManualPipButton = isPipSupported && pipEnabled,
+                onEnterPip = {
+                    (context as? MainActivity)?.enterVidTubePip()
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(40f)
+            )
         }
     }
 }
