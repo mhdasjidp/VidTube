@@ -40,6 +40,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -106,7 +108,11 @@ import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -223,6 +229,7 @@ data class YouTubeAudioTrack(
 
 enum class InTreePlayerMenu {
     NONE,
+    SETTINGS,
     SUBTITLES,
     QUALITY,
     SPEED,
@@ -540,6 +547,8 @@ object NativeYouTubePlayerEngine {
     var onActiveVideoChangedListener: ((item: VideoFeedItem, isNewVideo: Boolean) -> Unit)? = null
     var onInterceptedYouTubeUrlListener: ((videoId: String) -> Unit)? = null
     var onVideoEndedListener: (() -> Boolean)? = null
+    var onSkipNextRequested: (() -> Boolean)? = null
+    var onSkipPreviousRequested: (() -> Boolean)? = null
 
     @Volatile
     private var upNextCandidates: List<VideoFeedItem> = emptyList()
@@ -8957,8 +8966,11 @@ fun BravoNativeYouTubePlayer(
         lastControlInteractionMs = SystemClock.uptimeMillis()
         lastInteractionTick = System.currentTimeMillis()
         NativeYouTubePlayerEngine.setInTreeMenuOpen(activeInTreeMenu != InTreePlayerMenu.NONE)
-        if (activeInTreeMenu == InTreePlayerMenu.QUALITY || activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
-            NativeYouTubePlayerEngine.refreshAudioTracks()
+                if (activeInTreeMenu == InTreePlayerMenu.SETTINGS ||
+            activeInTreeMenu == InTreePlayerMenu.QUALITY ||
+            activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
+        ) {
+    NativeYouTubePlayerEngine.refreshAudioTracks()
         }
     }
 
@@ -9042,11 +9054,15 @@ fun BravoNativeYouTubePlayer(
         }
     }
 
-    // BackHandler in fullscreen closes in-tree menu first, or exits fullscreen without pausing
+    // BackHandler closes sub-menu -> Gear sheet -> fullscreen without pausing
     BackHandler(enabled = playerState.isFullscreen || activeInTreeMenu != InTreePlayerMenu.NONE) {
         markControlInteraction()
         if (activeInTreeMenu != InTreePlayerMenu.NONE) {
-            activeInTreeMenu = InTreePlayerMenu.NONE
+            activeInTreeMenu = if (activeInTreeMenu != InTreePlayerMenu.SETTINGS) {
+                InTreePlayerMenu.SETTINGS
+            } else {
+                InTreePlayerMenu.NONE
+            }
         } else {
             NativeYouTubePlayerEngine.setFullscreen(false)
         }
@@ -10069,136 +10085,13 @@ fun BravoNativeYouTubePlayer(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.horizontalScroll(rememberScrollState())
                         ) {
-                            // Sleep Timer Pill (icon-only when OFF; shows compact live countdown / "End of video" when active)
-                            val sleepMenuOpen = activeInTreeMenu == InTreePlayerMenu.SLEEP_TIMER
-                            val sleepActive = sleepTimerState.isActive
+                                                        // CC (Subtitles) Toggle Pill — OFF by default
                             Surface(
                                 shape = topControlPillShape,
-                                color = if (sleepActive || sleepMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                color = if (playerState.captionsEnabled) playerPillActiveEmerald else playerPillFill,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (sleepActive || sleepMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .height(topControlPillHeight)
-                                    .clip(topControlPillShape)
-                                    .clickable {
-                                        markControlInteraction()
-                                        activeInTreeMenu = if (sleepMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.SLEEP_TIMER
-                                        }
-                                    }
-                                    .testTag("native_yt_sleep_timer_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = if (sleepActive) 8.dp else 9.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Bedtime,
-                                        contentDescription = if (sleepActive) {
-                                            "Sleep Timer active: ${sleepTimerState.formatCompactLabel()}"
-                                        } else {
-                                            "Sleep Timer"
-                                        },
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    if (sleepActive) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = sleepTimerState.formatCompactLabel(),
-                                            style = topControlLabelStyle,
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            modifier = Modifier.testTag("native_yt_sleep_timer_badge")
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Compact YouTube-style Autoplay Next toggle pill (fades in/out with all top controls)
-                            val autoplayThumbOffset by animateDpAsState(
-                                targetValue = if (autoplayNextEnabled) 13.dp else 0.dp,
-                                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
-                                label = "bravo_autoplay_thumb_offset"
-                            )
-                            Surface(
-                                shape = topControlPillShape,
-                                color = if (autoplayNextEnabled) playerPillActiveEmerald else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (autoplayNextEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .height(topControlPillHeight)
-                                    .clip(topControlPillShape)
-                                    .clickable {
-                                        markControlInteraction()
-                                        val nextEnabled = !autoplayNextEnabled
-                                        MainActivity.setAutoplayNextEnabled(context, nextEnabled)
-                                        autoplayFeedbackText = if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
-                                        autoplayFeedbackTick = System.currentTimeMillis()
-                                    }
-                                    .testTag("native_yt_autoplay_button")
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.CenterStart,
-                                        modifier = Modifier
-                                            .width(30.dp)
-                                            .height(17.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(
-                                                if (autoplayNextEnabled) {
-                                                    Color.White.copy(alpha = 0.32f)
-                                                } else {
-                                                    Color.White.copy(alpha = 0.18f)
-                                                }
-                                            )
-                                            .padding(1.dp)
-                                    ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .offset(x = autoplayThumbOffset)
-                                                .size(15.dp)
-                                                .clip(CircleShape)
-                                                .background(Color.White)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (autoplayNextEnabled) {
-                                                    Icons.Rounded.PlayArrow
-                                                } else {
-                                                    Icons.Rounded.Pause
-                                                },
-                                                contentDescription = if (autoplayNextEnabled) {
-                                                    "Autoplay is ON"
-                                                } else {
-                                                    "Autoplay is OFF"
-                                                },
-                                                tint = if (autoplayNextEnabled) playerPillActiveEmerald else Color(0xFF11161F),
-                                                modifier = Modifier.size(10.5.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // CC (Subtitles) Toggle Pill — OFF by default
-                            val subtitlesMenuOpen = activeInTreeMenu == InTreePlayerMenu.SUBTITLES
-                            Surface(
-                                shape = topControlPillShape,
-                                color = if (playerState.captionsEnabled || subtitlesMenuOpen) playerPillActiveEmerald else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (playerState.captionsEnabled || subtitlesMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
+                                    if (playerState.captionsEnabled) Color.White.copy(alpha = 0.45f) else playerPillBorder
                                 ),
                                 modifier = Modifier
                                     .height(topControlPillHeight)
@@ -10209,11 +10102,7 @@ fun BravoNativeYouTubePlayer(
                                             playerState.isVideoReadyForDisplay &&
                                             playerState.availableCaptionTracks.isEmpty()
                                         ) {
-                                            activeInTreeMenu = if (subtitlesMenuOpen) {
-                                                InTreePlayerMenu.NONE
-                                            } else {
-                                                InTreePlayerMenu.SUBTITLES
-                                            }
+                                            activeInTreeMenu = InTreePlayerMenu.SUBTITLES
                                         }
                                         NativeYouTubePlayerEngine.toggleCaptions()
                                     }
@@ -10231,7 +10120,7 @@ fun BravoNativeYouTubePlayer(
                                         },
                                         contentDescription = if (playerState.captionsEnabled) "Disable Subtitles" else "Enable Subtitles",
                                         tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     val activeLang = playerState.activeCaptionLanguageCode
@@ -10250,197 +10139,45 @@ fun BravoNativeYouTubePlayer(
                                 }
                             }
 
-                            // Multi-Language Audio Track Selector Pill (shown alongside CC, Quality & Speed when > 1 track)
-                            if (playerState.availableAudioTracks.size > 1) {
-                                val audioTrackMenuOpen = activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK
-                                val audioTrackPillLabel = if (isLandscapeFullscreen && playerState.activeAudioTrackLabel.isNotBlank()) {
-                                    playerState.activeAudioTrackLabel.split(" ").firstOrNull().orEmpty().take(10).ifBlank { "Audio" }
-                                } else {
-                                    "Audio"
-                                }
-                                Surface(
-                                    shape = topControlPillShape,
-                                    color = if (audioTrackMenuOpen) playerPillActiveEmerald else playerPillFill,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (audioTrackMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                    ),
-                                    modifier = Modifier
-                                        .height(topControlPillHeight)
-                                        .clip(topControlPillShape)
-                                        .clickable {
-                                            markControlInteraction()
-                                            activeInTreeMenu = if (audioTrackMenuOpen) {
-                                                InTreePlayerMenu.NONE
-                                            } else {
-                                                InTreePlayerMenu.AUDIO_TRACK
-                                            }
-                                        }
-                                        .testTag("native_yt_audio_track_button")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.RecordVoiceOver,
-                                            contentDescription = "Audio Track",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = audioTrackPillLabel,
-                                            style = topControlLabelStyle,
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Quality Selector Pill (opens in-tree overlay panel — zero PopupWindow!)
-                            val qualityMenuOpen = activeInTreeMenu == InTreePlayerMenu.QUALITY
+                            // Gear (Settings) Icon Button -> opens smooth bottom sheet with all remaining controls
+                            val settingsSheetOpen = activeInTreeMenu != InTreePlayerMenu.NONE
                             Surface(
                                 shape = topControlPillShape,
-                                color = if (qualityMenuOpen) playerPillActiveEmerald else playerPillFill,
+                                color = if (settingsSheetOpen) playerPillActiveEmerald else playerPillFill,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (qualityMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .height(topControlPillHeight)
-                                    .clip(topControlPillShape)
-                                    .clickable {
-                                        markControlInteraction()
-                                        activeInTreeMenu = if (qualityMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.QUALITY
-                                        }
-                                    }
-                                    .testTag("native_yt_quality_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.HighQuality,
-                                        contentDescription = "Stream Quality",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
-                                            "144p (Data Saver)"
-                                        } else {
-                                            playerState.resolvedQualityBadge
-                                        },
-                                        style = topControlLabelStyle,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-
-                            // Playback Speed Selector Pill (locked to 1x when at live edge on a live stream)
-                            val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
-                            val speedMenuOpen = activeInTreeMenu == InTreePlayerMenu.SPEED
-                            Surface(
-                                shape = topControlPillShape,
-                                color = if (speedMenuOpen) playerPillActiveBlue else playerPillFill,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (speedMenuOpen) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                                ),
-                                modifier = Modifier
-                                    .height(topControlPillHeight)
-                                    .clip(topControlPillShape)
-                                    .clickable(enabled = !isLiveSpeedLocked) {
-                                        markControlInteraction()
-                                        activeInTreeMenu = if (speedMenuOpen) {
-                                            InTreePlayerMenu.NONE
-                                        } else {
-                                            InTreePlayerMenu.SPEED
-                                        }
-                                    }
-                                    .testTag("native_yt_speed_button")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Speed,
-                                        contentDescription = "Playback Speed",
-                                        tint = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    val speedLabel = if (isLiveSpeedLocked) {
-                                        "1x"
-                                    } else if (playerState.playbackSpeed % 1f == 0f) {
-                                        "${playerState.playbackSpeed.toInt()}x"
+                                    if (settingsSheetOpen || sleepTimerState.isActive) {
+                                        Color.White.copy(alpha = 0.45f)
                                     } else {
-                                        "${playerState.playbackSpeed}x"
+                                        playerPillBorder
                                     }
-                                    Text(
-                                        text = speedLabel,
-                                        style = topControlLabelStyle,
-                                        color = if (isLiveSpeedLocked) Color.White.copy(alpha = 0.55f) else Color.White,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-
-                            // Compact "Web Player" fallback pill
-                            Surface(
-                                shape = topControlPillShape,
-                                color = playerPillFill,
-                                border = BorderStroke(1.dp, playerPillBorder),
+                                ),
                                 modifier = Modifier
                                     .height(topControlPillHeight)
                                     .clip(topControlPillShape)
                                     .clickable {
                                         markControlInteraction()
-                                        val vid = playerState.videoId.orEmpty()
-                                        NativeYouTubePlayerEngine.setFullscreen(false)
-                                        NativeYouTubePlayerEngine.releaseOrHideForTab(tabId)
-                                        if (vid.isNotBlank()) {
-                                            onSwitchToWebPlayer(vid)
+                                        activeInTreeMenu = if (settingsSheetOpen) {
+                                            InTreePlayerMenu.NONE
+                                        } else {
+                                            InTreePlayerMenu.SETTINGS
                                         }
                                     }
-                                    .testTag("native_yt_web_fallback_button")
+                                    .testTag("native_yt_settings_gear_button")
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 9.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Language,
-                                        contentDescription = "Switch to Web Player",
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = "Player Settings",
                                         tint = Color.White,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (isLandscapeFullscreen) "Web Player" else "Web",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 11.5.sp
-                                        ),
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        softWrap = false
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
-                        }
+ }
                     }
                 }
 
@@ -10514,32 +10251,33 @@ fun BravoNativeYouTubePlayer(
                         }
                     }
 
-                    Row(
+                                       Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(28.dp)
                     ) {
-                        if (!playerState.isLive || playerState.isDvrEnabled) {
-                            Surface(
-                                shape = CircleShape,
-                                color = playerPillFill,
-                                border = BorderStroke(1.dp, playerPillBorder),
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        markControlInteraction()
-                                        NativeYouTubePlayerEngine.seekByDeltaMs(-10_000L)
+                        Surface(
+                            shape = CircleShape,
+                            color = playerPillFill,
+                            border = BorderStroke(1.dp, playerPillBorder),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    markControlInteraction()
+                                    val handled = NativeYouTubePlayerEngine.onSkipPreviousRequested?.invoke() == true
+                                    if (!handled) {
+                                        NativeYouTubePlayerEngine.seekToMs(0L)
                                     }
-                                    .testTag("native_yt_rewind_10")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Replay10,
-                                        contentDescription = "Rewind 10 seconds",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
-                                    )
                                 }
+                                .testTag("native_yt_skip_previous")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SkipPrevious,
+                                    contentDescription = "Previous video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp)
+                                )
                             }
                         }
 
@@ -10555,32 +10293,30 @@ fun BravoNativeYouTubePlayer(
                             }
                         )
 
-                        if (!playerState.isLive || (playerState.isDvrEnabled && !playerState.isAtLiveEdge)) {
-                            Surface(
-                                shape = CircleShape,
-                                color = playerPillFill,
-                                border = BorderStroke(1.dp, playerPillBorder),
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        markControlInteraction()
-                                        NativeYouTubePlayerEngine.seekByDeltaMs(10_000L)
-                                    }
-                                    .testTag("native_yt_forward_10")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Forward10,
-                                        contentDescription = "Forward 10 seconds",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
-                                    )
+                        Surface(
+                            shape = CircleShape,
+                            color = playerPillFill,
+                            border = BorderStroke(1.dp, playerPillBorder),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    markControlInteraction()
+                                    NativeYouTubePlayerEngine.onSkipNextRequested?.invoke()
                                 }
+                                .testTag("native_yt_skip_next")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SkipNext,
+                                    contentDescription = "Next video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp)
+                                )
                             }
                         }
                     }
-                }
+               }
 
                 // Bottom Bar isolated in a tiny leaf composable so playback progress ticks & scrub drag offsets
                 // NEVER recompose the outer player, Watch sheet, Up Next list, Comments, or feed grids.
@@ -10627,50 +10363,8 @@ fun BravoNativeYouTubePlayer(
                     )
                 }
 
-                // Floating Picture-in-Picture (PiP) button inside the same controls overlay so it fades
-                // in/out in exact lockstep with all other player controls (both while playing and paused)
-                if (showManualPipButton &&
-                    onEnterPip != null &&
-                    !isInPipMode &&
-                    !playerState.isAudioOnlyMode &&
-                    activeInTreeMenu == InTreePlayerMenu.NONE &&
-                    playerState.isVideoReadyForDisplay
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .then(fullscreenTopSafeModifier)
-                            .padding(top = if (playerState.isFullscreen) 48.dp else 40.dp, end = 2.dp)
-                            .size(48.dp)
-                            .clickable(
-                                enabled = shouldShowFullControls,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                markControlInteraction()
-                                onEnterPip()
-                            }
-                            .testTag("watch_pip_button")
-                    ) {
-                        Surface(
-                            shape = topControlPillShape,
-                            color = playerPillFill,
-                            border = BorderStroke(1.dp, playerPillBorder),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PictureInPictureAlt,
-                                    contentDescription = "Picture-in-Picture",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+                           }
+        }
         }
 
         // 4b. Leaf Centered Frosted Buffering Wheel (pass-through — never intercepts touches)
@@ -10686,25 +10380,13 @@ fun BravoNativeYouTubePlayer(
                 .zIndex(5f)
         )
 
-        // 5. In-Tree Compose Box Overlay Panel for Video Quality, Subtitles & Playback Speed
-        //    (Zero separate Android PopupWindow/Dialog — status bar NEVER pops out and video alignment NEVER shifts!)
+               // 5. Smooth YouTube-Style In-Tree Bottom Sheet for Settings, Quality, Speed, Captions, Audio Track & Sleep Timer
         AnimatedVisibility(
             visible = !isCompactMiniMode &&
                 activeInTreeMenu != InTreePlayerMenu.NONE &&
                 (playerState.isVideoReadyForDisplay || playerState.stream != null),
-            enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
-                scaleIn(
-                    initialScale = 0.94f,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                ),
-            exit = fadeOut(tween(140)) +
-                scaleOut(
-                    targetScale = 0.95f,
-                    animationSpec = tween(140)
-                ),
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(150, easing = FastOutSlowInEasing)),
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(8f)
@@ -10712,7 +10394,7 @@ fun BravoNativeYouTubePlayer(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.65f))
+                    .background(Color.Black.copy(alpha = 0.58f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -10721,207 +10403,372 @@ fun BravoNativeYouTubePlayer(
                         activeInTreeMenu = InTreePlayerMenu.NONE
                     }
             ) {
-                val panelAlignment = if (playerState.isFullscreen) {
-                    Alignment.CenterEnd
+                val maxSheetHeight = if (playerState.isFullscreen) {
+                    (maxHeight * 0.82f).coerceAtLeast(220.dp)
                 } else {
-                    Alignment.Center
+                    (maxHeight * 0.92f).coerceAtLeast(180.dp)
                 }
-                val maxPickerHeight = (maxHeight * 0.78f).coerceAtLeast(180.dp)
+                val isLiveSpeedLocked = playerState.isLive && (playerState.isAtLiveEdge || !playerState.isDvrEnabled)
+                val speedLabel = if (isLiveSpeedLocked) {
+                    "1x"
+                } else if (playerState.playbackSpeed % 1f == 0f) {
+                    "${playerState.playbackSpeed.toInt()}x"
+                } else {
+                    "${playerState.playbackSpeed}x"
+                }
+                val qualitySummary = if (playerState.isBackgroundDataSaverActive && playerState.isMusicSessionActive) {
+                    "Data Saver (144p)"
+                } else {
+                    playerState.resolvedQualityBadge
+                }
+                val captionsSummary = when {
+                    playerState.captionsEnabled && !playerState.activeCaptionLanguageCode.isNullOrBlank() ->
+                        "On (${playerState.activeCaptionLanguageCode!!.uppercase()})"
+                    playerState.captionsEnabled -> "On"
+                    playerState.availableCaptionTracks.isEmpty() -> "Unavailable"
+                    else -> "Off"
+                }
 
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = playerPanelSurface,
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                    color = Color(0xF5181C24),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
-                        .align(panelAlignment)
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .widthIn(min = 230.dp, max = if (isTablet) 420.dp else 330.dp)
-                        .heightIn(max = maxPickerHeight)
+                        .align(Alignment.BottomCenter)
+                        .animateEnterExit(
+                            enter = slideInVertically(
+                                animationSpec = tween(240, easing = FastOutSlowInEasing)
+                            ) { it },
+                            exit = slideOutVertically(
+                                animationSpec = tween(190, easing = FastOutSlowInEasing)
+                            ) { it }
+                        )
+                        .then(fullscreenBottomSafeModifier)
+                        .padding(horizontal = if (playerState.isFullscreen || isTablet) 16.dp else 6.dp)
+                        .fillMaxWidth()
+                        .widthIn(max = 460.dp)
+                        .heightIn(max = maxSheetHeight)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
-                        ) { /* consume click inside panel */ }
+                        ) { /* consume click inside sheet */ }
+                        .testTag("native_yt_settings_bottom_sheet")
                 ) {
                     Column(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        // Top Drag Handle
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .padding(top = 2.dp, bottom = 8.dp)
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.28f))
+                        )
+
+                        if (activeInTreeMenu != InTreePlayerMenu.SETTINGS) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.weight(1f)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
                             ) {
-                                if (activeInTreeMenu == InTreePlayerMenu.AUDIO_TRACK) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
                                     IconButton(
                                         onClick = {
                                             markControlInteraction()
-                                            activeInTreeMenu = InTreePlayerMenu.QUALITY
+                                            activeInTreeMenu = InTreePlayerMenu.SETTINGS
                                         },
                                         modifier = Modifier
-                                            .size(24.dp)
-                                            .testTag("native_yt_audio_track_back_button")
+                                            .size(28.dp)
+                                            .testTag("native_yt_sheet_back_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                             contentDescription = "Back to settings",
                                             tint = Color.White,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
-                                }
-                                Text(
-                                    text = when (activeInTreeMenu) {
-                                        InTreePlayerMenu.SUBTITLES -> "Subtitles (CC)"
-                                        InTreePlayerMenu.QUALITY -> "Video Quality"
-                                        InTreePlayerMenu.SPEED -> "Playback Speed"
-                                        InTreePlayerMenu.AUDIO_TRACK -> "Audio Track"
-                                        InTreePlayerMenu.SLEEP_TIMER -> "Sleep Timer"
-                                        InTreePlayerMenu.NONE -> ""
-                                    },
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp
-                                    ),
-                                    color = Color.White
-                                )
-                                if (activeInTreeMenu == InTreePlayerMenu.QUALITY && playerState.activeAudioTierBadge.isNotBlank()) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (playerState.maxAudioQualityEnabled) {
-                                            playerPillActiveEmerald.copy(alpha = 0.24f)
-                                        } else {
-                                            playerPillFill
+                                    Text(
+                                        text = when (activeInTreeMenu) {
+                                            InTreePlayerMenu.SUBTITLES -> "Captions"
+                                            InTreePlayerMenu.QUALITY -> "Quality"
+                                            InTreePlayerMenu.SPEED -> "Playback speed"
+                                            InTreePlayerMenu.AUDIO_TRACK -> "Audio track"
+                                            InTreePlayerMenu.SLEEP_TIMER -> "Sleep timer"
+                                            else -> ""
                                         },
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (playerState.maxAudioQualityEnabled) {
-                                                Color(0xFF34D399).copy(alpha = 0.65f)
-                                            } else {
-                                                Color.White.copy(alpha = 0.20f)
-                                            }
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp
                                         ),
-                                        modifier = Modifier.testTag("native_yt_active_audio_tier_badge")
+                                        color = Color.White
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        markControlInteraction()
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close menu",
+                                        tint = Color(0xFFCBD5E1),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.12f),
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
+                        when (activeInTreeMenu) {
+                            InTreePlayerMenu.SETTINGS -> {
+                                @Composable
+                                fun SettingsSheetRow(
+                                    icon: androidx.compose.ui.graphics.vector.ImageVector,
+                                    title: String,
+                                    valueText: String = "",
+                                    enabled: Boolean = true,
+                                    highlightValue: Boolean = false,
+                                    showChevron: Boolean = true,
+                                    testTag: String? = null,
+                                    onClick: () -> Unit
+                                ) {
+                                    val contentAlpha = if (enabled) 1f else 0.45f
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = enabled, onClick = onClick)
+                                            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+                                            .padding(horizontal = 8.dp, vertical = 10.dp)
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                            modifier = Modifier.weight(1f)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.GraphicEq,
-                                                contentDescription = null,
-                                                tint = if (playerState.maxAudioQualityEnabled) Color(0xFF34D399) else Color.White,
-                                                modifier = Modifier.size(11.dp)
+                                                imageVector = icon,
+                                                contentDescription = title,
+                                                tint = Color.White.copy(alpha = contentAlpha),
+                                                modifier = Modifier.size(20.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(3.dp))
                                             Text(
-                                                text = playerState.activeAudioTierBadge,
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 9.5.sp
+                                                text = title,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 13.5.sp
                                                 ),
-                                                color = Color.White,
+                                                color = Color.White.copy(alpha = contentAlpha),
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            if (valueText.isNotBlank()) {
+                                                Text(
+                                                    text = valueText,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = if (highlightValue) FontWeight.Bold else FontWeight.Medium,
+                                                        fontSize = 12.sp
+                                                    ),
+                                                    color = if (highlightValue) {
+                                                        Color(0xFF34D399)
+                                                    } else {
+                                                        Color(0xFFCBD5E1).copy(alpha = contentAlpha)
+                                                    },
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            if (showChevron) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ChevronRight,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFFCBD5E1).copy(alpha = contentAlpha),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            IconButton(
-                                onClick = {
-                                    markControlInteraction()
-                                    activeInTreeMenu = InTreePlayerMenu.NONE
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Close menu",
-                                    tint = Color(0xFFCBD5E1),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-                        // In-Tree Tab Switcher: Subtitles | Quality | [Audio] | Speed
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            val menuTabs = buildList {
-                                add(InTreePlayerMenu.SUBTITLES to "Subtitles")
-                                add(InTreePlayerMenu.QUALITY to "Quality")
+                                // 1. Quality
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.Tune,
+                                    title = "Quality",
+                                    valueText = qualitySummary,
+                                    testTag = "native_yt_quality_button",
+                                    onClick = {
+                                        markControlInteraction()
+                                        activeInTreeMenu = InTreePlayerMenu.QUALITY
+                                    }
+                                )
+
+                                // 2. Playback speed
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.Speed,
+                                    title = "Playback speed",
+                                    valueText = speedLabel,
+                                    enabled = !isLiveSpeedLocked,
+                                    testTag = "native_yt_speed_button",
+                                    onClick = {
+                                        markControlInteraction()
+                                        activeInTreeMenu = InTreePlayerMenu.SPEED
+                                    }
+                                )
+
+                                // 3. Captions
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.ClosedCaption,
+                                    title = "Captions",
+                                    valueText = captionsSummary,
+                                    highlightValue = playerState.captionsEnabled,
+                                    testTag = "native_yt_sheet_captions_row",
+                                    onClick = {
+                                        markControlInteraction()
+                                        activeInTreeMenu = InTreePlayerMenu.SUBTITLES
+                                    }
+                                )
+
+                                // 4. Audio track (only when video has multiple audio tracks)
                                 if (playerState.availableAudioTracks.size > 1) {
-                                    add(InTreePlayerMenu.AUDIO_TRACK to "Audio")
-                                }
-                                add(InTreePlayerMenu.SPEED to "Speed")
-                            }
-                            menuTabs.forEach { (menuTab, tabTitle) ->
-                                val isTabSelected = activeInTreeMenu == menuTab
-                                val tabBgColor by animateColorAsState(
-                                    targetValue = if (isTabSelected) Color(0xCC11161F) else playerPanelChipUnselected,
-                                    animationSpec = tween(160, easing = FastOutSlowInEasing),
-                                    label = "player_menu_tab_bg"
-                                )
-                                val tabBorderColor by animateColorAsState(
-                                    targetValue = if (isTabSelected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f),
-                                    animationSpec = tween(160, easing = FastOutSlowInEasing),
-                                    label = "player_menu_tab_border"
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(7.dp),
-                                    color = tabBgColor,
-                                    border = BorderStroke(1.dp, tabBorderColor),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .clickable {
+                                    SettingsSheetRow(
+                                        icon = Icons.Rounded.RecordVoiceOver,
+                                        title = "Audio track",
+                                        valueText = playerState.activeAudioTrackLabel.ifBlank { "Default" },
+                                        testTag = "native_yt_audio_track_button",
+                                        onClick = {
                                             markControlInteraction()
-                                            activeInTreeMenu = menuTab
+                                            activeInTreeMenu = InTreePlayerMenu.AUDIO_TRACK
                                         }
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.padding(vertical = 5.dp)
-                                    ) {
-                                        Text(
-                                            text = tabTitle,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
-                                                fontSize = 10.sp
-                                            ),
-                                            color = Color.White
+                                    )
+                                }
+
+                                // 5. Sleep timer
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.Bedtime,
+                                    title = "Sleep timer",
+                                    valueText = if (sleepTimerState.isActive) sleepTimerState.formatCompactLabel() else "Off",
+                                    highlightValue = sleepTimerState.isActive,
+                                    testTag = "native_yt_sleep_timer_button",
+                                    onClick = {
+                                        markControlInteraction()
+                                        activeInTreeMenu = InTreePlayerMenu.SLEEP_TIMER
+                                    }
+                                )
+
+                                HorizontalDivider(
+                                    color = Color.White.copy(alpha = 0.10f),
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+
+                                // 6. Autoplay next
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.PlayArrow,
+                                    title = "Autoplay next",
+                                    valueText = if (autoplayNextEnabled) "ON" else "OFF",
+                                    highlightValue = autoplayNextEnabled,
+                                    showChevron = false,
+                                    testTag = "native_yt_autoplay_button",
+                                    onClick = {
+                                        markControlInteraction()
+                                        val nextEnabled = !autoplayNextEnabled
+                                        MainActivity.setAutoplayNextEnabled(context, nextEnabled)
+                                        autoplayFeedbackText = if (nextEnabled) "Autoplay is ON" else "Autoplay is OFF"
+                                        autoplayFeedbackTick = System.currentTimeMillis()
+                                    }
+                                )
+
+                                // 7. Audio-only / Background Audio mode
+                                SettingsSheetRow(
+                                    icon = Icons.Rounded.GraphicEq,
+                                    title = "Audio-only mode",
+                                    valueText = if (playerState.isAudioOnlyMode) "ON" else "OFF",
+                                    highlightValue = playerState.isAudioOnlyMode,
+                                    showChevron = false,
+                                    testTag = "native_yt_sheet_audio_only_row",
+                                    onClick = {
+                                        markControlInteraction()
+                                        val nextOpt = if (playerState.isAudioOnlyMode) {
+                                            NativeYouTubePlayerEngine.getLastNonAudioQuality()
+                                        } else {
+                                            YouTubeQualityOption.AUDIO_ONLY
+                                        }
+                                        activeInTreeMenu = InTreePlayerMenu.NONE
+                                        NativeYouTubePlayerEngine.selectQuality(
+                                            context = context,
+                                            option = nextOpt,
+                                            coolEcoMode = coolEcoMode
                                         )
                                     }
+                                )
+
+                                // 8. Mute audio
+                                SettingsSheetRow(
+                                    icon = if (playerState.isMuted) {
+                                        Icons.AutoMirrored.Rounded.VolumeOff
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.VolumeUp
+                                    },
+                                    title = "Mute audio",
+                                    valueText = if (playerState.isMuted) "Muted" else "Off",
+                                    highlightValue = playerState.isMuted,
+                                    showChevron = false,
+                                    testTag = "native_yt_mute_button",
+                                    onClick = {
+                                        markControlInteraction()
+                                        NativeYouTubePlayerEngine.toggleMute()
+                                    }
+                                )
+
+                                // 9. Picture-in-Picture
+                                if (showManualPipButton && onEnterPip != null && !isInPipMode && !playerState.isAudioOnlyMode) {
+                                    SettingsSheetRow(
+                                        icon = Icons.Rounded.PictureInPictureAlt,
+                                        title = "Picture-in-Picture",
+                                        valueText = "Open",
+                                        showChevron = false,
+                                        testTag = "watch_pip_button",
+                                        onClick = {
+                                            markControlInteraction()
+                                            activeInTreeMenu = InTreePlayerMenu.NONE
+                                            onEnterPip()
+                                        }
+                                    )
                                 }
                             }
-                        }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.16f))
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        when (activeInTreeMenu) {
                             InTreePlayerMenu.SUBTITLES -> {
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(5.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(Color(0xCC11161F), RoundedCornerShape(10.dp))
-                                        .padding(6.dp)
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     val isOffSelected = !playerState.captionsEnabled
                                     Surface(
-                                        shape = RoundedCornerShape(8.dp),
+                                        shape = RoundedCornerShape(10.dp),
                                         color = if (isOffSelected) playerPillActiveEmerald else playerPanelChipUnselected,
                                         border = BorderStroke(
                                             1.dp,
@@ -10929,7 +10776,7 @@ fun BravoNativeYouTubePlayer(
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(RoundedCornerShape(10.dp))
                                             .clickable {
                                                 markControlInteraction()
                                                 NativeYouTubePlayerEngine.setCaptionsEnabled(false)
@@ -10939,14 +10786,14 @@ fun BravoNativeYouTubePlayer(
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                                         ) {
                                             Text(
                                                 text = "Off",
                                                 style = MaterialTheme.typography.labelMedium.copy(
                                                     fontFamily = JetBrainsMonoFontFamily,
                                                     fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Medium,
-                                                    fontSize = 11.sp
+                                                    fontSize = 12.sp
                                                 ),
                                                 color = Color.White
                                             )
@@ -10955,7 +10802,7 @@ fun BravoNativeYouTubePlayer(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = null,
                                                     tint = Color.White,
-                                                    modifier = Modifier.size(13.dp)
+                                                    modifier = Modifier.size(15.dp)
                                                 )
                                             }
                                         }
@@ -10963,9 +10810,9 @@ fun BravoNativeYouTubePlayer(
 
                                     if (playerState.availableCaptionTracks.isEmpty()) {
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = Color(0xCC11161F),
-                                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = playerPanelChipUnselected,
+                                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("native_yt_no_subtitles_notice")
@@ -10973,11 +10820,11 @@ fun BravoNativeYouTubePlayer(
                                             Text(
                                                 text = "No subtitles available for this video",
                                                 style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontSize = 11.sp,
+                                                    fontSize = 12.sp,
                                                     fontWeight = FontWeight.Medium
                                                 ),
-                                                color = Color.White,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                                color = Color(0xFFCBD5E1),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                             )
                                         }
                                     } else {
@@ -10986,7 +10833,7 @@ fun BravoNativeYouTubePlayer(
                                                 (playerState.activeCaptionLanguageCode.equals(track.languageCode, ignoreCase = true) ||
                                                     (playerState.activeCaptionLanguageCode == null && track == playerState.availableCaptionTracks.first()))
                                             Surface(
-                                                shape = RoundedCornerShape(8.dp),
+                                                shape = RoundedCornerShape(10.dp),
                                                 color = if (isTrackSelected) playerPillActiveEmerald else playerPanelChipUnselected,
                                                 border = BorderStroke(
                                                     1.dp,
@@ -10994,7 +10841,7 @@ fun BravoNativeYouTubePlayer(
                                                 ),
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clip(RoundedCornerShape(10.dp))
                                                     .clickable {
                                                         markControlInteraction()
                                                         NativeYouTubePlayerEngine.setCaptionsEnabled(
@@ -11007,14 +10854,14 @@ fun BravoNativeYouTubePlayer(
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.SpaceBetween,
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                                                 ) {
                                                     Text(
                                                         text = track.menuLabel,
                                                         style = MaterialTheme.typography.labelMedium.copy(
                                                             fontFamily = JetBrainsMonoFontFamily,
                                                             fontWeight = if (isTrackSelected) FontWeight.Bold else FontWeight.Medium,
-                                                            fontSize = 11.sp
+                                                            fontSize = 12.sp
                                                         ),
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
@@ -11025,7 +10872,7 @@ fun BravoNativeYouTubePlayer(
                                                             imageVector = Icons.Rounded.Check,
                                                             contentDescription = null,
                                                             tint = Color.White,
-                                                            modifier = Modifier.size(13.dp)
+                                                            modifier = Modifier.size(15.dp)
                                                         )
                                                     }
                                                 }
@@ -11036,11 +10883,10 @@ fun BravoNativeYouTubePlayer(
                             }
 
                             InTreePlayerMenu.QUALITY -> {
-                                // Dynamic 2-column chip grid: Max Available (showing highest tier), Auto, and all levels from getAvailableQualityLevels()
                                 val allOptions = YouTubeQualityOption.resolveDynamicMenuOptions(
                                     playerState.availableYtQualityLevels
                                 )
-                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     allOptions.chunked(2).forEach { rowItems ->
                                         Row(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -11053,19 +10899,15 @@ fun BravoNativeYouTubePlayer(
                                                     reportedYtLevels = playerState.availableYtQualityLevels
                                                 )
                                                 Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = if (selected) {
-                                                        playerPillActiveEmerald
-                                                    } else {
-                                                        playerPanelChipUnselected
-                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (selected) playerPillActiveEmerald else playerPanelChipUnselected,
                                                     border = BorderStroke(
                                                         1.dp,
                                                         if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
                                                     ),
                                                     modifier = Modifier
                                                         .weight(1f)
-                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clip(RoundedCornerShape(10.dp))
                                                         .clickable {
                                                             markControlInteraction()
                                                             activeInTreeMenu = InTreePlayerMenu.NONE
@@ -11079,14 +10921,14 @@ fun BravoNativeYouTubePlayer(
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.SpaceBetween,
-                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
                                                     ) {
                                                         Text(
                                                             text = optionDisplayLabel,
                                                             style = MaterialTheme.typography.labelMedium.copy(
                                                                 fontFamily = JetBrainsMonoFontFamily,
                                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                                fontSize = 11.sp
+                                                                fontSize = 11.5.sp
                                                             ),
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
@@ -11097,7 +10939,7 @@ fun BravoNativeYouTubePlayer(
                                                                 imageVector = Icons.Rounded.Check,
                                                                 contentDescription = null,
                                                                 tint = Color.White,
-                                                                modifier = Modifier.size(13.dp)
+                                                                modifier = Modifier.size(14.dp)
                                                             )
                                                         }
                                                     }
@@ -11109,85 +10951,11 @@ fun BravoNativeYouTubePlayer(
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
-                                    Spacer(modifier = Modifier.height(2.dp))
+                                    HorizontalDivider(
+                                        color = Color.White.copy(alpha = 0.12f),
+                                        modifier = Modifier.padding(vertical = 4.dp)
+                                    )
 
-                                    // Multi-Language Audio Track row (shown ONLY when the video has > 1 available audio track)
-                                    if (playerState.availableAudioTracks.size > 1) {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = playerPillFill,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                Color(0xFF38BDF8).copy(alpha = 0.55f)
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
-                                                    markControlInteraction()
-                                                    activeInTreeMenu = InTreePlayerMenu.AUDIO_TRACK
-                                                }
-                                                .testTag("native_yt_audio_track_row")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 10.dp, vertical = 9.dp)
-                                            ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Language,
-                                                        contentDescription = "Audio Track",
-                                                        tint = Color(0xFF38BDF8),
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                    Text(
-                                                        text = "Audio Track",
-                                                        style = MaterialTheme.typography.labelMedium.copy(
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 11.sp
-                                                        ),
-                                                        color = Color.White,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                ) {
-                                                    Text(
-                                                        text = playerState.activeAudioTrackLabel.ifBlank { "Default" },
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            fontFamily = JetBrainsMonoFontFamily,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            fontSize = 10.sp
-                                                        ),
-                                                        color = Color(0xFFCBD5E1),
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.widthIn(max = 135.dp)
-                                                    )
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.ChevronRight,
-                                                        contentDescription = null,
-                                                        tint = Color(0xFFCBD5E1),
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                    }
-
-                                    // Persisted High-Quality Audio (Max Bitrate) setting (default ON) inside in-tree dark frosted overlay
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = playerPillFill,
@@ -11208,73 +10976,35 @@ fun BravoNativeYouTubePlayer(
                                             }
                                             .testTag("native_yt_max_audio_toggle")
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                                         ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Text(
-                                                    text = "High-Quality Audio (Max Bitrate)",
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 11.sp
-                                                    ),
-                                                    color = Color.White,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = if (playerState.maxAudioQualityEnabled) {
-                                                        playerPillActiveEmerald
-                                                    } else {
-                                                        playerPanelChipUnselected
-                                                    },
-                                                    border = BorderStroke(
-                                                        1.dp,
-                                                        if (playerState.maxAudioQualityEnabled) {
-                                                            Color.White.copy(alpha = 0.45f)
-                                                        } else {
-                                                            Color.White.copy(alpha = 0.18f)
-                                                        }
-                                                    )
-                                                ) {
-                                                    Text(
-                                                        text = if (playerState.maxAudioQualityEnabled) "ON" else "OFF",
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            fontFamily = JetBrainsMonoFontFamily,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 9.5.sp
-                                                        ),
-                                                        color = Color.White,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(3.dp))
                                             Text(
-                                                text = "Locks YouTube's highest available 48 kHz Opus audio (~160 kbps) even in background or low video quality.",
-                                                style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontSize = 9.5.sp,
-                                                    lineHeight = 12.5.sp
+                                                text = "High-Quality Audio (Max Bitrate)",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp
                                                 ),
-                                                color = Color.White.copy(alpha = 0.80f)
+                                                color = Color.White,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = if (playerState.maxAudioQualityEnabled) "ON" else "OFF",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.sp
+                                                ),
+                                                color = if (playerState.maxAudioQualityEnabled) Color(0xFF34D399) else Color(0xFFCBD5E1)
                                             )
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(6.dp))
-
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = if (playerState.audioFadeEnabled) {
-                                            Color(0xFF0E2A22)
-                                        } else {
-                                            playerPanelChipUnselected
-                                        },
+                                        color = playerPillFill,
                                         border = BorderStroke(
                                             1.dp,
                                             if (playerState.audioFadeEnabled) {
@@ -11292,104 +11022,54 @@ fun BravoNativeYouTubePlayer(
                                             }
                                             .testTag("native_yt_audio_fade_toggle")
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                                         ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Text(
-                                                    text = "Smooth Audio Fade",
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 11.sp
-                                                    ),
-                                                    color = Color.White,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = if (playerState.audioFadeEnabled) {
-                                                        playerPillActiveEmerald
-                                                    } else {
-                                                        playerPanelChipUnselected
-                                                    },
-                                                    border = BorderStroke(
-                                                        1.dp,
-                                                        if (playerState.audioFadeEnabled) {
-                                                            Color.White.copy(alpha = 0.45f)
-                                                        } else {
-                                                            Color.White.copy(alpha = 0.18f)
-                                                        }
-                                                    )
-                                                ) {
-                                                    Text(
-                                                        text = if (playerState.audioFadeEnabled) "ON" else "OFF",
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            fontFamily = JetBrainsMonoFontFamily,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 9.5.sp
-                                                        ),
-                                                        color = Color.White,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(3.dp))
                                             Text(
-                                                text = "Gently fade audio when pausing or switching videos",
-                                                style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontSize = 9.5.sp,
-                                                    lineHeight = 12.5.sp
+                                                text = "Smooth Audio Fade",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp
                                                 ),
-                                                color = Color.White.copy(alpha = 0.80f)
+                                                color = Color.White,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = if (playerState.audioFadeEnabled) "ON" else "OFF",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.sp
+                                                ),
+                                                color = if (playerState.audioFadeEnabled) Color(0xFF34D399) else Color(0xFFCBD5E1)
                                             )
                                         }
                                     }
-
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "VidTube v${com.example.BuildConfig.VERSION_NAME} (Build ${com.example.BuildConfig.VERSION_CODE})",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 9.5.sp
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 2.dp)
-                                            .testTag("native_yt_settings_version_footer")
-                                    )
                                 }
                             }
 
                             InTreePlayerMenu.SPEED -> {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
                                 ) {
                                     NativeYouTubePlayerEngine.playbackSpeeds.forEach { spd ->
                                         val selected = kotlin.math.abs(playerState.playbackSpeed - spd) < 0.05f
                                         val label = if (spd % 1f == 0f) "${spd.toInt()}x" else "${spd}x"
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = if (selected) {
-                                                playerPillActiveBlue
-                                            } else {
-                                                playerPanelChipUnselected
-                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) playerPillActiveBlue else playerPanelChipUnselected,
                                             border = BorderStroke(
                                                 1.dp,
                                                 if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
                                             ),
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(RoundedCornerShape(10.dp))
                                                 .clickable {
                                                     markControlInteraction()
                                                     activeInTreeMenu = InTreePlayerMenu.NONE
@@ -11398,14 +11078,14 @@ fun BravoNativeYouTubePlayer(
                                         ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,
-                                                modifier = Modifier.padding(vertical = 8.dp)
+                                                modifier = Modifier.padding(vertical = 10.dp)
                                             ) {
                                                 Text(
                                                     text = label,
                                                     style = MaterialTheme.typography.labelMedium.copy(
                                                         fontFamily = JetBrainsMonoFontFamily,
                                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        fontSize = 11.5.sp
+                                                        fontSize = 12.5.sp
                                                     ),
                                                     color = Color.White
                                                 )
@@ -11417,17 +11097,15 @@ fun BravoNativeYouTubePlayer(
 
                             InTreePlayerMenu.AUDIO_TRACK -> {
                                 Column(
-                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(Color(0xCC11161F), RoundedCornerShape(10.dp))
-                                        .padding(6.dp)
                                         .testTag("native_yt_audio_track_list")
                                 ) {
                                     playerState.availableAudioTracks.forEach { track ->
                                         val isSelected = track.isActive
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
+                                            shape = RoundedCornerShape(10.dp),
                                             color = if (isSelected) playerPillActiveEmerald else playerPanelChipUnselected,
                                             border = BorderStroke(
                                                 1.dp,
@@ -11435,7 +11113,7 @@ fun BravoNativeYouTubePlayer(
                                             ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(RoundedCornerShape(10.dp))
                                                 .clickable {
                                                     markControlInteraction()
                                                     NativeYouTubePlayerEngine.selectAudioTrack(track.index)
@@ -11448,14 +11126,14 @@ fun BravoNativeYouTubePlayer(
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp)
                                             ) {
                                                 Text(
                                                     text = track.name,
                                                     style = MaterialTheme.typography.labelMedium.copy(
                                                         fontFamily = JetBrainsMonoFontFamily,
                                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                        fontSize = 11.sp
+                                                        fontSize = 12.sp
                                                     ),
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
@@ -11468,7 +11146,7 @@ fun BravoNativeYouTubePlayer(
                                                         imageVector = Icons.Rounded.Check,
                                                         contentDescription = "Active audio track",
                                                         tint = Color.White,
-                                                        modifier = Modifier.size(14.dp)
+                                                        modifier = Modifier.size(15.dp)
                                                     )
                                                 }
                                             }
@@ -11519,6 +11197,8 @@ fun BravoNativeYouTubePlayer(
 
                             InTreePlayerMenu.NONE -> Unit
                         }
+
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }
@@ -12055,40 +11735,7 @@ private fun BravoPlayerBottomSeekbarSection(
                     }
                 }
 
-                // Compact 32.dp Mute / Audio Pill
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (isMuted) playerPillActiveBlue else playerPillFill,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isMuted) Color.White.copy(alpha = 0.45f) else playerPillBorder
-                    ),
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            onMarkControlInteraction()
-                            NativeYouTubePlayerEngine.toggleMute()
-                        }
-                        .testTag("native_yt_mute_button")
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 10.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isMuted) {
-                                Icons.AutoMirrored.Rounded.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Rounded.VolumeUp
-                            },
-                            contentDescription = if (isMuted) "Unmute" else "Mute",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
+                      }
 
             // Compact 32.dp Fullscreen Toggle Pill
             Surface(
