@@ -488,6 +488,8 @@ jobs:
           else:
               first_changelog = f"VidTube v{version_name} is now available."
 
+          title_text = f"VidTube Update Available (v{version_name})" if version_name else "VidTube Update Available"
+
           credentials = service_account.Credentials.from_service_account_info(
               sa_info,
               scopes=["https://www.googleapis.com/auth/firebase.messaging"],
@@ -499,6 +501,10 @@ jobs:
           payload = {
               "message": {
                   "topic": "vidtube_updates",
+                  "notification": {
+                      "title": title_text,
+                      "body": first_changelog,
+                  },
                   "data": {
                       "versionCode": version_code,
                       "versionName": version_name,
@@ -506,6 +512,10 @@ jobs:
                   },
                   "android": {
                       "priority": "high",
+                      "notification": {
+                          "channel_id": "vidtube_updates",
+                          "icon": "ic_notification_vidtube",
+                      },
                   },
               }
           }
