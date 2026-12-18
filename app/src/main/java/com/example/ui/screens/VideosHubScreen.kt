@@ -1861,11 +1861,19 @@ fun VideosHubScreen(
         com.example.MediaPlaybackService.onSkipNextCallback = { _ ->
             advancePlaybackQueue(isManualNext = true)
         }
-        com.example.MediaPlaybackService.onSkipPreviousCallback = { _ ->
+                com.example.MediaPlaybackService.onSkipPreviousCallback = { _ ->
+            playPreviousOrRestart()
+        }
+        NativeYouTubePlayerEngine.onSkipNextRequested = {
+            advancePlaybackQueue(isManualNext = true)
+        }
+        NativeYouTubePlayerEngine.onSkipPreviousRequested = {
             playPreviousOrRestart()
         }
         onDispose {
             NativeYouTubePlayerEngine.onVideoEndedListener = null
+            NativeYouTubePlayerEngine.onSkipNextRequested = null
+            NativeYouTubePlayerEngine.onSkipPreviousRequested = null
             MainActivity.onPipNextVideoRequested = null
             com.example.MediaPlaybackService.onSkipNextCallback = null
             com.example.MediaPlaybackService.onSkipPreviousCallback = null
