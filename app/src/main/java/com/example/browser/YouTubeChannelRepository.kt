@@ -20,8 +20,17 @@ data class ChannelTarget(
 enum class ChannelPageTab(val label: String) {
     VIDEOS("Videos"),
     LIVE("Live"),
+    PODCASTS("Podcasts"),
     PLAYLISTS("Playlists")
 }
+
+@Immutable
+data class ChannelSortOption(
+    val label: String,
+    val continuationToken: String? = null,
+    val browseParams: String? = null,
+    val isSelected: Boolean = false
+)
 
 @Immutable
 data class ChannelHeaderInfo(
@@ -37,6 +46,7 @@ data class ChannelHeaderInfo(
     val isSubscribed: Boolean = false,
     val videosTabParams: String? = null,
     val liveTabParams: String? = null,
+    val podcastsTabParams: String? = null,
     val playlistsTabParams: String? = null
 )
 
@@ -72,7 +82,9 @@ data class ChannelPageData(
     val videos: List<VideoFeedItem>,
     val playlists: List<ChannelPlaylistItem> = emptyList(),
     val continuationToken: String? = null,
-    val hasLiveTab: Boolean = false
+    val hasLiveTab: Boolean = false,
+    val hasPodcastsTab: Boolean = false,
+    val sortOptions: List<ChannelSortOption> = emptyList()
 )
 
 /**
@@ -96,6 +108,7 @@ object YouTubeChannelRepository {
 
     private const val DEFAULT_CHANNEL_VIDEOS_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
     private const val DEFAULT_CHANNEL_LIVE_PARAMS = "EgdzdHJlYW1z8gYECgJ6AA%3D%3D"
+    private const val DEFAULT_CHANNEL_PODCASTS_PARAMS = "Eghwb2RjYXN0c_IGBAoCEgA%3D"
     private const val DEFAULT_CHANNEL_PLAYLISTS_PARAMS = "EglwbGF5bGlzdHPyBgQKAkIA"
     private const val CHANNEL_CACHE_TTL_MS = 3L * 60L * 1000L
 
@@ -213,7 +226,8 @@ object YouTubeChannelRepository {
             } else {
                 channelPageCache[cacheKey]?.let { cached ->
                     val isFresh = System.currentTimeMillis() - cached.timestampMs < CHANNEL_CACHE_TTL_MS
-                    val hasUsableContent = if (tab == ChannelPageTab.PLAYLISTS) {
+                                        val isPlaylistLikeTab = tab == ChannelPageTab.PLAYLISTS || tab == ChannelPageTab.PODCASTS
+                    val hasUsableContent = if (isPlaylistLikeTab) {
                         true
                     } else {
                         cached.data.videos.isNotEmpty()
@@ -227,6 +241,7 @@ object YouTubeChannelRepository {
             val tabParams = explicitTabParams?.takeIf { it.isNotBlank() } ?: when (tab) {
                 ChannelPageTab.VIDEOS -> DEFAULT_CHANNEL_VIDEOS_PARAMS
                 ChannelPageTab.LIVE -> DEFAULT_CHANNEL_LIVE_PARAMS
+                ChannelPageTab.PODCASTS -> DEFAULT_CHANNEL_PODCASTS_PARAMS
                 ChannelPageTab.PLAYLISTS -> DEFAULT_CHANNEL_PLAYLISTS_PARAMS
             }
 
@@ -237,8 +252,14 @@ object YouTubeChannelRepository {
             }
             var root = YouTubeFeedRepository.postInnerTubeJson(BROWSE_ENDPOINT, primaryPayload)
 
-            if (tab == ChannelPageTab.PLAYLISTS) {
-                val responseRoot = root ?: throw IllegalStateException("Unable to load channel playlists right now.")
+            if (tab == ChannelPageTab.PLAYLISTS || tab == ChannelPageTab.PODCASTS) {
+                val responseRoot = root ?: throw IllegalStateException(
+                    if (tab == ChannelPageTab.PODCASTS) {
+                        "Unable to load channel podcasts right now."
+                    } else {
+                        "Unable to load channel playlists right now."
+                    }
+                )
                 val header = parseChannelHeaderInfo(
                     root = responseRoot,
                     resolvedChannelId = resolvedId,
@@ -249,12 +270,19 @@ object YouTubeChannelRepository {
                     root = responseRoot,
                     fallbackChannelName = header.title
                 )
+                val sortOptions = if (tab == ChannelPageTab.PLAYLISTS) {
+                    extractChannelSortOptions(responseRoot, tab)
+                } else {
+                    emptyList()
+                }
                 val pageData = ChannelPageData(
                     header = header,
                     videos = emptyList(),
                     playlists = playlistsPage.items,
                     continuationToken = playlistsPage.continuationToken,
-                    hasLiveTab = !header.liveTabParams.isNullOrBlank()
+                    hasLiveTab = !header.liveTabParams.isNullOrBlank(),
+                    hasPodcastsTab = !header.podcastsTabParams.isNullOrBlank(),
+                    sortOptions = sortOptions
                 )
                 channelPageCache[cacheKey] = CachedChannelPage(pageData)
                 return@runSuspendCatching pageData
@@ -284,15 +312,92 @@ object YouTubeChannelRepository {
                 fallbackAvatarUrl = target.avatarUrl
             )
             val enrichedVideos = enrichChannelVideos(parsedFeed.items, header)
+            val sortOptions = if (tab == ChannelPageTab.VIDEOS) {
+                extractChannelSortOptions(responseRoot, tab)
+            } else {
+                emptyList()
+            }
             val pageData = ChannelPageData(
                 header = header,
                 videos = enrichedVideos,
                 playlists = emptyList(),
                 continuationToken = parsedFeed.continuationToken,
-                hasLiveTab = !header.liveTabParams.isNullOrBlank()
+                hasLiveTab = !header.liveTabParams.isNullOrBlank(),
+                hasPodcastsTab = !header.podcastsTabParams.isNullOrBlank(),
+                sortOptions = sortOptions
             )
             channelPageCache[cacheKey] = CachedChannelPage(pageData)
             pageData
+        }
+    }
+
+    /**
+     * Fetches sorted content for a channel's Videos (Latest / Popular / Oldest) or
+     * Playlists (Latest / Recently updated) tab using the selected [ChannelSortOption].
+     */
+    suspend fun fetchChannelSortedContent(
+        header: ChannelHeaderInfo,
+        tab: ChannelPageTab,
+        sortOption: ChannelSortOption,
+        currentSortOptions: List<ChannelSortOption>
+    ): Result<ChannelPageData> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val cleanToken = sortOption.continuationToken?.trim().orEmpty()
+            val cleanParams = sortOption.browseParams?.trim().orEmpty()
+            require(cleanToken.isNotEmpty() || cleanParams.isNotEmpty()) {
+                "Sort option is unavailable for this channel."
+            }
+
+            val payload = JSONObject().apply {
+                put("context", YouTubeFeedRepository.buildWebContextJson())
+                if (cleanToken.isNotEmpty()) {
+                    put("continuation", cleanToken)
+                } else {
+                    put("browseId", header.channelId)
+                    put("params", cleanParams)
+                }
+            }
+
+            val root = YouTubeFeedRepository.postInnerTubeJson(BROWSE_ENDPOINT, payload)
+                ?: throw IllegalStateException("Unable to sort channel content right now.")
+
+            val freshSortOptions = extractChannelSortOptions(root, tab)
+            val updatedSortOptions = if (freshSortOptions.isNotEmpty()) {
+                freshSortOptions.map { opt ->
+                    opt.copy(isSelected = opt.label.equals(sortOption.label, ignoreCase = true))
+                }
+            } else {
+                currentSortOptions.map { opt ->
+                    opt.copy(isSelected = opt.label.equals(sortOption.label, ignoreCase = true))
+                }
+            }
+
+            if (tab == ChannelPageTab.PLAYLISTS || tab == ChannelPageTab.PODCASTS) {
+                val playlistsPage = parseChannelPlaylistsPageFromJson(
+                    root = root,
+                    fallbackChannelName = header.title
+                )
+                ChannelPageData(
+                    header = header,
+                    videos = emptyList(),
+                    playlists = playlistsPage.items,
+                    continuationToken = playlistsPage.continuationToken,
+                    hasLiveTab = !header.liveTabParams.isNullOrBlank(),
+                    hasPodcastsTab = !header.podcastsTabParams.isNullOrBlank(),
+                    sortOptions = updatedSortOptions
+                )
+            } else {
+                val parsedFeed = YouTubeFeedRepository.parseVideoFeedPageFromJson(root)
+                ChannelPageData(
+                    header = header,
+                    videos = enrichChannelVideos(parsedFeed.items, header),
+                    playlists = emptyList(),
+                    continuationToken = parsedFeed.continuationToken,
+                    hasLiveTab = !header.liveTabParams.isNullOrBlank(),
+                    hasPodcastsTab = !header.podcastsTabParams.isNullOrBlank(),
+                    sortOptions = updatedSortOptions
+                )
+            }
         }
     }
 
@@ -642,6 +747,7 @@ object YouTubeChannelRepository {
         // 5. Discover actual Videos, Live & Playlists tab params from `twoColumnBrowseResultsRenderer.tabs`
         var videosTabParams: String? = null
         var liveTabParams: String? = null
+        var podcastsTabParams: String? = null
         var playlistsTabParams: String? = null
         val tabs = root.optJSONObject("contents")
             ?.optJSONObject("twoColumnBrowseResultsRenderer")
@@ -662,6 +768,9 @@ object YouTubeChannelRepository {
                         tabTitle.equals("Streams", ignoreCase = true) ||
                         canonicalUrl.endsWith("/streams", ignoreCase = true) ->
                         liveTabParams = params
+                    tabTitle.equals("Podcasts", ignoreCase = true) ||
+                        canonicalUrl.endsWith("/podcasts", ignoreCase = true) ->
+                        podcastsTabParams = params
                     tabTitle.equals("Playlists", ignoreCase = true) ||
                         canonicalUrl.endsWith("/playlists", ignoreCase = true) ->
                         playlistsTabParams = params
@@ -682,10 +791,10 @@ object YouTubeChannelRepository {
             isSubscribed = isSubscribed,
             videosTabParams = videosTabParams,
             liveTabParams = liveTabParams,
+            podcastsTabParams = podcastsTabParams,
             playlistsTabParams = playlistsTabParams
         )
     }
-
     private fun enrichPlaylistVideos(
         items: List<VideoFeedItem>,
         fallbackChannelName: String,
@@ -796,6 +905,116 @@ object YouTubeChannelRepository {
         }
         return null
     }
+    private fun extractChannelSortOptions(
+        root: JSONObject,
+        tab: ChannelPageTab
+    ): List<ChannelSortOption> {
+        val collected = LinkedHashMap<String, ChannelSortOption>()
+        val walkRoot: Any = extractSelectedChannelTabContent(root) ?: root
+
+        fun normalizeSortLabel(raw: String): String {
+            val trimmed = raw.trim()
+            if (tab == ChannelPageTab.PLAYLISTS) {
+                return when {
+                    trimmed.contains("date added", ignoreCase = true) ||
+                        trimmed.equals("Latest", ignoreCase = true) -> "Latest"
+                    trimmed.contains("last video", ignoreCase = true) ||
+                        trimmed.contains("recently updated", ignoreCase = true) -> "Recently updated"
+                    else -> trimmed
+                }
+            }
+            return trimmed
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 22) return
+            when (node) {
+                is JSONObject -> {
+                    // 1. Modern chip bar (Videos: Latest / Popular / Oldest; Playlists: Latest / Recently updated)
+                    node.optJSONObject("chipCloudChipRenderer")?.let { chip ->
+                        val rawLabel = YouTubeFeedRepository.extractText(chip.optJSONObject("text")).trim()
+                        val label = normalizeSortLabel(rawLabel)
+                        val nav = chip.optJSONObject("navigationEndpoint")
+                        val contToken = nav?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                            ?.takeIf { it.isNotBlank() }
+                        val browseParams = nav?.optJSONObject("browseEndpoint")
+                            ?.optString("params")
+                            ?.takeIf { it.isNotBlank() }
+                        if (label.isNotBlank() && (contToken != null || browseParams != null)) {
+                            collected.putIfAbsent(
+                                label.lowercase(Locale.US),
+                                ChannelSortOption(
+                                    label = label,
+                                    continuationToken = contToken,
+                                    browseParams = browseParams,
+                                    isSelected = chip.optBoolean("isSelected", false)
+                                )
+                            )
+                        }
+                        return
+                    }
+
+                    // 2. Classic sort dropdown (Playlists: Date added (newest) / Last video added)
+                    node.optJSONObject("sortFilterSubMenuRenderer")?.let { menu ->
+                        val items = menu.optJSONArray("subMenuItems")
+                        if (items != null) {
+                            for (i in 0 until items.length()) {
+                                val sub = items.optJSONObject(i) ?: continue
+                                val rawTitle = sub.optString("title").trim()
+                                val label = normalizeSortLabel(rawTitle)
+                                val contToken = sub.optJSONObject("serviceEndpoint")
+                                    ?.optJSONObject("continuationCommand")
+                                    ?.optString("token")
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: sub.optJSONObject("continuation")
+                                        ?.optJSONObject("reloadContinuationData")
+                                        ?.optString("continuation")
+                                        ?.takeIf { it.isNotBlank() }
+                                val browseParams = sub.optJSONObject("navigationEndpoint")
+                                    ?.optJSONObject("browseEndpoint")
+                                    ?.optString("params")
+                                    ?.takeIf { it.isNotBlank() }
+                                if (label.isNotBlank() && (contToken != null || browseParams != null)) {
+                                    collected.putIfAbsent(
+                                        label.lowercase(Locale.US),
+                                        ChannelSortOption(
+                                            label = label,
+                                            continuationToken = contToken,
+                                            browseParams = browseParams,
+                                            isSelected = sub.optBoolean("selected", false)
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        return
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        if (key == "header" || key == "metadata" || key == "topbar" || key == "microformat") continue
+                        walk(node.opt(key), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(walkRoot, 0)
+        val options = collected.values.toList()
+        return if (options.isNotEmpty() && options.none { it.isSelected }) {
+            options.mapIndexed { idx, opt -> opt.copy(isSelected = idx == 0) }
+        } else {
+            options
+        }
+    }
+
 
     private fun parseClassicPlaylistRenderer(
         obj: JSONObject,
