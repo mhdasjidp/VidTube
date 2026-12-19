@@ -1,1 +1,3 @@
-Fixed Python indentation in the GitHub Actions FCM broadcast step and enabled high-priority notification delivery for instant update alerts
+Added dynamic Podcasts tab on Channel Pages when available (while keeping Shorts and Posts excluded)
+​Added Latest, Popular, and Oldest sort chips to the Channel Videos tab
+​Redesigned the Channel Playlists tab with compact YouTube-style rows (smaller thumbnail + count badge on the left, details on the right) and Latest / Recently updated sorting
