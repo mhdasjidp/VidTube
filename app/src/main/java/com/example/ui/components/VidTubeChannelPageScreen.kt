@@ -94,6 +94,7 @@ import com.example.MainActivity
 import com.example.browser.ChannelHeaderInfo
 import com.example.browser.ChannelPageTab
 import com.example.browser.ChannelPlaylistItem
+import com.example.browser.ChannelSortOption
 import com.example.browser.ChannelTarget
 import com.example.browser.VideoFeedItem
 import com.example.browser.YouTubeAuthState
@@ -156,7 +157,9 @@ fun VidTubeChannelPageScreen(
     var playlists by remember(target) { mutableStateOf<List<ChannelPlaylistItem>>(emptyList()) }
     var selectedPlaylist by remember(target) { mutableStateOf<ChannelPlaylistItem?>(null) }
     var continuationToken by remember(target) { mutableStateOf<String?>(null) }
-    var hasLiveTab by remember(target) { mutableStateOf(false) }
+        var hasLiveTab by remember(target) { mutableStateOf(false) }
+    var hasPodcastsTab by remember(target) { mutableStateOf(false) }
+    var sortOptions by remember(target) { mutableStateOf<List<ChannelSortOption>>(emptyList()) }
     var isLoadingInitial by remember(target) { mutableStateOf(true) }
     var isPullRefreshing by remember(target) { mutableStateOf(false) }
     var isLoadingMore by remember(target) { mutableStateOf(false) }
@@ -178,7 +181,8 @@ fun VidTubeChannelPageScreen(
         activeLoadRequestId += 1L
         val requestId = activeLoadRequestId
         val shouldBypassCache = forceRefresh || isPullToRefresh
-        val currentTabHasItems = if (tab == ChannelPageTab.PLAYLISTS) playlists.isNotEmpty() else videos.isNotEmpty()
+        val isPlaylistLikeTab = tab == ChannelPageTab.PLAYLISTS || tab == ChannelPageTab.PODCASTS
+        val currentTabHasItems = if (isPlaylistLikeTab) playlists.isNotEmpty() else videos.isNotEmpty()
 
         // Always clear stale continuation token before reloading page 1
         continuationToken = null
@@ -199,6 +203,7 @@ fun VidTubeChannelPageScreen(
         val explicitParams = when (tab) {
             ChannelPageTab.VIDEOS -> headerInfo.videosTabParams
             ChannelPageTab.LIVE -> headerInfo.liveTabParams
+            ChannelPageTab.PODCASTS -> headerInfo.podcastsTabParams
             ChannelPageTab.PLAYLISTS -> headerInfo.playlistsTabParams
         }
 
@@ -215,14 +220,18 @@ fun VidTubeChannelPageScreen(
                 ).onSuccess { pageData ->
                     if (requestId != activeLoadRequestId) return@onSuccess
                     headerInfo = pageData.header
-                    if (tab == ChannelPageTab.PLAYLISTS) {
+                    if (isPlaylistLikeTab) {
                         playlists = pageData.playlists
                     } else {
                         videos = pageData.videos
                     }
+                    sortOptions = pageData.sortOptions
                     continuationToken = pageData.continuationToken
                     if (pageData.hasLiveTab) {
                         hasLiveTab = true
+                    }
+                    if (pageData.hasPodcastsTab) {
+                        hasPodcastsTab = true
                     }
                     errorMessage = null
                 }.onFailure { err ->
@@ -243,21 +252,74 @@ fun VidTubeChannelPageScreen(
         }
     }
 
+    fun selectSortOption(option: ChannelSortOption) {
+        if (option.isSelected) return
+        val tabSnapshot = selectedTab
+        val isPlaylistLikeTab = tabSnapshot == ChannelPageTab.PLAYLISTS || tabSnapshot == ChannelPageTab.PODCASTS
+        loadJob?.cancel()
+        paginationJob?.cancel()
+        activeLoadRequestId += 1L
+        val requestId = activeLoadRequestId
+
+        val currentOptions = sortOptions.map {
+            it.copy(isSelected = it.label.equals(option.label, ignoreCase = true))
+        }
+        sortOptions = currentOptions
+        continuationToken = null
+        isLoadingMore = false
+        isLoadingInitial = true
+        errorMessage = null
+        if (isPlaylistLikeTab) {
+            playlists = emptyList()
+        } else {
+            videos = emptyList()
+        }
+
+        loadJob = coroutineScope.launch {
+            try {
+                YouTubeChannelRepository.fetchChannelSortedContent(
+                    header = headerInfo,
+                    tab = tabSnapshot,
+                    sortOption = option,
+                    currentSortOptions = currentOptions
+                ).onSuccess { pageData ->
+                    if (requestId != activeLoadRequestId) return@onSuccess
+                    if (isPlaylistLikeTab) {
+                        playlists = pageData.playlists
+                    } else {
+                        videos = pageData.videos
+                    }
+                    sortOptions = pageData.sortOptions
+                    continuationToken = pageData.continuationToken
+                    errorMessage = null
+                }.onFailure { err ->
+                    if (requestId != activeLoadRequestId) return@onFailure
+                    errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Unable to sort channel content"
+                }
+            } finally {
+                if (requestId == activeLoadRequestId) {
+                    isLoadingInitial = false
+                }
+            }
+        }
+    }
+
     fun loadMoreItems() {
         val token = continuationToken ?: return
         if (isLoadingInitial || isLoadingMore || isPullRefreshing) return
         val tabSnapshot = selectedTab
+        val isPlaylistLikeTab = tabSnapshot == ChannelPageTab.PLAYLISTS || tabSnapshot == ChannelPageTab.PODCASTS
         val requestId = activeLoadRequestId
         paginationJob?.cancel()
         isLoadingMore = true
         paginationJob = coroutineScope.launch {
             try {
-                if (tabSnapshot == ChannelPageTab.PLAYLISTS) {
+                if (isPlaylistLikeTab) {
                     YouTubeChannelRepository.fetchChannelPlaylistsContinuation(
                         continuationToken = token,
                         header = headerInfo
                     ).onSuccess { nextPage ->
-                        if (requestId != activeLoadRequestId || selectedTab != ChannelPageTab.PLAYLISTS) return@onSuccess
+                        if (requestId != activeLoadRequestId || selectedTab != tabSnapshot) return@onSuccess
                         if (nextPage.items.isNotEmpty()) {
                             val existingIds = playlists.mapTo(HashSet()) { it.playlistId }
                             val appended = nextPage.items.filter { existingIds.add(it.playlistId) }
@@ -338,6 +400,9 @@ fun VidTubeChannelPageScreen(
         selectedTab = ChannelPageTab.VIDEOS
         selectedPlaylist = null
         playlists = emptyList()
+        sortOptions = emptyList()
+        hasLiveTab = false
+        hasPodcastsTab = false
         loadChannel(tab = ChannelPageTab.VIDEOS, forceRefresh = false)
     }
 
@@ -427,7 +492,7 @@ fun VidTubeChannelPageScreen(
             val currentContinuationToken by rememberUpdatedState(continuationToken)
             val currentLoadMore by rememberUpdatedState(::loadMoreItems)
 
-            val headerSection: @Composable () -> Unit = {
+                       val headerSection: @Composable () -> Unit = {
                 ChannelHeroHeaderSection(
                     header = headerInfo,
                     isSignedIn = authState.isSignedIn,
@@ -435,7 +500,9 @@ fun VidTubeChannelPageScreen(
                     showGuestSubscribePrompt = showGuestSubscribePrompt,
                     isDescriptionExpanded = isDescriptionExpanded,
                     hasLiveTab = hasLiveTab,
+                    hasPodcastsTab = hasPodcastsTab,
                     selectedTab = selectedTab,
+                    sortOptions = sortOptions,
                     onToggleDescription = { isDescriptionExpanded = !isDescriptionExpanded },
                     onToggleSubscribe = { handleSubscribeToggle() },
                     onStartSignIn = {
@@ -445,7 +512,8 @@ fun VidTubeChannelPageScreen(
                     onSelectTab = { nextTab ->
                         if (nextTab != selectedTab) {
                             selectedTab = nextTab
-                            if (nextTab == ChannelPageTab.PLAYLISTS) {
+                            sortOptions = emptyList()
+                            if (nextTab == ChannelPageTab.PLAYLISTS || nextTab == ChannelPageTab.PODCASTS) {
                                 playlists = emptyList()
                             } else {
                                 videos = emptyList()
@@ -453,7 +521,8 @@ fun VidTubeChannelPageScreen(
                             continuationToken = null
                             loadChannel(tab = nextTab, forceRefresh = false)
                         }
-                    }
+                    },
+                    onSelectSortOption = { option -> selectSortOption(option) }
                 )
             }
 
@@ -517,7 +586,7 @@ fun VidTubeChannelPageScreen(
                         headerSection()
                     }
 
-                    val isPlaylistsTab = selectedTab == ChannelPageTab.PLAYLISTS
+                                      val isPlaylistsTab = selectedTab == ChannelPageTab.PLAYLISTS || selectedTab == ChannelPageTab.PODCASTS
                     val currentTabEmpty = if (isPlaylistsTab) playlists.isEmpty() else videos.isEmpty()
 
                     when {
@@ -528,7 +597,7 @@ fun VidTubeChannelPageScreen(
                                 contentType = { "shimmer" }
                             ) {
                                 if (isPlaylistsTab) {
-                                    ChannelPlaylistShimmerCard()
+                                    CompactChannelPlaylistShimmerRow()
                                 } else {
                                     ChannelVideoShimmerCard()
                                 }
@@ -561,11 +630,12 @@ fun VidTubeChannelPageScreen(
                         isPlaylistsTab -> {
                             itemsIndexed(
                                 items = playlists,
-                                key = { _, pl -> "channel_grid_playlist_${pl.playlistId}" },
+                                key = { _, pl -> "channel_grid_playlist_${selectedTab.name}_${pl.playlistId}" },
                                 contentType = { _, _ -> "playlist_card" }
                             ) { _, playlist ->
-                                ChannelPlaylistCard(
+                                CompactChannelPlaylistRow(
                                     playlist = playlist,
+                                    isPodcast = selectedTab == ChannelPageTab.PODCASTS,
                                     onClick = { selectedPlaylist = playlist }
                                 )
                             }
@@ -682,7 +752,7 @@ fun VidTubeChannelPageScreen(
                         headerSection()
                     }
 
-                    val isPlaylistsTab = selectedTab == ChannelPageTab.PLAYLISTS
+                                        val isPlaylistsTab = selectedTab == ChannelPageTab.PLAYLISTS || selectedTab == ChannelPageTab.PODCASTS
                     val currentTabEmpty = if (isPlaylistsTab) playlists.isEmpty() else videos.isEmpty()
 
                     when {
@@ -693,7 +763,7 @@ fun VidTubeChannelPageScreen(
                                 contentType = { "shimmer" }
                             ) {
                                 if (isPlaylistsTab) {
-                                    ChannelPlaylistShimmerCard()
+                                    CompactChannelPlaylistShimmerRow()
                                 } else {
                                     ChannelVideoShimmerCard()
                                 }
@@ -724,11 +794,12 @@ fun VidTubeChannelPageScreen(
                         isPlaylistsTab -> {
                             itemsIndexed(
                                 items = playlists,
-                                key = { _, pl -> "channel_list_playlist_${pl.playlistId}" },
+                                key = { _, pl -> "channel_list_playlist_${selectedTab.name}_${pl.playlistId}" },
                                 contentType = { _, _ -> "playlist_card" }
                             ) { _, playlist ->
-                                ChannelPlaylistCard(
+                                CompactChannelPlaylistRow(
                                     playlist = playlist,
+                                    isPodcast = selectedTab == ChannelPageTab.PODCASTS,
                                     onClick = { selectedPlaylist = playlist }
                                 )
                             }
@@ -837,11 +908,14 @@ private fun ChannelHeroHeaderSection(
     showGuestSubscribePrompt: Boolean,
     isDescriptionExpanded: Boolean,
     hasLiveTab: Boolean,
+    hasPodcastsTab: Boolean,
     selectedTab: ChannelPageTab,
+    sortOptions: List<ChannelSortOption>,
     onToggleDescription: () -> Unit,
     onToggleSubscribe: () -> Unit,
     onStartSignIn: () -> Unit,
-    onSelectTab: (ChannelPageTab) -> Unit
+    onSelectTab: (ChannelPageTab) -> Unit,
+    onSelectSortOption: (ChannelSortOption) -> Unit
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -1120,7 +1194,7 @@ private fun ChannelHeroHeaderSection(
             }
         }
 
-        // Channel Tabs Strip (Videos | Live | Playlists)
+                // Channel Tabs Strip (Videos | Live* | Podcasts* | Playlists — no Shorts or Posts)
         Spacer(modifier = Modifier.height(14.dp))
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1129,10 +1203,11 @@ private fun ChannelHeroHeaderSection(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
         ) {
-            val tabs = if (hasLiveTab) {
-                listOf(ChannelPageTab.VIDEOS, ChannelPageTab.LIVE, ChannelPageTab.PLAYLISTS)
-            } else {
-                listOf(ChannelPageTab.VIDEOS, ChannelPageTab.PLAYLISTS)
+            val tabs = buildList {
+                add(ChannelPageTab.VIDEOS)
+                if (hasLiveTab) add(ChannelPageTab.LIVE)
+                if (hasPodcastsTab) add(ChannelPageTab.PODCASTS)
+                add(ChannelPageTab.PLAYLISTS)
             }
             tabs.forEach { tab ->
                 val active = tab == selectedTab
@@ -1159,6 +1234,42 @@ private fun ChannelHeroHeaderSection(
 
         Spacer(modifier = Modifier.height(10.dp))
         HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.4f), thickness = 1.dp)
+
+        // Sort Chips Row (Videos: Latest / Popular / Oldest; Playlists: Latest / Recently updated)
+        if (sortOptions.isNotEmpty() && (selectedTab == ChannelPageTab.VIDEOS || selectedTab == ChannelPageTab.PLAYLISTS)) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("channel_page_sort_chips_row")
+            ) {
+                sortOptions.forEach { option ->
+                    val active = option.isSelected
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) colorScheme.onSurface else colorScheme.surfaceContainerHigh,
+                        border = if (active) null else BorderStroke(1.dp, colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelectSortOption(option) }
+                            .testTag("channel_sort_chip_${option.label.lowercase().replace(" ", "_")}")
+                    ) {
+                        Text(
+                            text = option.label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 13.sp
+                            ),
+                            color = if (active) colorScheme.surface else colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1252,6 +1363,186 @@ private fun ChannelErrorRetryBlock(
 }
 
 @Composable
+private fun CompactChannelPlaylistRow(
+    playlist: ChannelPlaylistItem,
+    isPodcast: Boolean,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val compactCountBadge = remember(playlist.videoCountText) {
+        val raw = playlist.videoCountText.trim()
+        val firstToken = raw.substringBefore(' ').trim()
+        if (firstToken.isNotEmpty() && firstToken.any { it.isDigit() }) firstToken else raw
+    }
+    val thumbRequest = remember(playlist.thumbnailUrl) {
+        ImageRequest.Builder(context)
+            .data(playlist.thumbnailUrl)
+            .size(480, 270)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
+
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp)
+            .testTag("channel_compact_playlist_${playlist.playlistId}")
+    ) {
+        // Smaller YouTube-style 16:9 thumbnail with bottom-right count badge
+        Box(
+            modifier = Modifier
+                .width(152.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colorScheme.surfaceVariant)
+                .border(
+                    width = 1.dp,
+                    color = colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp)
+                )
+        ) {
+            if (playlist.thumbnailUrl.isNotBlank()) {
+                AsyncImage(
+                    model = thumbRequest,
+                    contentDescription = playlist.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            if (compactCountBadge.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.74f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = compactCountBadge,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            ),
+                            color = Color.White,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        // Right-side playlist details (Title, Channel • Playlist/Podcast, Updated time)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(top = 2.dp)
+        ) {
+            Text(
+                text = playlist.title,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.5.sp,
+                    lineHeight = 19.sp
+                ),
+                color = colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            val typeLabel = if (isPodcast) "Podcast" else "Playlist"
+            val subtitleLine = remember(playlist.channelName, typeLabel) {
+                listOf(playlist.channelName.takeIf { it.isNotBlank() }, typeLabel)
+                    .filterNotNull()
+                    .joinToString(" • ")
+            }
+            Text(
+                text = subtitleLine,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (playlist.updatedText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = playlist.updatedText,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactChannelPlaylistShimmerRow() {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .width(152.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colorScheme.surfaceVariant.copy(alpha = 0.65f))
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.85f)
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colorScheme.surfaceVariant.copy(alpha = 0.65f))
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.6f)
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.45f)
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colorScheme.surfaceVariant.copy(alpha = 0.45f))
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChannelEmptyTabBlock(tab: ChannelPageTab) {
     val colorScheme = MaterialTheme.colorScheme
     Column(
@@ -1262,7 +1553,7 @@ private fun ChannelEmptyTabBlock(tab: ChannelPageTab) {
             .padding(vertical = 48.dp, horizontal = 24.dp)
     ) {
         Icon(
-            imageVector = if (tab == ChannelPageTab.PLAYLISTS) {
+            imageVector = if (tab == ChannelPageTab.PLAYLISTS || tab == ChannelPageTab.PODCASTS) {
                 Icons.AutoMirrored.Rounded.PlaylistPlay
             } else {
                 Icons.Rounded.VideoLibrary
@@ -1275,6 +1566,7 @@ private fun ChannelEmptyTabBlock(tab: ChannelPageTab) {
         Text(
             text = when (tab) {
                 ChannelPageTab.LIVE -> "No live streams found on this channel."
+                ChannelPageTab.PODCASTS -> "No podcasts available on this channel."
                 ChannelPageTab.PLAYLISTS -> "No public playlists available on this channel."
                 ChannelPageTab.VIDEOS -> "No videos available on this channel yet."
             },
