@@ -926,6 +926,61 @@ object YouTubeChannelRepository {
             return trimmed
         }
 
+        fun findContinuationTokenDeep(node: Any?, depth: Int = 0): String? {
+            if (node == null || depth > 8) return null
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("continuationCommand")
+                        ?.optString("token")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { return it }
+                    node.optJSONObject("reloadContinuationData")
+                        ?.optString("continuation")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { return it }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        findContinuationTokenDeep(node.opt(keys.next()), depth + 1)?.let { return it }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        findContinuationTokenDeep(node.opt(i), depth + 1)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        fun findBrowseParamsDeep(node: Any?, depth: Int = 0): String? {
+            if (node == null || depth > 8) return null
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("browseEndpoint")
+                        ?.optString("params")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { return it }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        findBrowseParamsDeep(node.opt(keys.next()), depth + 1)?.let { return it }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        findBrowseParamsDeep(node.opt(i), depth + 1)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        fun defaultParamsForTab(): String = when (tab) {
+            ChannelPageTab.PLAYLISTS -> DEFAULT_CHANNEL_PLAYLISTS_PARAMS
+            ChannelPageTab.LIVE -> DEFAULT_CHANNEL_LIVE_PARAMS
+            ChannelPageTab.PODCASTS -> DEFAULT_CHANNEL_PODCASTS_PARAMS
+            ChannelPageTab.VIDEOS -> DEFAULT_CHANNEL_VIDEOS_PARAMS
+        }
+
         fun walk(node: Any?, depth: Int) {
             if (node == null || depth > 22) return
             when (node) {
@@ -934,13 +989,11 @@ object YouTubeChannelRepository {
                     node.optJSONObject("chipCloudChipRenderer")?.let { chip ->
                         val rawLabel = YouTubeFeedRepository.extractText(chip.optJSONObject("text")).trim()
                         val label = normalizeSortLabel(rawLabel)
+                        val isSelected = chip.optBoolean("isSelected", false)
                         val nav = chip.optJSONObject("navigationEndpoint")
-                        val contToken = nav?.optJSONObject("continuationCommand")
-                            ?.optString("token")
-                            ?.takeIf { it.isNotBlank() }
-                        val browseParams = nav?.optJSONObject("browseEndpoint")
-                            ?.optString("params")
-                            ?.takeIf { it.isNotBlank() }
+                        val contToken = findContinuationTokenDeep(nav)
+                        val browseParams = findBrowseParamsDeep(nav)
+                            ?: if (isSelected && contToken == null) defaultParamsForTab() else null
                         if (label.isNotBlank() && (contToken != null || browseParams != null)) {
                             collected.putIfAbsent(
                                 label.lowercase(Locale.US),
@@ -948,7 +1001,31 @@ object YouTubeChannelRepository {
                                     label = label,
                                     continuationToken = contToken,
                                     browseParams = browseParams,
-                                    isSelected = chip.optBoolean("isSelected", false)
+                                    isSelected = isSelected
+                                )
+                            )
+                        }
+                        return
+                    }
+
+                    // 1b. Newer YouTube chipViewModel variant
+                    node.optJSONObject("chipViewModel")?.let { chipVm ->
+                        val rawLabel = chipVm.optString("text").trim()
+                            .ifBlank { YouTubeFeedRepository.extractText(chipVm.optJSONObject("text")).trim() }
+                        val label = normalizeSortLabel(rawLabel)
+                        val isSelected = chipVm.optBoolean("selected", false) || chipVm.optBoolean("isSelected", false)
+                        val onTap = chipVm.optJSONObject("onTap")
+                        val contToken = findContinuationTokenDeep(onTap)
+                        val browseParams = findBrowseParamsDeep(onTap)
+                            ?: if (isSelected && contToken == null) defaultParamsForTab() else null
+                        if (label.isNotBlank() && (contToken != null || browseParams != null)) {
+                            collected.putIfAbsent(
+                                label.lowercase(Locale.US),
+                                ChannelSortOption(
+                                    label = label,
+                                    continuationToken = contToken,
+                                    browseParams = browseParams,
+                                    isSelected = isSelected
                                 )
                             )
                         }
@@ -963,18 +1040,10 @@ object YouTubeChannelRepository {
                                 val sub = items.optJSONObject(i) ?: continue
                                 val rawTitle = sub.optString("title").trim()
                                 val label = normalizeSortLabel(rawTitle)
-                                val contToken = sub.optJSONObject("serviceEndpoint")
-                                    ?.optJSONObject("continuationCommand")
-                                    ?.optString("token")
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: sub.optJSONObject("continuation")
-                                        ?.optJSONObject("reloadContinuationData")
-                                        ?.optString("continuation")
-                                        ?.takeIf { it.isNotBlank() }
-                                val browseParams = sub.optJSONObject("navigationEndpoint")
-                                    ?.optJSONObject("browseEndpoint")
-                                    ?.optString("params")
-                                    ?.takeIf { it.isNotBlank() }
+                                val isSelected = sub.optBoolean("selected", false)
+                                val contToken = findContinuationTokenDeep(sub)
+                                val browseParams = findBrowseParamsDeep(sub)
+                                    ?: if (isSelected && contToken == null) defaultParamsForTab() else null
                                 if (label.isNotBlank() && (contToken != null || browseParams != null)) {
                                     collected.putIfAbsent(
                                         label.lowercase(Locale.US),
@@ -982,7 +1051,7 @@ object YouTubeChannelRepository {
                                             label = label,
                                             continuationToken = contToken,
                                             browseParams = browseParams,
-                                            isSelected = sub.optBoolean("selected", false)
+                                            isSelected = isSelected
                                         )
                                     )
                                 }
@@ -994,7 +1063,7 @@ object YouTubeChannelRepository {
                     val keys = node.keys()
                     while (keys.hasNext()) {
                         val key = keys.next()
-                        if (key == "header" || key == "metadata" || key == "topbar" || key == "microformat") continue
+                        if (key == "metadata" || key == "topbar" || key == "microformat") continue
                         walk(node.opt(key), depth + 1)
                     }
                 }
