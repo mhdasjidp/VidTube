@@ -2651,25 +2651,7 @@ fun VideosHubScreen(
                         }
                     )
 
-                    // 2a. Fixed Mood/Genre Filter Chips Header above the Music Grid (never inside LazyVerticalGrid spans)
-                    if (selectedCategory == VideoFeedCategory.MUSIC && activeSearchQuery.isEmpty()) {
-                        val displayedMoodChips = remember(musicMoodChips) {
-                            musicMoodChips.ifEmpty { FALLBACK_MUSIC_MOOD_CHIPS }
-                        }
-                        VidTubeMusicMoodChipsStrip(
-                            chips = displayedMoodChips,
-                            selectedMood = selectedMusicMood,
-                            onSelectMood = { chip ->
-                                resetHeaderToVisible()
-                                selectedMusicMood = if (chip.params.isBlank() || selectedMusicMood?.params == chip.params) {
-                                    null
-                                } else {
-                                    chip
-                                }
-                            }
-                        )
-                    }
-
+             
                     // 2b. YouTube-Style Horizontal Subscribed Channels Avatar Bar inside Subscriptions tab
                     val isTabletScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
                     if (authState.isSignedIn &&
