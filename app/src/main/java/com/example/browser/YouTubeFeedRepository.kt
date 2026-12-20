@@ -1,5 +1,6 @@
 package com.example.browser
 
+import android.content.Context
 import android.webkit.CookieManager
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
@@ -376,6 +377,11 @@ object YouTubeFeedRepository {
        private val channelAvatarCache = ConcurrentHashMap<String, String>()
     private val channelSubscriberCache = ConcurrentHashMap<String, String>()
     private val channelAvatarNegativeCache = ConcurrentHashMap<String, Long>()
+    private const val FEED_FILTER_PREFS = "vidtube_feed_filter_prefs"
+    private const val KEY_NOT_INTERESTED_VIDEOS = "not_interested_videos"
+    private const val KEY_BLOCKED_CHANNELS = "blocked_channels"
+    private val notInterestedVideoIds = ConcurrentHashMap.newKeySet<String>()
+    private val blockedChannelKeys = ConcurrentHashMap.newKeySet<String>()
     private val inFlightChannelAvatarRequests = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val channelAvatarLookupSemaphore = Semaphore(4)
     @Volatile
@@ -398,6 +404,60 @@ object YouTubeFeedRepository {
     private val musicHistoryLock = Any()
     private val lastShownMusicFeedIds = HashSet<String>()
     private val shownInCurrentMusicSessionIds = HashSet<String>()
+    fun initializeFeedFilters(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(FEED_FILTER_PREFS, Context.MODE_PRIVATE)
+        prefs.getStringSet(KEY_NOT_INTERESTED_VIDEOS, emptySet())?.forEach { id ->
+            if (id.isNotBlank()) notInterestedVideoIds.add(id)
+        }
+        prefs.getStringSet(KEY_BLOCKED_CHANNELS, emptySet())?.forEach { key ->
+            if (key.isNotBlank()) blockedChannelKeys.add(key)
+        }
+    }
+
+    fun markVideoNotInterested(context: Context, videoId: String) {
+        val cleanId = videoId.trim()
+        if (cleanId.isEmpty()) return
+        notInterestedVideoIds.add(cleanId)
+        context.applicationContext
+            .getSharedPreferences(FEED_FILTER_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_NOT_INTERESTED_VIDEOS, HashSet(notInterestedVideoIds))
+            .apply()
+    }
+
+    fun blockChannelRecommendations(context: Context, channelId: String, channelName: String) {
+        val cleanId = channelId.trim()
+        val cleanName = channelName.trim().lowercase(Locale.US)
+        var changed = false
+        if (cleanId.isNotEmpty()) {
+            changed = blockedChannelKeys.add("cid:$cleanId") || changed
+        }
+        if (cleanName.isNotEmpty() &&
+            cleanName != "youtube" &&
+            cleanName != "youtube music" &&
+            cleanName != "youtube channel"
+        ) {
+            changed = blockedChannelKeys.add("name:$cleanName") || changed
+        }
+        if (changed) {
+            context.applicationContext
+                .getSharedPreferences(FEED_FILTER_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putStringSet(KEY_BLOCKED_CHANNELS, HashSet(blockedChannelKeys))
+                .apply()
+        }
+    }
+
+    fun isItemHiddenByUser(item: VideoFeedItem): Boolean {
+        val vid = item.videoId.trim()
+        if (vid.isNotEmpty() && vid in notInterestedVideoIds) return true
+        val cid = item.channelId.trim()
+        if (cid.isNotEmpty() && "cid:$cid" in blockedChannelKeys) return true
+        val cname = item.channelName.trim().lowercase(Locale.US)
+        if (cname.isNotEmpty() && "name:$cname" in blockedChannelKeys) return true
+        return false
+    }
+
 
     fun clearCache() {
         feedCache.clear()
@@ -1193,10 +1253,15 @@ object YouTubeFeedRepository {
                 }
             }
 
-            val page = if (continuationToken == null && isDiscoveryFeed && rawPage.items.size > 1) {
-                rawPage.copy(items = rawPage.items.shuffled())
+            val filteredItems = if (isDiscoveryFeed) {
+                rawPage.items.filterNot(::isItemHiddenByUser)
             } else {
-                rawPage
+                rawPage.items
+            }
+            val page = if (continuationToken == null && isDiscoveryFeed && filteredItems.size > 1) {
+                rawPage.copy(items = filteredItems.shuffled())
+            } else {
+                rawPage.copy(items = filteredItems)
             }
 
             if (continuationToken == null && page.items.isNotEmpty()) {
@@ -1250,7 +1315,9 @@ object YouTubeFeedRepository {
         }.getOrDefault(emptyList())
             .filter { it.videoId != cleanId }
 
-        val combined = (fromNext + fromSearch).distinctBy { it.videoId }
+               val combined = (fromNext + fromSearch)
+            .distinctBy { it.videoId }
+            .filterNot(::isItemHiddenByUser)
         if (combined.isNotEmpty()) {
             relatedCache[cleanId] = combined
         }
