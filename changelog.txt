@@ -1,1 +1,1 @@
-Added Not interested and Don't recommend channel options to the video card three-dot (⋮) menu with persistent local filtering across discovery feeds and Up Next
+Updated the floating in-app status notification banner to use VidTube green for its border and shield icon
