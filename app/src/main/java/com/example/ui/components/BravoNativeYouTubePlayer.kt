@@ -11256,46 +11256,46 @@ fun BravoNativeYouTubePlayer(
                 else -> Icons.AutoMirrored.Rounded.VolumeUp
             }
             val clampedFraction = gestureHudFraction.coerceIn(0f, 1f)
-            Surface(
-                shape = RoundedCornerShape(16.dp),
+                        Surface(
+                shape = RoundedCornerShape(12.dp),
                 color = playerPillFill,
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                shadowElevation = 8.dp,
+                shadowElevation = 6.dp,
                 modifier = Modifier.testTag("native_yt_gesture_hud_pill")
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
                     Icon(
                         imageVector = hudIcon,
                         contentDescription = if (isBrightnessHud) "Brightness" else "Volume",
                         tint = Color.White,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .width(108.dp)
-                            .height(5.dp)
+                            .width(78.dp)
+                            .height(4.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(Color.White.copy(alpha = 0.24f))
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(clampedFraction)
-                                .height(5.dp)
+                                .height(4.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color.White)
                         )
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "${gestureHudPercent}%",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFontFamily,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
+                            fontSize = 11.sp
                         ),
                         color = Color.White,
                         maxLines = 1
