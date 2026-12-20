@@ -990,9 +990,8 @@ object YouTubeChannelRepository {
                         val rawLabel = YouTubeFeedRepository.extractText(chip.optJSONObject("text")).trim()
                         val label = normalizeSortLabel(rawLabel)
                         val isSelected = chip.optBoolean("isSelected", false)
-                        val nav = chip.optJSONObject("navigationEndpoint")
-                        val contToken = findContinuationTokenDeep(nav)
-                        val browseParams = findBrowseParamsDeep(nav)
+                                       val contToken = findContinuationTokenDeep(chip)
+                        val browseParams = findBrowseParamsDeep(chip)
                             ?: if (isSelected && contToken == null) defaultParamsForTab() else null
                         if (label.isNotBlank() && (contToken != null || browseParams != null)) {
                             collected.putIfAbsent(
@@ -1014,9 +1013,8 @@ object YouTubeChannelRepository {
                             .ifBlank { YouTubeFeedRepository.extractText(chipVm.optJSONObject("text")).trim() }
                         val label = normalizeSortLabel(rawLabel)
                         val isSelected = chipVm.optBoolean("selected", false) || chipVm.optBoolean("isSelected", false)
-                        val onTap = chipVm.optJSONObject("onTap")
-                        val contToken = findContinuationTokenDeep(onTap)
-                        val browseParams = findBrowseParamsDeep(onTap)
+                                               val contToken = findContinuationTokenDeep(chipVm)
+                        val browseParams = findBrowseParamsDeep(chipVm)
                             ?: if (isSelected && contToken == null) defaultParamsForTab() else null
                         if (label.isNotBlank() && (contToken != null || browseParams != null)) {
                             collected.putIfAbsent(
