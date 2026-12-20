@@ -1246,12 +1246,15 @@ private fun ChannelHeroHeaderSection(
                     .horizontalScroll(rememberScrollState())
                     .testTag("channel_page_sort_chips_row")
             ) {
-                sortOptions.forEach { option ->
+                                sortOptions.forEach { option ->
                     val active = option.isSelected
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (active) colorScheme.onSurface else colorScheme.surfaceContainerHigh,
-                        border = if (active) null else BorderStroke(1.dp, colorScheme.outlineVariant),
+                        color = if (active) colorScheme.primary else colorScheme.surfaceVariant,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (active) colorScheme.primary else colorScheme.outlineVariant
+                        ),
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onSelectSortOption(option) }
@@ -1260,10 +1263,10 @@ private fun ChannelHeroHeaderSection(
                         Text(
                             text = option.label,
                             style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                                 fontSize = 13.sp
                             ),
-                            color = if (active) colorScheme.surface else colorScheme.onSurface,
+                            color = if (active) colorScheme.onPrimary else colorScheme.onSurface,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                     }
