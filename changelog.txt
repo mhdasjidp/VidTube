@@ -1,1 +1,1 @@
-Updated the floating in-app status notification banner to use VidTube green for its border and shield icon
+​Removed the mood/genre sub-filter chips bar under the Music tab for a cleaner feed header
