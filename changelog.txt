@@ -1,2 +1,1 @@
-Fixed Channel Videos sorting so Popular and Oldest chips appear alongside Latest
-​Fixed Dark Mode text contrast on Channel Page sort chips
+Added Not interested and Don't recommend channel options to the video card three-dot (⋮) menu with persistent local filtering across discovery feeds and Up Next
