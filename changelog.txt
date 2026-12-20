@@ -1,1 +1,1 @@
-​Removed the mood/genre sub-filter chips bar under the Music tab for a cleaner feed header
+Made the in-player brightness and volume gesture slider HUD more compact and unobtrusive
