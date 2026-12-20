@@ -9589,7 +9589,46 @@ fun BravoNativeYouTubePlayer(
         var gestureHudPercent by remember { mutableIntStateOf(0) }
         var isGestureHudDragging by remember { mutableStateOf(false) }
         var gestureHudReleaseTick by remember { mutableLongStateOf(0L) }
-        var isHold2xActive by remember { mutableStateOf(false) }
+                var isHold2xActive by remember { mutableStateOf(false) }
+        var doubleTapSeekSide by remember { mutableIntStateOf(0) } // 0 = NONE, -1 = REWIND, 1 = FORWARD
+        var doubleTapSeekSeconds by remember { mutableIntStateOf(0) }
+        var doubleTapSeekTick by remember { mutableLongStateOf(0L) }
+        var doubleTapBurstTargetMs by remember { mutableLongStateOf(-1L) }
+        var lastTapUptimeMs by remember { mutableLongStateOf(0L) }
+        var lastTapSide by remember { mutableIntStateOf(0) }
+        var pendingSingleTapTick by remember { mutableLongStateOf(0L) }
+        var pendingSingleTapIsControlsLayer by remember { mutableStateOf(false) }
+
+        LaunchedEffect(doubleTapSeekTick) {
+            if (doubleTapSeekSide != 0) {
+                delay(750L)
+                doubleTapSeekSide = 0
+                doubleTapSeekSeconds = 0
+                doubleTapBurstTargetMs = -1L
+            }
+        }
+
+        LaunchedEffect(pendingSingleTapTick) {
+            if (pendingSingleTapTick != 0L) {
+                delay(230L)
+                if (pendingSingleTapIsControlsLayer) {
+                    controlsVisible = false
+                } else {
+                    controlsVisible = !controlsVisible
+                }
+                lastInteractionTick = System.currentTimeMillis()
+                pendingSingleTapTick = 0L
+            }
+        }
+
+        LaunchedEffect(playerState.videoId, isFullyMinimized, isInPipMode) {
+            doubleTapSeekSide = 0
+            doubleTapSeekSeconds = 0
+            doubleTapBurstTargetMs = -1L
+            pendingSingleTapTick = 0L
+            lastTapUptimeMs = 0L
+            lastTapSide = 0
+        }
 
         // Keep fullscreen pinch-to-zoom & pan eligibility synced without touching existing 1-finger gesture state
         pinchCanActivateRef.value = playerState.isFullscreen &&
@@ -9771,21 +9810,77 @@ fun BravoNativeYouTubePlayer(
                             break
                         }
 
-                        if (!change.pressed) {
+                                                if (!change.pressed) {
                             if (mode == 0 && !change.isConsumed) {
-                                // Quick single tap
+                                // Quick tap / YouTube-style double-tap left or right to seek ±10s
                                 change.consume()
+                                val nowMs = SystemClock.uptimeMillis()
                                 if (currentIsCompactMiniMode) {
+                                    pendingSingleTapTick = 0L
                                     currentMiniTapCallback?.invoke()
+                                    lastInteractionTick = System.currentTimeMillis()
                                 } else if (currentActiveInTreeMenu != InTreePlayerMenu.NONE) {
+                                    pendingSingleTapTick = 0L
                                     markControlInteraction()
                                     activeInTreeMenu = InTreePlayerMenu.NONE
-                                } else if (isControlsOverlayLayer) {
-                                    controlsVisible = false
+                                    lastInteractionTick = System.currentTimeMillis()
                                 } else {
-                                    controlsVisible = !controlsVisible
+                                    val tapSide = when {
+                                        downPos.x < widthF * 0.35f -> -1
+                                        downPos.x > widthF * 0.65f -> 1
+                                        else -> 0
+                                    }
+                                    val canDoubleTapSeek = gesturesActive && !currentIsLive && tapSide != 0
+                                    val isBurstContinuation = canDoubleTapSeek &&
+                                        doubleTapSeekSide == tapSide &&
+                                        (nowMs - doubleTapSeekTick) <= 750L
+                                    val isDoubleTap = canDoubleTapSeek &&
+                                        lastTapSide == tapSide &&
+                                        (nowMs - lastTapUptimeMs) <= 280L
+
+                                    if (isDoubleTap || isBurstContinuation) {
+                                        pendingSingleTapTick = 0L
+                                        lastTapUptimeMs = 0L
+                                        lastTapSide = 0
+                                        val progress = NativeYouTubePlayerEngine.progressState.value
+                                        val baseMs = if (doubleTapSeekSide == tapSide && doubleTapBurstTargetMs >= 0L) {
+                                            doubleTapBurstTargetMs
+                                        } else {
+                                            progress.positionMs
+                                        }
+                                        val deltaMs = if (tapSide > 0) 10_000L else -10_000L
+                                        val durationMs = progress.durationMs
+                                        val targetMs = (baseMs + deltaMs)
+                                            .coerceAtLeast(0L)
+                                            .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+                                        doubleTapBurstTargetMs = targetMs
+                                        NativeYouTubePlayerEngine.seekToMs(targetMs)
+                                        doubleTapSeekSeconds = if (doubleTapSeekSide == tapSide) {
+                                            doubleTapSeekSeconds + 10
+                                        } else {
+                                            10
+                                        }
+                                        doubleTapSeekSide = tapSide
+                                        doubleTapSeekTick = nowMs
+                                        lastInteractionTick = System.currentTimeMillis()
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    } else if (canDoubleTapSeek) {
+                                        lastTapUptimeMs = nowMs
+                                        lastTapSide = tapSide
+                                        pendingSingleTapIsControlsLayer = isControlsOverlayLayer
+                                        pendingSingleTapTick = nowMs
+                                    } else {
+                                        pendingSingleTapTick = 0L
+                                        lastTapUptimeMs = 0L
+                                        lastTapSide = 0
+                                        if (isControlsOverlayLayer) {
+                                            controlsVisible = false
+                                        } else {
+                                            controlsVisible = !controlsVisible
+                                        }
+                                        lastInteractionTick = System.currentTimeMillis()
+                                    }
                                 }
-                                lastInteractionTick = System.currentTimeMillis()
                             }
                             break
                         }
@@ -11238,6 +11333,38 @@ fun BravoNativeYouTubePlayer(
             playerPanelChipUnselected = playerPanelChipUnselected,
             onSwitchToWebPlayer = onSwitchToWebPlayer
         )
+        // Left / Right Double-Tap ±10s Seek Feedback Pill
+        AnimatedVisibility(
+            visible = doubleTapSeekSide != 0 && !isCompactMiniMode && !isFullyMinimized && !isInPipMode,
+            enter = fadeIn(tween(90)) + scaleIn(tween(90), initialScale = 0.9f),
+            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.94f),
+            modifier = Modifier
+                .align(if (doubleTapSeekSide < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                .padding(horizontal = 28.dp)
+                .zIndex(28f)
+        ) {
+            val isForward = doubleTapSeekSide > 0
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = playerPillFill,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("native_yt_double_tap_seek_pill")
+            ) {
+                Text(
+                    text = if (isForward) "+${doubleTapSeekSeconds}s »" else "« -${doubleTapSeekSeconds}s",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+
 
         // Centered Dark Frosted Brightness / Volume Gesture HUD Pill (visible while dragging + 600ms after release)
         AnimatedVisibility(
