@@ -83,6 +83,7 @@ import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.screens.VideosHubScreen
 import com.example.ui.screens.openUrlInBravoOrExternalBrowser
 import com.example.ui.theme.BravoTheme
+import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.IceCyan
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
@@ -915,10 +916,11 @@ private fun FloatingStatusBanner(
     message: String,
     modifier: Modifier = Modifier
 ) {
+    val bannerGreen = Color(0xFF10B981)
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ObsidianSurfaceElevated.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, IceCyan.copy(alpha = 0.55f)),
+        border = BorderStroke(1.dp, bannerGreen.copy(alpha = 0.55f)),
         shadowElevation = 6.dp,
         modifier = modifier
     ) {
@@ -929,7 +931,7 @@ private fun FloatingStatusBanner(
             Icon(
                 imageVector = Icons.Rounded.Shield,
                 contentDescription = null,
-                tint = IceCyan,
+                tint = bannerGreen,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
