@@ -104,7 +104,9 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.NotInterested
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -420,8 +422,24 @@ fun VideosHubScreen(
         }
     }
 
-    fun toggleShuffleMode() {
+       fun toggleShuffleMode() {
         isShuffleEnabled = !isShuffleEnabled
+    }
+
+    fun handleNotInterested(item: VideoFeedItem) {
+        YouTubeFeedRepository.markVideoNotInterested(context, item.videoId)
+        feedItems = feedItems.filterNot { it.videoId == item.videoId }
+        relatedVideos = relatedVideos.filterNot { it.videoId == item.videoId }
+        playNextQueue = playNextQueue.filterNot { it.videoId == item.videoId }
+        onShowStatusNotice("Video removed — we'll show fewer like this")
+    }
+
+    fun handleDontRecommendChannel(item: VideoFeedItem) {
+        YouTubeFeedRepository.blockChannelRecommendations(context, item.channelId, item.channelName)
+        feedItems = feedItems.filterNot { YouTubeFeedRepository.isItemHiddenByUser(it) }
+        relatedVideos = relatedVideos.filterNot { YouTubeFeedRepository.isItemHiddenByUser(it) }
+        playNextQueue = playNextQueue.filterNot { YouTubeFeedRepository.isItemHiddenByUser(it) }
+        onShowStatusNotice("Won't recommend ${item.channelName.ifBlank { "this channel" }}")
     }
 
     // Native Video Comments state (works in both Guest Mode and Signed-In Mode)
@@ -531,6 +549,7 @@ fun VideosHubScreen(
         SearchHistoryStore.initialize(context)
         SleepTimerManager.initialize(context)
         YouTubeAuthManager.initialize(context)
+    YouTubeFeedRepository.initializeFeedFilters(context)
         UpdateChecker.triggerSilentLaunchCheckOnce()
         withFrameNanos { }
         NativeYouTubePlayerEngine.preWarmIframeShellLazily(context)
@@ -2351,8 +2370,10 @@ fun VideosHubScreen(
                                                             )
                                                         },
                                                         isGridCard = true,
+                                                                                                                onNotInterested = { handleNotInterested(item) },
+                                                        onDontRecommendChannel = { handleDontRecommendChannel(item) },
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                       watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
                                                         hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
                                                 }
@@ -2478,8 +2499,10 @@ fun VideosHubScreen(
                                                                 )
                                                             )
                                                         },
+                                                                                                                onNotInterested = { handleNotInterested(item) },
+                                                        onDontRecommendChannel = { handleDontRecommendChannel(item) },
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                       watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
                                                         hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
                                                 }
@@ -3993,6 +4016,8 @@ fun VidMateVideoCard(
     onPlayNext: (() -> Unit)? = null,
     onSaveToPlaylist: (() -> Unit)? = null,
     onChannelClick: (() -> Unit)? = null,
+    onNotInterested: (() -> Unit)? = null,
+    onDontRecommendChannel: (() -> Unit)? = null,
     watchedProgress: Float = 0f,
     hdThumbnailsEnabled: Boolean = false
 ) {
@@ -4280,8 +4305,10 @@ fun VidMateVideoCard(
                             onPlayAudioBackground = onPlayAudioBackground,
                             onPlayNext = onPlayNext,
                             onSaveToPlaylist = onSaveToPlaylist,
-                            onChannelClick = onChannelClick,
-                            onCopyLink = onCopyLink,
+                                  onChannelClick = onChannelClick,
+                            onNotInterested = onNotInterested,
+                            onDontRecommendChannel = onDontRecommendChannel,
+                      onCopyLink = onCopyLink,
                             onShareVideo = onShareVideo
                         )
                     )
@@ -4308,6 +4335,8 @@ private data class VideoCardOptionsRequest(
     val onPlayNext: (() -> Unit)?,
     val onSaveToPlaylist: (() -> Unit)?,
     val onChannelClick: (() -> Unit)?,
+    val onNotInterested: (() -> Unit)? = null,
+    val onDontRecommendChannel: (() -> Unit)? = null,
     val onCopyLink: () -> Unit,
     val onShareVideo: () -> Unit
 )
@@ -4446,7 +4475,7 @@ private fun VideoCardOptionsOverlay(
                         }
                     )
                 }
-                request.onChannelClick?.let { openChannel ->
+                              request.onChannelClick?.let { openChannel ->
                     VideoCardOptionActionRow(
                         icon = Icons.Rounded.Person,
                         iconTint = Color.White.copy(alpha = 0.85f),
@@ -4458,7 +4487,31 @@ private fun VideoCardOptionsOverlay(
                         }
                     )
                 }
-                VideoCardOptionActionRow(
+                request.onNotInterested?.let { notInterested ->
+                    VideoCardOptionActionRow(
+                        icon = Icons.Rounded.NotInterested,
+                        iconTint = Color.White.copy(alpha = 0.85f),
+                        label = "Not interested",
+                        testTag = "video_not_interested_menu_item_${request.item.videoId}",
+                        onClick = {
+                            onDismiss()
+                            notInterested()
+                        }
+                    )
+                }
+                request.onDontRecommendChannel?.let { dontRecommend ->
+                    VideoCardOptionActionRow(
+                        icon = Icons.Rounded.Block,
+                        iconTint = Color.White.copy(alpha = 0.85f),
+                        label = "Don't recommend channel",
+                        testTag = "video_dont_recommend_channel_menu_item_${request.item.videoId}",
+                        onClick = {
+                            onDismiss()
+                            dontRecommend()
+                        }
+                    )
+                }
+  VideoCardOptionActionRow(
                     icon = Icons.Rounded.ContentCopy,
                     iconTint = Color.White.copy(alpha = 0.85f),
                     label = "Copy YouTube Link",
