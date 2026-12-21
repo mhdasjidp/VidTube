@@ -1114,10 +1114,12 @@ object YouTubeFeedRepository {
                        val isDiscoveryFeed = cleanQuery.isEmpty() &&
                 (!effectiveCategory.isPersonalSection || effectiveCategory == VideoFeedCategory.HOME)
 
-            val previousRefreshToken = if (forceRefresh && continuationToken == null) {
-                feedCache.remove(cacheKey)?.page?.continuationToken?.takeIf { isDiscoveryFeed && it.isNotBlank() }
+                       val previousRefreshToken = if (forceRefresh && continuationToken == null) {
+                feedCache.remove(cacheKey)?.page?.continuationToken?.takeIf {
+                    (isDiscoveryFeed || cleanQuery.isNotEmpty()) && it.isNotBlank()
+                }
             } else {
-                if (!forceRefresh && continuationToken == null) {
+                if (!forceRefresh && continuationToken == null && cleanQuery.isEmpty()) {
                     feedCache[cacheKey]?.let { cached ->
                         if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                             cached.page.items.isNotEmpty()
@@ -2456,7 +2458,8 @@ object YouTubeFeedRepository {
 
     private fun postAndroidInnerTubeSearch(
         query: String?,
-        continuationToken: String? = null
+        continuationToken: String? = null,
+        allowAuth: Boolean = true
     ): JSONObject? {
         val payload = JSONObject().apply {
             put("context", buildAndroidSearchContextJson())
@@ -2467,7 +2470,8 @@ object YouTubeFeedRepository {
                 put("continuation", continuationToken)
             }
         }
-        val request = Request.Builder()
+        val authHeaders = if (allowAuth) YouTubeAuthManager.buildAuthHeaders() else emptyMap()
+        val requestBuilder = Request.Builder()
             .url(SEARCH_ENDPOINT)
             .header("User-Agent", "com.google.android.youtube/19.45.38 (Linux; U; Android 14) gzip")
             .header("Content-Type", "application/json")
@@ -2475,9 +2479,14 @@ object YouTubeFeedRepository {
             .header("X-YouTube-Client-Name", "3")
             .header("X-YouTube-Client-Version", "19.45.38")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        authHeaders.forEach { (k, v) ->
+            requestBuilder.header(k, v)
+        }
         return runCatching {
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
+                    return postAndroidInnerTubeSearch(query, continuationToken, allowAuth = false)
+                }
                 if (!response.isSuccessful) return@use null
                 val raw = response.body?.string().orEmpty()
                 if (raw.isBlank()) null else JSONObject(raw)
