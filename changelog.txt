@@ -1,2 +1,2 @@
-- Fixed Android InnerTube search fallback by sending native Android client headers (X-YouTube-Client-Name: 3)
-- Added parser support for YouTube Android Litho search results (videoWithContextData) so searches match the official YouTube app
+- Merged Android InnerTube search results whenever Web search returns fewer than 12 videos for a broader result list
+- Added Android search continuation pagination so scrolling down loads additional pages seamlessly
