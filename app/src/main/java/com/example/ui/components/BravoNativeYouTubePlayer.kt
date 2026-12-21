@@ -495,7 +495,12 @@ object NativeYouTubePlayerEngine {
         clearMidPlaybackBufferingOnMain()
         cancelFirstFrameSafetyTimeout()
         val current = _state.value
+        val vid = current.videoId ?: currentLoadedVideoId
         if (!current.isVideoReadyForDisplay && current.stream != null) {
+            if (!isDirectWatchFallbackActive && vid.isNotBlank()) {
+                activateDirectWatchFallback(vid)
+                return@Runnable
+            }
             _state.value = current.copy(
                 isExtracting = false,
                 isBuffering = false,
@@ -2131,9 +2136,41 @@ object NativeYouTubePlayerEngine {
                 });
             }
 
+            function autoConfirmContentWarningGate() {
+                try {
+                    var selectors = [
+                        'ytm-player-error-message-renderer button',
+                        '.ytp-error button',
+                        '.player-error-message button',
+                        'ytm-button-renderer button',
+                        'button[aria-label*="proceed" i]',
+                        'button[aria-label*="understand" i]'
+                    ];
+                    var buttons = document.querySelectorAll(selectors.join(','));
+                    for (var i = 0; i < buttons.length; i++) {
+                        var btn = buttons[i];
+                        if (!btn || btn.__vidtubeGateClicked) continue;
+                        var label = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
+                        if (label.indexOf('understand and wish to proceed') !== -1 ||
+                            label.indexOf('wish to proceed') !== -1 ||
+                            label.indexOf('i understand') !== -1 ||
+                            label.indexOf('watch video') !== -1
+                        ) {
+                            btn.__vidtubeGateClicked = true;
+                            try { btn.click(); } catch (_) {}
+                            setTimeout(function() {
+                                if (window.bravoPlay) window.bravoPlay();
+                            }, 350);
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            autoConfirmContentWarningGate();
             bindDirectVideoListeners();
             if (!window.__bravoDirectObserver) {
                 window.__bravoDirectObserver = new MutationObserver(function() {
+                    autoConfirmContentWarningGate();
                     bindDirectVideoListeners();
                 });
                 window.__bravoDirectObserver.observe(document.documentElement, {
@@ -4639,8 +4676,8 @@ object NativeYouTubePlayerEngine {
             isDirectWatchFallbackMode = true
         )
         scheduleFatalPlaybackTimeout()
-        webView.loadUrl(
-            "https://m.youtube.com/watch?v=$videoId",
+                webView.loadUrl(
+            "https://m.youtube.com/watch?v=$videoId&has_verified=1&bpctr=9999999999",
             mapOf("Referer" to "https://www.youtube.com/")
         )
     }
