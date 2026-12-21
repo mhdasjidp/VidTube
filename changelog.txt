@@ -1,1 +1,1 @@
-Added YouTube-style double-tap on the left or right side of the video player to skip backward or forward by 10 seconds (with cumulative multi-tap skipping and subtle visual feedback)
+Enhanced the in-player m.youtube.com fallback
