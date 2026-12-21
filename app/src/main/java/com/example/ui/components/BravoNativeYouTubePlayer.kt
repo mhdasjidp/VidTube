@@ -3344,13 +3344,21 @@ object NativeYouTubePlayerEngine {
                             // Never allow the WebView to load m.youtube.com/shorts/ web UI or launch external YouTube app
                             return true
                         }
-                        if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
+                                               if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
+                            if (_state.value.isVideoEnded && !MainActivity.autoplayNextEnabledState.value) {
+                                return true
+                            }
                             mainHandler.post {
                                 onInterceptedYouTubeUrlListener?.invoke(extractedId)
                             }
                             return true
                         }
-                    } else if (lower.contains("/shorts/")) {
+                            mainHandler.post {
+                                onInterceptedYouTubeUrlListener?.invoke(extractedId)
+                            }
+                            return true
+                        }
+  } else if (lower.contains("/shorts/")) {
                         // Ignore invalid /shorts/ links cleanly without redirecting externally
                         return true
                     }
@@ -4053,11 +4061,34 @@ object NativeYouTubePlayerEngine {
                             } else {
                                 onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
                             }
-                            if (!didAdvance) {
+                                                      if (!didAdvance) {
+                                webView?.userExplicitlyPaused = true
                                 _state.value = _state.value.copy(
                                     isPlaying = false,
                                     isBuffering = false,
                                     isVideoEnded = true
+                                )
+                                webView?.evaluateJavascript(
+                                    """
+                                    (function() {
+                                        window.__bravoUserPaused = true;
+                                        window.__vidtubeUserPaused = true;
+                                        if (typeof window.bravoPause === 'function') {
+                                            window.bravoPause(true);
+                                        }
+                                        try {
+                                            var mp = document.getElementById('movie_player');
+                                            if (mp && typeof mp.setAutonav === 'function') {
+                                                mp.setAutonav(false);
+                                            }
+                                            var cancelBtn = document.querySelector('.ytp-autonav-endscreen-upnext-cancel-button, .ytm-autonav-cancel-button, button[aria-label*="Cancel" i]');
+                                            if (cancelBtn && typeof cancelBtn.click === 'function') {
+                                                cancelBtn.click();
+                                            }
+                                        } catch (_) {}
+                                    })();
+                                    """.trimIndent(),
+                                    null
                                 )
                                 webView?.androidMediaBridge?.onMediaStateChanged(false, streamTitle)
                                 syncForegroundService(isPlaying = false, overrideTitle = streamTitle)
