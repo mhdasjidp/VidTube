@@ -2434,14 +2434,32 @@ object YouTubeFeedRepository {
         return parseVideoFeedPageFromJson(root)
     }
 
+    private fun buildAndroidSearchContextJson(): JSONObject {
+        val country = Locale.getDefault().country.takeIf { it.length == 2 } ?: "IN"
+        val clientJson = JSONObject().apply {
+            put("clientName", "ANDROID")
+            put("clientVersion", "19.45.38")
+            put("androidSdkVersion", 34)
+            put("hl", "en")
+            put("gl", country)
+            put("utcOffsetMinutes", 0)
+        }
+        val userJson = JSONObject().apply {
+            put("lockedSafetyMode", false)
+            put("enableSafetyMode", false)
+        }
+        return JSONObject().apply {
+            put("client", clientJson)
+            put("user", userJson)
+        }
+    }
+
     private fun executeSearchRequest(
         query: String?,
         continuationToken: String?
     ): VideoFeedPage {
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
-            put("racyCheckOk", true)
-            put("contentCheckOk", true)
             if (!query.isNullOrBlank()) {
                 put("query", query)
             }
@@ -2449,19 +2467,20 @@ object YouTubeFeedRepository {
                 put("continuation", continuationToken)
             }
         }
-        val root = postInnerTubeJson(SEARCH_ENDPOINT, payload) ?: return VideoFeedPage(emptyList(), null)
-        return parseVideoFeedPageFromJson(root)
-    }
-
-    private fun executeNextRequest(videoId: String): List<VideoFeedItem> {
-        val payload = JSONObject().apply {
-            put("context", buildWebContextJson())
-            put("videoId", videoId)
-            put("racyCheckOk", true)
-            put("contentCheckOk", true)
+        val webRoot = postInnerTubeJson(SEARCH_ENDPOINT, payload)
+        val webPage = webRoot?.let { parseVideoFeedPageFromJson(it) } ?: VideoFeedPage(emptyList(), null)
+        if (webPage.items.isNotEmpty() || query.isNullOrBlank()) {
+            return webPage
         }
-        val root = postInnerTubeJson(NEXT_ENDPOINT, payload) ?: return emptyList()
-        return parseVideoFeedPageFromJson(root).items
+
+        // Fallback to ANDROID client (same as official YouTube app) if WEB search returns empty
+        val androidPayload = JSONObject().apply {
+            put("context", buildAndroidSearchContextJson())
+            put("query", query)
+        }
+        val androidRoot = postInnerTubeJson(SEARCH_ENDPOINT, androidPayload)
+            ?: return webPage
+        return parseVideoFeedPageFromJson(androidRoot)
     }
 
     /**
@@ -2602,10 +2621,22 @@ object YouTubeFeedRepository {
                         }
                     }
                     node.optJSONObject("playlistPanelVideoRenderer")?.let { ppvr ->
+                                          
                         parseStandardVideoRenderer(ppvr)?.let { item ->
                             collected.putIfAbsent(item.videoId, item)
                         }
                     }
+                    node.optJSONObject("movieRenderer")?.let { mr ->
+                        parseStandardVideoRenderer(mr)?.let { item ->
+                            collected.putIfAbsent(item.videoId, item)
+                        }
+                    }
+                    node.optJSONObject("videoWithContextRenderer")?.let { vwcr ->
+                        parseStandardVideoRenderer(vwcr)?.let { item ->
+                            collected.putIfAbsent(item.videoId, item)
+                        }
+                    }
+
                     // 2. Modern YouTube lockupViewModel (Shorts dropped inside parser)
                     node.optJSONObject("lockupViewModel")?.let { lvm ->
                         parseLockupViewModel(lvm)?.let { item ->
