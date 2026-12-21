@@ -2478,9 +2478,20 @@ object YouTubeFeedRepository {
             put("context", buildAndroidSearchContextJson())
             put("query", query)
         }
-        val androidRoot = postInnerTubeJson(SEARCH_ENDPOINT, androidPayload)
+             val androidRoot = postInnerTubeJson(SEARCH_ENDPOINT, androidPayload)
             ?: return webPage
         return parseVideoFeedPageFromJson(androidRoot)
+    }
+
+    private fun executeNextRequest(videoId: String): List<VideoFeedItem> {
+        val payload = JSONObject().apply {
+            put("context", buildWebContextJson())
+            put("videoId", videoId)
+            put("racyCheckOk", true)
+            put("contentCheckOk", true)
+        }
+        val root = postInnerTubeJson(NEXT_ENDPOINT, payload) ?: return emptyList()
+        return parseVideoFeedPageFromJson(root).items
     }
 
     /**
