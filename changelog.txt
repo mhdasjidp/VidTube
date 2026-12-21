@@ -1,2 +1,2 @@
-- Merged Android InnerTube search results whenever Web search returns fewer than 12 videos for a broader result list
-- Added Android search continuation pagination so scrolling down loads additional pages seamlessly
+- Bypassed the 8-minute feed cache for  search queries and enabled pull-to-refresh pagination on search results
+- Attached signed-in YouTube session headers to the Android InnerTube search fallback for personalized, non-static results
