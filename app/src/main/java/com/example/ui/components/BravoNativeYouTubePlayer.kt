@@ -3344,15 +3344,10 @@ object NativeYouTubePlayerEngine {
                             // Never allow the WebView to load m.youtube.com/shorts/ web UI or launch external YouTube app
                             return true
                         }
-                                               if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
+                                                                    if (request?.isForMainFrame == true && extractedId != currentLoadedVideoId) {
                             if (_state.value.isVideoEnded && !MainActivity.autoplayNextEnabledState.value) {
                                 return true
                             }
-                            mainHandler.post {
-                                onInterceptedYouTubeUrlListener?.invoke(extractedId)
-                            }
-                            return true
-                        }
                             mainHandler.post {
                                 onInterceptedYouTubeUrlListener?.invoke(extractedId)
                             }
