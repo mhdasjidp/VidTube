@@ -1,1 +1,1 @@
-Fixed a bug where videos still auto-played the next video after a delay when Autoplay Next was turned OFF by locking the ended pause state and blocking YouTube's internal Autonav countdown
+Added an ANDROID InnerTube search fallback (matching the official YouTube app) when WEB search returns empty, and added parsing support for movieRenderer and videoWithContextRenderer results
