@@ -2454,10 +2454,18 @@ object YouTubeFeedRepository {
         }
     }
 
-    private fun postAndroidInnerTubeSearch(query: String): JSONObject? {
+    private fun postAndroidInnerTubeSearch(
+        query: String?,
+        continuationToken: String? = null
+    ): JSONObject? {
         val payload = JSONObject().apply {
             put("context", buildAndroidSearchContextJson())
-            put("query", query)
+            if (!query.isNullOrBlank()) {
+                put("query", query)
+            }
+            if (!continuationToken.isNullOrBlank()) {
+                put("continuation", continuationToken)
+            }
         }
         val request = Request.Builder()
             .url(SEARCH_ENDPOINT)
@@ -2481,6 +2489,17 @@ object YouTubeFeedRepository {
         query: String?,
         continuationToken: String?
     ): VideoFeedPage {
+        val androidContPrefix = "yt_android_search:"
+        if (!continuationToken.isNullOrBlank() && continuationToken.startsWith(androidContPrefix)) {
+            val rawToken = continuationToken.removePrefix(androidContPrefix)
+            val androidContRoot = postAndroidInnerTubeSearch(query = null, continuationToken = rawToken)
+                ?: return VideoFeedPage(emptyList(), null)
+            val page = parseVideoFeedPageFromJson(androidContRoot)
+            return page.copy(
+                continuationToken = page.continuationToken?.takeIf { it.isNotBlank() }?.let { "$androidContPrefix$it" }
+            )
+        }
+
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
             if (!query.isNullOrBlank()) {
@@ -2492,13 +2511,22 @@ object YouTubeFeedRepository {
         }
         val webRoot = postInnerTubeJson(SEARCH_ENDPOINT, payload)
         val webPage = webRoot?.let { parseVideoFeedPageFromJson(it) } ?: VideoFeedPage(emptyList(), null)
-        if (webPage.items.isNotEmpty() || query.isNullOrBlank()) {
+        if (webPage.items.size >= 12 || query.isNullOrBlank()) {
             return webPage
         }
 
-        // Fallback to ANDROID client with matching Android headers (same as official YouTube app)
-        val androidRoot = postAndroidInnerTubeSearch(query) ?: return webPage
-        return parseVideoFeedPageFromJson(androidRoot)
+        // Merge ANDROID client results whenever WEB search returns empty or sparse results (< 12)
+        val androidRoot = postAndroidInnerTubeSearch(query = query) ?: return webPage
+        val androidPage = parseVideoFeedPageFromJson(androidRoot)
+        val mergedItems = (webPage.items + androidPage.items).distinctBy { it.videoId }
+        val nextToken = androidPage.continuationToken
+            ?.takeIf { it.isNotBlank() }
+            ?.let { "$androidContPrefix$it" }
+            ?: webPage.continuationToken
+        return VideoFeedPage(
+            items = mergedItems,
+            continuationToken = nextToken
+        )
     }
 
     private fun executeNextRequest(videoId: String): List<VideoFeedItem> {
