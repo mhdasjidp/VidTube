@@ -2454,6 +2454,29 @@ object YouTubeFeedRepository {
         }
     }
 
+    private fun postAndroidInnerTubeSearch(query: String): JSONObject? {
+        val payload = JSONObject().apply {
+            put("context", buildAndroidSearchContextJson())
+            put("query", query)
+        }
+        val request = Request.Builder()
+            .url(SEARCH_ENDPOINT)
+            .header("User-Agent", "com.google.android.youtube/19.45.38 (Linux; U; Android 14) gzip")
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", "19.45.38")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string().orEmpty()
+                if (raw.isBlank()) null else JSONObject(raw)
+            }
+        }.getOrNull()
+    }
+
     private fun executeSearchRequest(
         query: String?,
         continuationToken: String?
@@ -2473,13 +2496,8 @@ object YouTubeFeedRepository {
             return webPage
         }
 
-        // Fallback to ANDROID client (same as official YouTube app) if WEB search returns empty
-        val androidPayload = JSONObject().apply {
-            put("context", buildAndroidSearchContextJson())
-            put("query", query)
-        }
-             val androidRoot = postInnerTubeJson(SEARCH_ENDPOINT, androidPayload)
-            ?: return webPage
+        // Fallback to ANDROID client with matching Android headers (same as official YouTube app)
+        val androidRoot = postAndroidInnerTubeSearch(query) ?: return webPage
         return parseVideoFeedPageFromJson(androidRoot)
     }
 
@@ -2642,9 +2660,56 @@ object YouTubeFeedRepository {
                             collected.putIfAbsent(item.videoId, item)
                         }
                     }
-                    node.optJSONObject("videoWithContextRenderer")?.let { vwcr ->
+                                        node.optJSONObject("videoWithContextRenderer")?.let { vwcr ->
                         parseStandardVideoRenderer(vwcr)?.let { item ->
                             collected.putIfAbsent(item.videoId, item)
+                        }
+                    }
+                    node.optJSONObject("videoWithContextData")?.let { vwcd ->
+                        val vid = extractValidVideoIdFromCandidate(
+                            vwcd.optJSONObject("onTap")
+                                ?.optJSONObject("innertubeCommand")
+                                ?.optJSONObject("watchEndpoint")
+                                ?.optString("videoId")
+                        )
+                        val vData = vwcd.optJSONObject("videoData")
+                        val meta = vData?.optJSONObject("metadata")
+                        val title = meta?.optString("title").orEmpty().trim()
+                        if (vid.length in 10..12 && title.isNotBlank()) {
+                            val byline = meta?.optString("byline").orEmpty()
+                            val parts = byline.split("•", "·").map { it.trim() }.filter { it.isNotBlank() }
+                            val channelName = parts.firstOrNull().orEmpty().ifBlank { "YouTube" }
+                            val views = parts.firstOrNull { it.contains("view", ignoreCase = true) }.orEmpty()
+                            val published = parts.firstOrNull { it.contains("ago", ignoreCase = true) }.orEmpty()
+                            val thumbObj = vData?.optJSONObject("thumbnail")
+                            val dur = extractCleanDurationToken(thumbObj?.optString("timestampText"))
+                            val thumbSources = thumbObj?.optJSONObject("image")?.optJSONArray("sources")
+                            val thumbUrl = if (thumbSources != null && thumbSources.length() > 0) {
+                                normalizeImageUrl(thumbSources.optJSONObject(thumbSources.length() - 1)?.optString("url").orEmpty())
+                            } else {
+                                "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+                            }
+                            val avatarSources = vData?.optJSONObject("avatar")
+                                ?.optJSONObject("avatarImage")
+                                ?.optJSONArray("sources")
+                            val avatarUrl = if (avatarSources != null && avatarSources.length() > 0) {
+                                normalizeImageUrl(avatarSources.optJSONObject(0)?.optString("url").orEmpty())
+                            } else {
+                                ""
+                            }
+                            collected.putIfAbsent(
+                                vid,
+                                VideoFeedItem(
+                                    videoId = vid,
+                                    title = title,
+                                    channelName = channelName,
+                                    channelAvatarUrl = avatarUrl,
+                                    thumbnailUrl = thumbUrl.ifBlank { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" },
+                                    durationText = dur,
+                                    viewCountText = normalizeViewCount(views),
+                                    publishedTimeText = published
+                                )
+                            )
                         }
                     }
 
