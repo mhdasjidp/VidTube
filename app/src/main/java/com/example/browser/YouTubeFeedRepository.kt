@@ -2405,8 +2405,13 @@ object YouTubeFeedRepository {
             put("gl", country)
             put("utcOffsetMinutes", 0)
         }
+        val userJson = JSONObject().apply {
+            put("lockedSafetyMode", false)
+            put("enableSafetyMode", false)
+        }
         return JSONObject().apply {
             put("client", clientJson)
+            put("user", userJson)
         }
     }
 
@@ -2416,6 +2421,8 @@ object YouTubeFeedRepository {
     ): VideoFeedPage {
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
+            put("racyCheckOk", true)
+            put("contentCheckOk", true)
             if (!browseId.isNullOrBlank()) {
                 put("browseId", browseId)
             }
@@ -2433,6 +2440,8 @@ object YouTubeFeedRepository {
     ): VideoFeedPage {
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
+            put("racyCheckOk", true)
+            put("contentCheckOk", true)
             if (!query.isNullOrBlank()) {
                 put("query", query)
             }
@@ -2448,6 +2457,8 @@ object YouTubeFeedRepository {
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
             put("videoId", videoId)
+            put("racyCheckOk", true)
+            put("contentCheckOk", true)
         }
         val root = postInnerTubeJson(NEXT_ENDPOINT, payload) ?: return emptyList()
         return parseVideoFeedPageFromJson(root).items
@@ -3946,8 +3957,13 @@ object YouTubeFeedRepository {
             put("gl", country)
             put("utcOffsetMinutes", 0)
         }
+        val userJson = JSONObject().apply {
+            put("lockedSafetyMode", false)
+            put("enableSafetyMode", false)
+        }
         return JSONObject().apply {
             put("client", clientJson)
+            put("user", userJson)
         }
     }
 
