@@ -273,6 +273,7 @@ data class NativePlayerUiState(
     val audioFadeEnabled: Boolean = true,
     val backgroundDataSaverEnabled: Boolean = true,
     val playerGesturesEnabled: Boolean = true,
+    val ambientModeEnabled: Boolean = true,
     val isBackgroundDataSaverActive: Boolean = false,
     val isMusicSessionActive: Boolean = false,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
@@ -308,6 +309,7 @@ object NativeYouTubePlayerEngine {
     private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
     private const val KEY_BACKGROUND_DATA_SAVER_ENABLED = "background_data_saver_enabled"
     private const val KEY_PLAYER_GESTURES_ENABLED = "player_gestures_enabled"
+      private const val KEY_AMBIENT_MODE_ENABLED = "ambient_mode_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FIRST_FRAME_SAFETY_TIMEOUT_MS = 2_500L
     private const val WARM_SHELL_READY_FALLBACK_MS = 900L
@@ -635,7 +637,8 @@ object NativeYouTubePlayerEngine {
         val savedMaxAudio = sp.getBoolean(KEY_MAX_AUDIO_QUALITY, true)
         val savedAudioFade = sp.getBoolean(KEY_AUDIO_FADE_ENABLED, true)
         val savedBackgroundDataSaver = sp.getBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, true)
-        val savedPlayerGestures = sp.getBoolean(KEY_PLAYER_GESTURES_ENABLED, true)
+              val savedPlayerGestures = sp.getBoolean(KEY_PLAYER_GESTURES_ENABLED, true)
+        val savedAmbientMode = sp.getBoolean(KEY_AMBIENT_MODE_ENABLED, true)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = initialQuality,
@@ -648,6 +651,7 @@ object NativeYouTubePlayerEngine {
             audioFadeEnabled = savedAudioFade,
             backgroundDataSaverEnabled = savedBackgroundDataSaver,
             playerGesturesEnabled = savedPlayerGestures,
+            ambientModeEnabled = savedAmbientMode,
             activeAudioTierBadge = initialAudioBadge
         )
     }
@@ -8159,6 +8163,20 @@ object NativeYouTubePlayerEngine {
             null
         )
     }
+    fun setAmbientModeEnabled(context: Context, enabled: Boolean) {
+        ensurePrefsLoaded(context)
+        prefs?.edit()?.putBoolean(KEY_AMBIENT_MODE_ENABLED, enabled)?.apply()
+        val current = _state.value
+        if (current.ambientModeEnabled != enabled) {
+            _state.value = current.copy(ambientModeEnabled = enabled)
+        }
+    }
+
+    fun toggleAmbientMode(context: Context) {
+        ensurePrefsLoaded(context)
+        setAmbientModeEnabled(context, !_state.value.ambientModeEnabled)
+    }
+
 
     fun setPlayerGesturesEnabled(context: Context, enabled: Boolean) {
         ensurePrefsLoaded(context)
@@ -8839,6 +8857,7 @@ object NativeYouTubePlayerEngine {
             audioFadeEnabled = current.audioFadeEnabled,
             backgroundDataSaverEnabled = current.backgroundDataSaverEnabled,
             playerGesturesEnabled = current.playerGesturesEnabled,
+                        ambientModeEnabled = current.ambientModeEnabled,
             isBackgroundDataSaverActive = false,
             isMusicSessionActive = false,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
@@ -10904,6 +10923,15 @@ fun BravoNativeYouTubePlayer(
                                         )
                                     }
                                 )
+                            SettingsSheetRow(
+                                icon = Icons.Rounded.Brightness6,
+                                title = "Ambient mode",
+                                valueText = if (playerState.ambientModeEnabled) "ON" else "OFF",
+                                highlightValue = playerState.ambientModeEnabled,
+                                showChevron = false,
+                                testTag = "native_yt_ambient_mode_row",
+                                onClick = { NativeYouTubePlayerEngine.toggleAmbientMode(context) }
+                            )
 
                                 // 8. Mute audio
                                 SettingsSheetRow(
@@ -13038,6 +13066,171 @@ fun BravoPlayerSettingsBottomSheet(
         }
     }
 }
+private object AmbientColorCache {
+    val colors = java.util.concurrent.ConcurrentHashMap<String, Pair<Color, Color>>()
+}
+
+private suspend fun extractAmbientColorsFromThumbnail(
+    videoId: String,
+    thumbnailUrl: String
+): Pair<Color, Color> {
+    val cacheKey = videoId.ifBlank { thumbnailUrl }
+    AmbientColorCache.colors[cacheKey]?.let { return it }
+    val resolvedUrl = thumbnailUrl.ifBlank {
+        if (videoId.isNotBlank()) "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" else ""
+    }
+    if (resolvedUrl.isBlank()) {
+        return Color(0xFF1E3A5F) to Color(0xFF0F292E)
+    }
+    return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        runCatching {
+            val conn = (java.net.URL(resolvedUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                doInput = true
+            }
+            conn.inputStream.use { stream ->
+                val opts = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = 8
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                }
+                val bmp = android.graphics.BitmapFactory.decodeStream(stream, null, opts)
+                    ?: return@use Color(0xFF1E3A5F) to Color(0xFF0F292E)
+                try {
+                    val w = bmp.width
+                    val h = bmp.height
+                    if (w <= 0 || h <= 0) return@use Color(0xFF1E3A5F) to Color(0xFF0F292E)
+                    // Sample middle 60% vertically to skip black letterbox bars on hqdefault.jpg
+                    val yStart = (h * 0.20f).toInt().coerceIn(0, h - 1)
+                    val yEnd = (h * 0.80f).toInt().coerceIn(yStart + 1, h)
+                    val xMid = (w / 2).coerceAtLeast(1)
+
+                    fun sampleRegion(xFrom: Int, xTo: Int): Color {
+                        var rSum = 0.0
+                        var gSum = 0.0
+                        var bSum = 0.0
+                        var weightSum = 0.0
+                        val hsv = FloatArray(3)
+                        for (y in yStart until yEnd step 2) {
+                            for (x in xFrom until xTo step 2) {
+                                val px = bmp.getPixel(x, y)
+                                val r = android.graphics.Color.red(px)
+                                val g = android.graphics.Color.green(px)
+                                val b = android.graphics.Color.blue(px)
+                                android.graphics.Color.RGBToHSV(r, g, b, hsv)
+                                val sat = hsv[1]
+                                val value = hsv[2]
+                                if (value < 0.12f || value > 0.96f) continue
+                                val weight = 0.25 + (sat * sat * 2.5)
+                                rSum += r * weight
+                                gSum += g * weight
+                                bSum += b * weight
+                                weightSum += weight
+                            }
+                        }
+                        if (weightSum <= 0.0) return Color(0xFF1E3A5F)
+                        val avgR = (rSum / weightSum).toInt().coerceIn(0, 255)
+                        val avgG = (gSum / weightSum).toInt().coerceIn(0, 255)
+                        val avgB = (bSum / weightSum).toInt().coerceIn(0, 255)
+                        android.graphics.Color.RGBToHSV(avgR, avgG, avgB, hsv)
+                        // Boost saturation slightly & clamp brightness for a cinematic, never-muddy glow
+                        hsv[1] = (hsv[1] * 1.28f).coerceIn(0.28f, 0.85f)
+                        hsv[2] = hsv[2].coerceIn(0.38f, 0.78f)
+                        return Color(android.graphics.Color.HSVToColor(hsv))
+                    }
+
+                    val primary = sampleRegion(0, xMid)
+                    val secondary = sampleRegion(xMid, w)
+                    val pair = primary to secondary
+                    AmbientColorCache.colors[cacheKey] = pair
+                    pair
+                } finally {
+                    bmp.recycle()
+                }
+            }
+        }.getOrDefault(Color(0xFF1E3A5F) to Color(0xFF0F292E))
+    }
+}
+
+@Composable
+fun VidTubeAmbientModeGlow(
+    videoId: String,
+    thumbnailUrl: String,
+    topOffsetY: androidx.compose.ui.unit.Dp,
+    playerHeight: androidx.compose.ui.unit.Dp,
+    visibleAlpha: Float,
+    isDarkTheme: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    if (visibleAlpha <= 0.01f) return
+
+    var targetColors by remember {
+        mutableStateOf(
+            AmbientColorCache.colors[videoId.ifBlank { thumbnailUrl }]
+                ?: (Color(0xFF1E3A5F) to Color(0xFF0F292E))
+        )
+    }
+
+    LaunchedEffect(videoId, thumbnailUrl) {
+        targetColors = extractAmbientColorsFromThumbnail(
+            videoId = videoId,
+            thumbnailUrl = thumbnailUrl
+        )
+    }
+
+    val primaryGlow by animateColorAsState(
+        targetValue = targetColors.first,
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        label = "ambient_glow_primary"
+    )
+    val secondaryGlow by animateColorAsState(
+        targetValue = targetColors.second,
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        label = "ambient_glow_secondary"
+    )
+
+    val peakAlpha = if (isDarkTheme) 0.42f else 0.16f
+    val midAlpha = if (isDarkTheme) 0.18f else 0.06f
+
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .offset(y = (topOffsetY - 28.dp).coerceAtLeast(0.dp))
+            .height(playerHeight + 175.dp)
+            .graphicsLayer { alpha = visibleAlpha.coerceIn(0f, 1f) }
+    ) {
+        val w = size.width
+        val h = size.height
+        val playerBottomY = playerHeight.toPx().coerceAtMost(h * 0.72f)
+
+        // Left-center primary ambient aura bleeding behind the player & into the title area
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.0f to primaryGlow.copy(alpha = peakAlpha),
+                    0.48f to primaryGlow.copy(alpha = midAlpha),
+                    1.0f to Color.Transparent
+                ),
+                center = Offset(w * 0.32f, playerBottomY * 0.82f),
+                radius = maxOf(w * 0.78f, h * 0.72f)
+            )
+        )
+
+        // Right-center secondary ambient aura for rich dual-tone depth
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.0f to secondaryGlow.copy(alpha = peakAlpha * 0.90f),
+                    0.48f to secondaryGlow.copy(alpha = midAlpha * 0.85f),
+                    1.0f to Color.Transparent
+                ),
+                center = Offset(w * 0.70f, playerBottomY * 0.88f),
+                radius = maxOf(w * 0.72f, h * 0.68f)
+            )
+        )
+    }
+}
+
 
 private fun formatDurationMs(ms: Long): String {
     val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
