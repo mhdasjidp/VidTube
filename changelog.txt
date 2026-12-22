@@ -1,1 +1,1 @@
-- Fixed a bug where adding a second Google account overwrote the first saved account instead of creating a separate entry in the Accounts list
+- Fixed double-tap seek indicator flashing "0s" and jumping to the right side while fading out after rewinding or forwarding
