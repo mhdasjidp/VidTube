@@ -246,6 +246,7 @@ import com.example.ui.components.GuestWatchLaterNoticeView
 import com.example.ui.components.MyPlaylistsSectionView
 import com.example.ui.components.NativeYouTubePlayerEngine
 import com.example.ui.components.SaveToPlaylistOverlay
+import com.example.ui.components.VidTubeAmbientModeGlow
 import com.example.ui.components.VidTubeAllSubscribedChannelsOverlay
 import com.example.ui.components.VidTubeChannelPageScreen
 import com.example.ui.components.VidTubeCommentsPreviewCard
@@ -5919,6 +5920,19 @@ private fun NativeVideoWatchOverlay(
                 (context as? MainActivity)?.updatePipSourceRect(AndroidRect(lastReportedPipSourceRect))
             }
         }
+        if (playerState.ambientModeEnabled && !isInPipMode && !playerState.isFullscreen && expandFraction > 0.15f) {
+            val ambientAlpha = ((expandFraction - 0.15f) / 0.85f).coerceIn(0f, 1f)
+            VidTubeAmbientModeGlow(
+                videoId = item.videoId,
+                thumbnailUrl = item.thumbnailUrl,
+                topOffsetY = expandedPlayerTopY,
+                playerHeight = expandedPlayerHeight,
+                visibleAlpha = ambientAlpha,
+                             isDarkTheme = colorScheme.background.red < 0.5f,
+                modifier = Modifier.width(expandedPlayerWidth)
+            )
+        }
+
 
         Box(
             contentAlignment = Alignment.Center,
