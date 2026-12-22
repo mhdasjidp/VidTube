@@ -170,6 +170,7 @@ object YouTubeAuthManager {
             )
             previousAccountIdBeforeAdd = _state.value.activeAccountId
             clearYouTubeAuthCookiesInternal()
+            clearCachedProfileOnly()
         } else {
             previousAccountIdBeforeAdd = null
         }
@@ -221,7 +222,15 @@ object YouTubeAuthManager {
             activeAccountId = newAccountId
         )
         persistCurrentSessionAsSavedAccount(
-            profileOverride = if (wasAddingAnother) null else (_state.value.profile ?: loadCachedProfile()),
+            profileOverride = if (wasAddingAnother) {
+                YouTubeAccountProfile(
+                    displayName = "YouTube Account",
+                    handle = "Signed in",
+                    avatarUrl = ""
+                )
+            } else {
+                _state.value.profile ?: loadCachedProfile()
+            },
             preferredId = newAccountId
         )
         refreshAuthState(fetchProfileIfSignedIn = true)
