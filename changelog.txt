@@ -1,1 +1,2 @@
-- Fixed double-tap seek indicator flashing "0s" and jumping to the right side while fading out after rewinding or forwarding
+- Upgraded Ambient Mode to dynamically sample live colors from the playing video in real time with smooth crossfading
+- Contained the Ambient Mode glow strictly inside the video details card so it no longer bleeds over Comments or Up Next
