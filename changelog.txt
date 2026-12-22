@@ -1,2 +1,2 @@
-- Bypassed the 8-minute feed cache for  search queries and enabled pull-to-refresh pagination on search results
-- Attached signed-in YouTube session headers to the Android InnerTube search fallback for personalized, non-static results
+- Added YouTube-style Ambient Mode with a GPU-light dual-tone glow extracted from each video's thumbnail behind the portrait player
+- Added an Ambient Mode (ON/OFF) toggle in the player Settings bottom sheet
