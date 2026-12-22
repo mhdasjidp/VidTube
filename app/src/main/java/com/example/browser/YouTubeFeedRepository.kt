@@ -255,6 +255,8 @@ object YouTubeFeedRepository {
         "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false"
     private const val CREATE_COMMENT_REPLY_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/comment/create_comment_reply?prettyPrint=false"
+      private const val FEEDBACK_ENDPOINT =
+        "https://www.youtube.com/youtubei/v1/feedback?prettyPrint=false"
     private const val PERFORM_COMMENT_ACTION_ENDPOINT =
         "https://www.youtube.com/youtubei/v1/comment/perform_comment_action?prettyPrint=false"
 
@@ -457,6 +459,99 @@ object YouTubeFeedRepository {
         if (cname.isNotEmpty() && "name:$cname" in blockedChannelKeys) return true
         return false
     }
+    /**
+     * Clears the signed-in user's YouTube watch history via InnerTube `youtubei/v1/feedback`
+     * by extracting the account's live `CLEAR_WATCH_HISTORY` feedback token from `FEhistory`.
+     */
+    suspend fun clearAllWatchHistory(): Result<Unit> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            if (!YouTubeAuthManager.isSignedIn()) {
+                throw IllegalStateException("Please sign in to clear YouTube watch history.")
+            }
+            val browsePayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("browseId", VideoFeedCategory.HISTORY.browseId ?: "FEhistory")
+            }
+            val root = postInnerTubeJson(BROWSE_ENDPOINT, browsePayload)
+                ?: throw IllegalStateException("Could not reach YouTube history.")
+
+            val feedbackToken = extractClearAllHistoryFeedbackToken(root)
+                ?: throw IllegalStateException("Clear history option is unavailable or history is already empty.")
+
+            val feedbackPayload = JSONObject().apply {
+                put("context", buildWebContextJson())
+                put("feedbackTokens", JSONArray().put(feedbackToken))
+                put("isFeedbackTokenUnencrypted", false)
+                put("shouldMerge", false)
+            }
+            postAuthenticatedInnerTubeWrite(FEEDBACK_ENDPOINT, feedbackPayload).getOrThrow()
+            feedCache.remove("auth:cat:${VideoFeedCategory.HISTORY.name}")
+            feedCache.remove("signed|${VideoFeedCategory.HISTORY.name}|")
+            Unit
+        }
+    }
+
+    private fun extractClearAllHistoryFeedbackToken(root: JSONObject): String? {
+        var foundToken: String? = null
+
+        fun findFeedbackTokenInNode(node: Any?, depth: Int = 0): String? {
+            if (node == null || depth > 14) return null
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("feedbackEndpoint")
+                        ?.optString("feedbackToken")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { return it }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        findFeedbackTokenInNode(node.opt(keys.next()), depth + 1)?.let { return it }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        findFeedbackTokenInNode(node.opt(i), depth + 1)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 24 || foundToken != null) return
+            when (node) {
+                is JSONObject -> {
+                    node.optJSONObject("buttonRenderer")?.let { btn ->
+                        val label = extractText(btn.optJSONObject("text")).lowercase(Locale.US)
+                        val iconType = btn.optJSONObject("icon")?.optString("iconType").orEmpty()
+                        if ((label.contains("clear") && label.contains("history")) ||
+                            iconType.contains("DELETE", ignoreCase = true) ||
+                            iconType.contains("TRASH", ignoreCase = true)
+                        ) {
+                            findFeedbackTokenInNode(btn)?.let { token ->
+                                foundToken = token
+                                return
+                            }
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext() && foundToken == null) {
+                        walk(node.opt(keys.next()), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (foundToken != null) break
+                        walk(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
+        return foundToken
+    }
+
 
 
     fun clearCache() {
