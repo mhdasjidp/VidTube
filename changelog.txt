@@ -1,2 +1,2 @@
-- Added YouTube-style Ambient Mode with a GPU-light dual-tone glow extracted from each video's thumbnail behind the portrait player
-- Added an Ambient Mode (ON/OFF) toggle in the player Settings bottom sheet
+- Added a "Clear all" button with a confirmation dialog in the History section to clear YouTube watch history directly from VidTube
+- Updated the History tab to a compact horizontal layout with a small 16:9 thumbnail on the left and video details on the right
