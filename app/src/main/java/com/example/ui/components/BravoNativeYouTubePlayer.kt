@@ -9674,6 +9674,8 @@ fun BravoNativeYouTubePlayer(
                 var isHold2xActive by remember { mutableStateOf(false) }
         var doubleTapSeekSide by remember { mutableIntStateOf(0) } // 0 = NONE, -1 = REWIND, 1 = FORWARD
         var doubleTapSeekSeconds by remember { mutableIntStateOf(0) }
+                var doubleTapDisplaySide by remember { mutableIntStateOf(1) }
+        var doubleTapDisplaySeconds by remember { mutableIntStateOf(10) }
         var doubleTapSeekTick by remember { mutableLongStateOf(0L) }
         var doubleTapBurstTargetMs by remember { mutableLongStateOf(-1L) }
         var lastTapUptimeMs by remember { mutableLongStateOf(0L) }
@@ -9937,12 +9939,15 @@ fun BravoNativeYouTubePlayer(
                                             .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
                                         doubleTapBurstTargetMs = targetMs
                                         NativeYouTubePlayerEngine.seekToMs(targetMs)
-                                        doubleTapSeekSeconds = if (doubleTapSeekSide == tapSide) {
+                                                                                val nextSeekSeconds = if (doubleTapSeekSide == tapSide) {
                                             doubleTapSeekSeconds + 10
                                         } else {
                                             10
                                         }
+                                        doubleTapSeekSeconds = nextSeekSeconds
                                         doubleTapSeekSide = tapSide
+                                        doubleTapDisplaySeconds = nextSeekSeconds
+                                        doubleTapDisplaySide = tapSide
                                         doubleTapSeekTick = nowMs
                                         lastInteractionTick = System.currentTimeMillis()
                                         hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -11424,17 +11429,17 @@ fun BravoNativeYouTubePlayer(
             playerPanelChipUnselected = playerPanelChipUnselected,
             onSwitchToWebPlayer = onSwitchToWebPlayer
         )
-        // Left / Right Double-Tap ±10s Seek Feedback Pill
+            // Left / Right Double-Tap ±10s Seek Feedback Pill
         AnimatedVisibility(
             visible = doubleTapSeekSide != 0 && !isCompactMiniMode && !isFullyMinimized && !isInPipMode,
             enter = fadeIn(tween(90)) + scaleIn(tween(90), initialScale = 0.9f),
             exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.94f),
             modifier = Modifier
-                .align(if (doubleTapSeekSide < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                .align(if (doubleTapDisplaySide < 0) Alignment.CenterStart else Alignment.CenterEnd)
                 .padding(horizontal = 28.dp)
                 .zIndex(28f)
         ) {
-            val isForward = doubleTapSeekSide > 0
+            val isForward = doubleTapDisplaySide > 0
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = playerPillFill,
@@ -11443,8 +11448,8 @@ fun BravoNativeYouTubePlayer(
                 modifier = Modifier.testTag("native_yt_double_tap_seek_pill")
             ) {
                 Text(
-                    text = if (isForward) "+${doubleTapSeekSeconds}s »" else "« -${doubleTapSeekSeconds}s",
-                    style = MaterialTheme.typography.labelMedium.copy(
+                    text = if (isForward) "+${doubleTapDisplaySeconds}s »" else "« -${doubleTapDisplaySeconds}s",
+                style = MaterialTheme.typography.labelMedium.copy(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.5.sp
