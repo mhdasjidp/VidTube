@@ -85,6 +85,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.PushPin
@@ -155,6 +156,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.example.browser.CommentSortOrder
 import com.example.browser.SubscribedChannel
+import com.example.browser.SavedYouTubeAccount
 import com.example.browser.VideoFeedCategory
 import com.example.browser.VideoLikeStatus
 import com.example.browser.WatchProgressStore
@@ -343,8 +345,11 @@ fun VidTubeOptionalAccountCardOverlay(
     onDismiss: () -> Unit,
     onStartSignIn: () -> Unit,
     onSelectPersonalCategory: (VideoFeedCategory) -> Unit,
-    onSignOut: () -> Unit,
-    onShowStatusNotice: (String) -> Unit = {}
+       onSignOut: () -> Unit,
+    onShowStatusNotice: (String) -> Unit = {},
+    onAddAnotherAccount: () -> Unit = {},
+    onSwitchAccount: (String) -> Unit = {},
+    onRemoveSavedAccount: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -543,6 +548,18 @@ fun VidTubeOptionalAccountCardOverlay(
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
+                    if (authState.savedAccounts.isNotEmpty()) {
+                        VidTubeSavedAccountsSection(
+                            savedAccounts = authState.savedAccounts,
+                            activeAccountId = authState.activeAccountId,
+                            isSignedIn = false,
+                            onSwitchAccount = onSwitchAccount,
+                            onRemoveSavedAccount = onRemoveSavedAccount,
+                            onAddAnotherAccount = null
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
+
 
                     Button(
                         onClick = onStartSignIn,
@@ -672,6 +689,17 @@ fun VidTubeOptionalAccountCardOverlay(
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
+                    VidTubeSavedAccountsSection(
+                        savedAccounts = authState.savedAccounts,
+                        activeAccountId = authState.activeAccountId,
+                        isSignedIn = true,
+                        onSwitchAccount = onSwitchAccount,
+                        onRemoveSavedAccount = onRemoveSavedAccount,
+                        onAddAnotherAccount = onAddAnotherAccount
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
 
                     Text(
                         text = "YOUR YOUTUBE LIBRARY",
@@ -1546,6 +1574,191 @@ fun VidTubeOptionalAccountCardOverlay(
  * - Automatically detects YouTube session cookies (`SAPISID` + `SID`) upon redirect to `m.youtube.com` / `www.youtube.com`,
  *   flushes `CookieManager`, destroys the temporary sign-in WebView cleanly, and refreshes the personalized Home feed.
  */
+ @Composable
+private fun VidTubeSavedAccountsSection(
+    savedAccounts: List<SavedYouTubeAccount>,
+    activeAccountId: String?,
+    isSignedIn: Boolean,
+    onSwitchAccount: (String) -> Unit,
+    onRemoveSavedAccount: (String) -> Unit,
+    onAddAnotherAccount: (() -> Unit)?
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = if (isSignedIn) "ACCOUNTS" else "SAVED ACCOUNTS",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            ),
+            color = colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            savedAccounts.forEach { account ->
+                val isActive = isSignedIn && account.id == activeAccountId
+                val initial = account.profile.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isActive) {
+                        colorScheme.primary.copy(alpha = 0.12f)
+                    } else {
+                        colorScheme.surfaceContainerHigh
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isActive) colorScheme.primary.copy(alpha = 0.65f) else colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            if (!isActive) {
+                                onSwitchAccount(account.id)
+                            }
+                        }
+                        .testTag("vidtube_saved_account_row_${account.id}")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 11.dp, vertical = 9.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colorScheme.surfaceVariant)
+                                .border(
+                                    1.dp,
+                                    if (isActive) colorScheme.primary else colorScheme.outlineVariant,
+                                    CircleShape
+                                )
+                        ) {
+                            Text(
+                                text = initial,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = colorScheme.primary
+                            )
+                            if (account.profile.avatarUrl.isNotBlank()) {
+                                val avatarReq = remember(account.profile.avatarUrl) {
+                                    ImageRequest.Builder(context)
+                                        .data(account.profile.avatarUrl)
+                                        .size(96, 96)
+                                        .precision(Precision.INEXACT)
+                                        .crossfade(false)
+                                        .build()
+                                }
+                                AsyncImage(
+                                    model = avatarReq,
+                                    contentDescription = account.profile.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = account.profile.displayName,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                ),
+                                color = colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (account.profile.handle.isNotBlank()) {
+                                Text(
+                                    text = account.profile.handle,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (isActive) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Active account",
+                                tint = ShieldEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            IconButton(
+                                onClick = { onRemoveSavedAccount(account.id) },
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("vidtube_remove_saved_account_${account.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Remove saved account",
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (onAddAnotherAccount != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onAddAnotherAccount)
+                        .testTag("vidtube_add_another_account_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PersonAdd,
+                            contentDescription = null,
+                            tint = colorScheme.primary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Add another Google account",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
+                            color = colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun VidTubeOptionalGoogleSignInOverlay(
@@ -3828,4 +4041,3 @@ fun VidTubeAllSubscribedChannelsOverlay(
         }
     }
 }
-
