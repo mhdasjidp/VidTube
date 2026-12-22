@@ -111,6 +111,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
@@ -363,6 +364,8 @@ fun VideosHubScreen(
     var selectedLocalPlaylistId by remember { mutableStateOf<String?>(null) }
     var saveToPlaylistTarget by remember { mutableStateOf<Pair<VideoFeedItem, Boolean>?>(null) }
     var activeVideoCardOptions by remember { mutableStateOf<VideoCardOptionsRequest?>(null) }
+        var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var isClearingHistory by remember { mutableStateOf(false) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
@@ -2333,11 +2336,53 @@ fun VideosHubScreen(
                                                     .clipToBounds()
                                                     .testTag("videos_hub_tablet_grid")
                                             ) {
-                                                itemsIndexed(
+                                                                                                itemsIndexed(
                                                     items = feedItems,
                                                     key = { _, item -> "grid_video_${item.videoId}" },
-                                                    contentType = { _, _ -> "video_card" }
+                                                    contentType = { _, _ ->
+                                                        if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
+                                                            "history_row_card"
+                                                        } else {
+                                                            "video_card"
+                                                        }
+                                                    }
                                                 ) { _, item ->
+                                                    if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
+                                                        HistoryVideoRowCard(
+                                                            item = item,
+                                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                            onPlayNext = if (activeWatchItem != null) {
+                                                                { enqueuePlayNext(item) }
+                                                            } else {
+                                                                null
+                                                            },
+                                                            onSaveToPlaylist = {
+                                                                saveToPlaylistTarget = item to false
+                                                            },
+                                                            onCopyLink = {
+                                                                copyYouTubeLink(context, item.videoId)
+                                                                onShowStatusNotice("Copied YouTube link to clipboard")
+                                                            },
+                                                            onShareVideo = {
+                                                                shareYouTubeVideo(context, item)
+                                                            },
+                                                            onChannelClick = {
+                                                                openChannelPage(
+                                                                    ChannelTarget(
+                                                                        channelId = item.channelId,
+                                                                        channelName = item.channelName,
+                                                                        avatarUrl = item.channelAvatarUrl,
+                                                                        fallbackVideoId = item.videoId
+                                                                    )
+                                                                )
+                                                            },
+                                                            onNotInterested = { handleNotInterested(item) },
+                                                            onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                            hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                        )
+                                                    } else {
                                                     VidMateVideoCard(
                                                         item = item,
                                                         onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
@@ -2375,8 +2420,9 @@ fun VideosHubScreen(
                                                         onDontRecommendChannel = { handleDontRecommendChannel(item) },
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
-                                                        hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                                                                                hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
+                                                    }
                                                 }
 
                                                 if (isLoadingMore) {
@@ -2463,11 +2509,53 @@ fun VideosHubScreen(
                                                     .clipToBounds()
                                                     .testTag("videos_hub_phone_list")
                                             ) {
-                                                itemsIndexed(
+                                                                                                itemsIndexed(
                                                     items = feedItems,
                                                     key = { _, item -> "phone_video_${item.videoId}" },
-                                                    contentType = { _, _ -> "video_card" }
+                                                    contentType = { _, _ ->
+                                                        if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
+                                                            "history_row_card"
+                                                        } else {
+                                                            "video_card"
+                                                        }
+                                                    }
                                                 ) { _, item ->
+                                                    if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
+                                                        HistoryVideoRowCard(
+                                                            item = item,
+                                                            onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                            onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                            onPlayNext = if (activeWatchItem != null) {
+                                                                { enqueuePlayNext(item) }
+                                                            } else {
+                                                                null
+                                                            },
+                                                            onSaveToPlaylist = {
+                                                                saveToPlaylistTarget = item to false
+                                                            },
+                                                            onCopyLink = {
+                                                                copyYouTubeLink(context, item.videoId)
+                                                                onShowStatusNotice("Copied YouTube link to clipboard")
+                                                            },
+                                                            onShareVideo = {
+                                                                shareYouTubeVideo(context, item)
+                                                            },
+                                                            onChannelClick = {
+                                                                openChannelPage(
+                                                                    ChannelTarget(
+                                                                        channelId = item.channelId,
+                                                                        channelName = item.channelName,
+                                                                        avatarUrl = item.channelAvatarUrl,
+                                                                        fallbackVideoId = item.videoId
+                                                                    )
+                                                                )
+                                                            },
+                                                            onNotInterested = { handleNotInterested(item) },
+                                                            onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                            watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                            hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                        )
+                                                    } else {
                                                     VidMateVideoCard(
                                                         item = item,
                                                         onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
@@ -2504,8 +2592,9 @@ fun VideosHubScreen(
                                                         onDontRecommendChannel = { handleDontRecommendChannel(item) },
                                                         avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                                        watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
-                                                        hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                                                                               hdThumbnailsEnabled = hdThumbnailsEnabled
                                                     )
+                                                    }
                                                 }
 
                                                 if (isLoadingMore) {
@@ -2767,6 +2856,69 @@ fun VideosHubScreen(
                             }
                         }
                     }
+                    // 2b-bis. History section header with "Clear all" button
+                    if (authState.isSignedIn &&
+                        selectedCategory == VideoFeedCategory.HISTORY &&
+                        activeSearchQuery.isEmpty()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("history_section_header_row")
+                        ) {
+                            Text(
+                                text = "Watch History",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !isClearingHistory && feedItems.isNotEmpty()) {
+                                        showClearHistoryConfirm = true
+                                    }
+                                    .testTag("history_clear_all_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                ) {
+                                    if (isClearingHistory) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.8.dp,
+                                            color = VidTubeBrandRed,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Clear all watch history",
+                                            tint = if (feedItems.isNotEmpty()) VidTubeBrandRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isClearingHistory) "Clearing..." else "Clear all",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = if (feedItems.isNotEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
 
                     // 2c. Clean 2-pill segmented header at the top of the Watch Later tab (`Watch Later` | `My Playlists`)
                     if (selectedCategory == VideoFeedCategory.WATCH_LATER && activeSearchQuery.isEmpty()) {
@@ -3154,6 +3306,102 @@ fun VideosHubScreen(
                 )
             }
         }
+        // 4a-ter. In-Tree Clear All Watch History Confirmation Overlay
+        AnimatedVisibility(
+            visible = !isPipFullBleed && showClearHistoryConfirm,
+            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.94f),
+            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.95f),
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(58f)
+        ) {
+            val backdropInteraction = remember { MutableInteractionSource() }
+            val cardInteraction = remember { MutableInteractionSource() }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .clickable(
+                        interactionSource = backdropInteraction,
+                        indication = null,
+                        onClick = { if (!isClearingHistory) showClearHistoryConfirm = false }
+                    )
+                    .padding(24.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = VidTubeFrostedOverlay,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                    shadowElevation = 18.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 360.dp)
+                        .clickable(
+                            interactionSource = cardInteraction,
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Text(
+                            text = "Clear all watch history?",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "This will remove all videos from your YouTube watch history across your signed-in account.",
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            color = Color.White.copy(alpha = 0.75f)
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { showClearHistoryConfirm = false },
+                                enabled = !isClearingHistory,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Cancel", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = {
+                                    isClearingHistory = true
+                                    coroutineScope.launch {
+                                        val res = YouTubeFeedRepository.clearAllWatchHistory()
+                                        isClearingHistory = false
+                                        showClearHistoryConfirm = false
+                                        res.onSuccess {
+                                            feedItems = emptyList()
+                                            continuationToken = null
+                                            feedError = "Your watch history is empty."
+                                            onShowStatusNotice("Watch history cleared")
+                                        }.onFailure { err ->
+                                            onShowStatusNotice(err.message ?: "Failed to clear watch history")
+                                        }
+                                    }
+                                },
+                                enabled = !isClearingHistory,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = VidTubeBrandRed,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Clear all", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
 
         // 4b. In-Tree "All Subscribed Channels" Modal Overlay
         AnimatedVisibility(
@@ -4310,6 +4558,189 @@ fun VidMateVideoCard(
         }
     }
 }
+@Composable
+private fun HistoryVideoRowCard(
+    item: VideoFeedItem,
+    onPlayVideo: () -> Unit,
+    onPlayAudioBackground: () -> Unit,
+    onCopyLink: () -> Unit,
+    onShareVideo: () -> Unit,
+    modifier: Modifier = Modifier,
+    onPlayNext: (() -> Unit)? = null,
+    onSaveToPlaylist: (() -> Unit)? = null,
+    onChannelClick: (() -> Unit)? = null,
+    onNotInterested: (() -> Unit)? = null,
+    onDontRecommendChannel: (() -> Unit)? = null,
+    watchedProgress: Float = 0f,
+    hdThumbnailsEnabled: Boolean = false
+) {
+    val context = LocalContext.current
+    val colorScheme = MaterialTheme.colorScheme
+    val openVideoCardOptions = LocalOpenVideoCardOptions.current
+    val resolvedThumbnailUrl = remember(item.videoId, item.thumbnailUrl, hdThumbnailsEnabled) {
+        resolveThumbnailUrl(
+            videoId = item.videoId,
+            rawUrl = item.thumbnailUrl,
+            hdEnabled = hdThumbnailsEnabled
+        )
+    }
+    val thumbnailRequest = remember(resolvedThumbnailUrl) {
+        ImageRequest.Builder(context)
+            .data(resolvedThumbnailUrl)
+            .size(320, 180)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
+    val isLiveCard = item.isLive || item.duration.equals("LIVE", ignoreCase = true)
+    val cleanDuration = item.duration.trim().takeIf {
+        it.isNotBlank() &&
+            !it.equals("VIDEO", ignoreCase = true) &&
+            !it.equals("LIVE", ignoreCase = true) &&
+            !it.equals("SHORTS", ignoreCase = true)
+    }.orEmpty()
+    val badgeLabel = if (isLiveCard) "LIVE" else cleanDuration
+
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onPlayVideo)
+            .padding(vertical = 2.dp)
+            .testTag("history_video_row_${item.videoId}")
+    ) {
+        // Left: Compact 16:9 Thumbnail
+        Box(
+            modifier = Modifier
+                .size(width = 148.dp, height = 84.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colorScheme.surfaceVariant)
+                .border(
+                    width = 1.dp,
+                    color = colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(10.dp)
+                )
+        ) {
+            AsyncImage(
+                model = thumbnailRequest,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (badgeLabel.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = if (isLiveCard) VidTubeBrandRed else Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 5.dp, bottom = if (!isLiveCard && watchedProgress > 0f) 6.dp else 5.dp)
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                    )
+                }
+            }
+            if (!isLiveCard && watchedProgress > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Color(0x66000000))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(watchedProgress.coerceIn(0f, 1f))
+                            .fillMaxHeight()
+                            .background(VidTubeBrandRed)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.width(11.dp))
+
+        // Right: Video Title, Channel & Views
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(top = 1.dp)
+        ) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.8.sp,
+                    lineHeight = 18.sp
+                ),
+                color = colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = item.channelName,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val metaLine = listOf(item.viewCountText, item.publishedTimeText)
+                .filter { it.isNotBlank() }
+                .joinToString(" • ")
+            if (metaLine.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                    color = colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Compact More (⋮) Menu Button
+        IconButton(
+            onClick = {
+                openVideoCardOptions?.invoke(
+                    VideoCardOptionsRequest(
+                        item = item,
+                        onPlayVideo = onPlayVideo,
+                        onPlayAudioBackground = onPlayAudioBackground,
+                        onPlayNext = onPlayNext,
+                        onSaveToPlaylist = onSaveToPlaylist,
+                        onChannelClick = onChannelClick,
+                        onNotInterested = onNotInterested,
+                        onDontRecommendChannel = onDontRecommendChannel,
+                        onCopyLink = onCopyLink,
+                        onShareVideo = onShareVideo
+                    )
+                )
+            },
+            modifier = Modifier
+                .size(32.dp)
+                .testTag("history_more_menu_${item.videoId}")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "More video options",
+                tint = colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
 
 private data class VideoCardOptionsRequest(
     val item: VideoFeedItem,
