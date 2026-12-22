@@ -380,6 +380,7 @@ object NativeYouTubePlayerEngine {
         liveSeekToEdgeGraceUntilMs = 0L
         liveDvrSeekPendingUntilMs = 0L
         lastAuthoritativeLiveDvrAtMs = 0L
+        _ambientColors.value = null
     }
 
     /**
@@ -577,7 +578,8 @@ object NativeYouTubePlayerEngine {
      */
     private val _isMidPlaybackBuffering = MutableStateFlow(false)
        val isMidPlaybackBuffering: StateFlow<Boolean> = _isMidPlaybackBuffering.asStateFlow()
-
+    private val _ambientColors = MutableStateFlow<Pair<Color, Color>?>(null)
+    val ambientColors: StateFlow<Pair<Color, Color>?> = _ambientColors.asStateFlow()
     val activeInTreeMenuState = mutableStateOf(InTreePlayerMenu.NONE)
 
     private val bufferingDebounceRunnable = Runnable {
@@ -3130,6 +3132,57 @@ object NativeYouTubePlayerEngine {
             document.addEventListener('timeupdate', onVideoFrameCandidate, true);
             document.addEventListener('loadedmetadata', onVideoLoadedMetadata, true);
             document.addEventListener('resize', onVideoResize, true);
+            // Lightweight live video color sampler for dynamic YouTube-style Ambient Mode
+            var ambientCanvas = null;
+            var ambientCtx = null;
+            var ambientBlocked = false;
+            setInterval(function() {
+                if (ambientBlocked || document.hidden) return;
+                var v = getActiveVideo();
+                if (!v || v.paused || v.ended || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+                try {
+                    if (!ambientCanvas) {
+                        ambientCanvas = document.createElement('canvas');
+                        ambientCanvas.width = 12;
+                        ambientCanvas.height = 8;
+                        ambientCtx = ambientCanvas.getContext('2d', { willReadFrequently: true });
+                    }
+                    if (!ambientCtx) return;
+                    ambientCtx.drawImage(v, 0, 0, 12, 8);
+                    var data = ambientCtx.getImageData(0, 0, 12, 8).data;
+                    function avgHalf(xStart, xEnd) {
+                        var rS = 0, gS = 0, bS = 0, wS = 0;
+                        for (var y = 1; y < 7; y++) {
+                            for (var x = xStart; x < xEnd; x++) {
+                                var i = (y * 12 + x) * 4;
+                                var r = data[i], g = data[i + 1], b = data[i + 2];
+                                var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+                                if (mx < 28 || mn > 245) continue;
+                                var sat = mx > 0 ? (mx - mn) / mx : 0;
+                                var w = 0.25 + sat * sat * 2.5;
+                                rS += r * w; gS += g * w; bS += b * w; wS += w;
+                            }
+                        }
+                        if (wS <= 0) return null;
+                        var ar = Math.min(255, Math.max(0, Math.round(rS / wS)));
+                        var ag = Math.min(255, Math.max(0, Math.round(gS / wS)));
+                        var ab = Math.min(255, Math.max(0, Math.round(bS / wS)));
+                        return (0xFF000000 | (ar << 16) | (ag << 8) | ab) | 0;
+                    }
+                    var c1 = avgHalf(0, 6);
+                    var c2 = avgHalf(6, 12);
+                    if (c1 !== null && c2 !== null &&
+                        window.BravoPlayerBridge &&
+                        typeof window.BravoPlayerBridge.onAmbientColorsSampled === 'function'
+                    ) {
+                        window.BravoPlayerBridge.onAmbientColorsSampled(c1, c2);
+                    }
+                } catch (e) {
+                    if (e && e.name === 'SecurityError') {
+                        ambientBlocked = true;
+                    }
+                }
+            }, 1500);
 
             window.addEventListener('message', function(ev) {
                 if (!ev || !ev.data) return;
@@ -3665,6 +3718,14 @@ object NativeYouTubePlayerEngine {
         }
 
         @JavascriptInterface
+        fun onAmbientColorsSampled(primaryArgb: Int, secondaryArgb: Int) {
+            mainHandler.post {
+                if (_state.value.stream == null || !_state.value.ambientModeEnabled) return@post
+                _ambientColors.value = Color(primaryArgb) to Color(secondaryArgb)
+            }
+        }
+
+
         fun onVideoDimensionsChanged(videoWidth: Int, videoHeight: Int, reportedVideoId: String) {
             mainHandler.post {
                 updateVideoDimensionsOnMain(videoWidth, videoHeight, reportedVideoId)
@@ -13161,15 +13222,12 @@ private suspend fun extractAmbientColorsFromThumbnail(
 fun VidTubeAmbientModeGlow(
     videoId: String,
     thumbnailUrl: String,
-    topOffsetY: androidx.compose.ui.unit.Dp,
-    playerHeight: androidx.compose.ui.unit.Dp,
-    visibleAlpha: Float,
     isDarkTheme: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    if (visibleAlpha <= 0.01f) return
+    val liveColors by NativeYouTubePlayerEngine.ambientColors.collectAsStateWithLifecycle()
 
-    var targetColors by remember {
+    var thumbnailColors by remember(videoId, thumbnailUrl) {
         mutableStateOf(
             AmbientColorCache.colors[videoId.ifBlank { thumbnailUrl }]
                 ?: (Color(0xFF1E3A5F) to Color(0xFF0F292E))
@@ -13177,60 +13235,54 @@ fun VidTubeAmbientModeGlow(
     }
 
     LaunchedEffect(videoId, thumbnailUrl) {
-        targetColors = extractAmbientColorsFromThumbnail(
+        thumbnailColors = extractAmbientColorsFromThumbnail(
             videoId = videoId,
             thumbnailUrl = thumbnailUrl
         )
     }
 
+    val targetColors = liveColors ?: thumbnailColors
+
     val primaryGlow by animateColorAsState(
         targetValue = targetColors.first,
-        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
         label = "ambient_glow_primary"
     )
     val secondaryGlow by animateColorAsState(
         targetValue = targetColors.second,
-        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
         label = "ambient_glow_secondary"
     )
 
-    val peakAlpha = if (isDarkTheme) 0.42f else 0.16f
+    val peakAlpha = if (isDarkTheme) 0.44f else 0.16f
     val midAlpha = if (isDarkTheme) 0.18f else 0.06f
 
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .offset(y = (topOffsetY - 28.dp).coerceAtLeast(0.dp))
-            .height(playerHeight + 175.dp)
-            .graphicsLayer { alpha = visibleAlpha.coerceIn(0f, 1f) }
-    ) {
+    Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val playerBottomY = playerHeight.toPx().coerceAtMost(h * 0.72f)
+        val radius = maxOf(w * 0.72f, h * 0.95f).coerceAtLeast(1f)
 
-        // Left-center primary ambient aura bleeding behind the player & into the title area
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.0f to primaryGlow.copy(alpha = peakAlpha),
-                    0.48f to primaryGlow.copy(alpha = midAlpha),
+                    0.52f to primaryGlow.copy(alpha = midAlpha),
                     1.0f to Color.Transparent
                 ),
-                center = Offset(w * 0.32f, playerBottomY * 0.82f),
-                radius = maxOf(w * 0.78f, h * 0.72f)
+                center = Offset(w * 0.28f, h * 0.08f),
+                radius = radius
             )
         )
 
-        // Right-center secondary ambient aura for rich dual-tone depth
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.0f to secondaryGlow.copy(alpha = peakAlpha * 0.90f),
-                    0.48f to secondaryGlow.copy(alpha = midAlpha * 0.85f),
+                    0.52f to secondaryGlow.copy(alpha = midAlpha * 0.85f),
                     1.0f to Color.Transparent
                 ),
-                center = Offset(w * 0.70f, playerBottomY * 0.88f),
-                radius = maxOf(w * 0.72f, h * 0.68f)
+                center = Offset(w * 0.74f, h * 0.14f),
+                radius = radius * 0.92f
             )
         )
     }
