@@ -5470,15 +5470,27 @@ private fun NativeVideoWatchOverlay(
                 "Comments"
             }
 
-            Column(
+                       Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(colorScheme.surface)
                     .border(1.dp, colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-                    .padding(12.dp)
             ) {
-                Row(
+                if (playerState.ambientModeEnabled && !isInPipMode && !playerState.isFullscreen) {
+                    VidTubeAmbientModeGlow(
+                        videoId = item.videoId,
+                        thumbnailUrl = item.thumbnailUrl,
+                        isDarkTheme = colorScheme.background.red < 0.5f,
+                        modifier = Modifier.matchParentSize()
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                ) {
+     Row(
                     verticalAlignment = Alignment.Top,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -5849,7 +5861,7 @@ private fun NativeVideoWatchOverlay(
                 }
             }
         }
-
+        }
         // Layer 0 (Watch Backdrop + Watch Content Below / Beside Player):
         // Smoothly fades and translates on the GPU via graphicsLayer as playerExpandFraction moves between 1f and 0f.
         // Stays mounted while fullscreen height animates or live swipe-down is active so the feed never flashes behind the player.
@@ -6388,20 +6400,7 @@ private fun NativeVideoWatchOverlay(
                 (context as? MainActivity)?.updatePipSourceRect(AndroidRect(lastReportedPipSourceRect))
             }
         }
-        if (playerState.ambientModeEnabled && !isInPipMode && !playerState.isFullscreen && expandFraction > 0.15f) {
-            val ambientAlpha = ((expandFraction - 0.15f) / 0.85f).coerceIn(0f, 1f)
-            VidTubeAmbientModeGlow(
-                videoId = item.videoId,
-                thumbnailUrl = item.thumbnailUrl,
-                topOffsetY = expandedPlayerTopY,
-                playerHeight = expandedPlayerHeight,
-                visibleAlpha = ambientAlpha,
-                             isDarkTheme = colorScheme.background.red < 0.5f,
-                modifier = Modifier.width(expandedPlayerWidth)
-            )
-        }
-
-
+ 
         Box(
             contentAlignment = Alignment.Center,
             modifier = playerBoxModifier.then(pipBoundsObserverModifier)
