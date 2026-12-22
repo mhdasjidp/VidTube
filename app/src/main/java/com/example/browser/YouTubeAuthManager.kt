@@ -30,12 +30,26 @@ data class YouTubeAccountProfile(
 )
 
 @Immutable
+data class SavedYouTubeAccount(
+    val id: String,
+    val profile: YouTubeAccountProfile,
+    val youtubeCookies: String,
+    val mobileYoutubeCookies: String = "",
+    val musicYoutubeCookies: String = "",
+    val googleCookies: String = "",
+    val lastUsedMs: Long = System.currentTimeMillis()
+)
+
+@Immutable
 data class YouTubeAuthState(
     val isSignedIn: Boolean = false,
     val profile: YouTubeAccountProfile? = null,
     val isFetchingProfile: Boolean = false,
     val isAccountCardVisible: Boolean = false,
-    val isSignInWebViewVisible: Boolean = false
+    val isSignInWebViewVisible: Boolean = false,
+    val savedAccounts: List<SavedYouTubeAccount> = emptyList(),
+    val activeAccountId: String? = null,
+    val isAddingAnotherAccount: Boolean = false
 ) {
     val avatarUrl: String
         get() = profile?.avatarUrl.orEmpty()
@@ -74,6 +88,10 @@ object YouTubeAuthManager {
     private const val KEY_DISPLAY_NAME = "profile_display_name"
     private const val KEY_HANDLE = "profile_handle"
     private const val KEY_AVATAR_URL = "profile_avatar_url"
+    private const val KEY_SAVED_ACCOUNTS_JSON = "saved_accounts_json_v1"
+    private const val KEY_ACTIVE_ACCOUNT_ID = "active_account_id_v1"
+
+    private var previousAccountIdBeforeAdd: String? = null
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -107,6 +125,14 @@ object YouTubeAuthManager {
         if (prefs == null) {
             prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }
+        val saved = loadSavedAccounts()
+        val savedActiveId = prefs?.getString(KEY_ACTIVE_ACCOUNT_ID, null)?.takeIf { id ->
+            saved.any { it.id == id }
+        }
+        _state.value = _state.value.copy(
+            savedAccounts = saved,
+            activeAccountId = savedActiveId
+        )
         refreshAuthState(fetchProfileIfSignedIn = true)
     }
 
@@ -124,26 +150,153 @@ object YouTubeAuthManager {
     }
 
     fun startOptionalSignInFlow() {
+        previousAccountIdBeforeAdd = null
         _state.value = _state.value.copy(
             isAccountCardVisible = false,
-            isSignInWebViewVisible = true
+            isSignInWebViewVisible = true,
+            isAddingAnotherAccount = false
+        )
+    }
+
+    /**
+     * Saves the active account's current cookies, clears the active WebView cookie jar,
+     * and opens Google Sign-In so the user can add another Google account without losing the first one.
+     */
+    fun startAddAnotherAccountFlow() {
+        if (isSignedIn()) {
+            persistCurrentSessionAsSavedAccount(
+                profileOverride = _state.value.profile ?: loadCachedProfile(),
+                preferredId = _state.value.activeAccountId
+            )
+            previousAccountIdBeforeAdd = _state.value.activeAccountId
+            clearYouTubeAuthCookiesInternal()
+        } else {
+            previousAccountIdBeforeAdd = null
+        }
+        _state.value = _state.value.copy(
+            isAccountCardVisible = false,
+            isSignInWebViewVisible = true,
+            isAddingAnotherAccount = true
         )
     }
 
     fun cancelOptionalSignInFlow() {
-        _state.value = _state.value.copy(isSignInWebViewVisible = false)
+        val restoreId = if (_state.value.isAddingAnotherAccount) previousAccountIdBeforeAdd else null
+        previousAccountIdBeforeAdd = null
+        if (!restoreId.isNullOrBlank()) {
+            val prevAccount = _state.value.savedAccounts.firstOrNull { it.id == restoreId }
+            if (prevAccount != null) {
+                restoreSavedAccountCookiesInternal(prevAccount)
+                _state.value = _state.value.copy(
+                    isSignedIn = true,
+                    profile = prevAccount.profile,
+                    activeAccountId = prevAccount.id,
+                    isSignInWebViewVisible = false,
+                    isAddingAnotherAccount = false
+                )
+                return
+            }
+        }
+        _state.value = _state.value.copy(
+            isSignInWebViewVisible = false,
+            isAddingAnotherAccount = false
+        )
         refreshAuthState(fetchProfileIfSignedIn = false)
     }
 
     fun onSignInSuccessDetected(onComplete: () -> Unit = {}) {
         runCatching { CookieManager.getInstance().flush() }
+        val wasAddingAnother = _state.value.isAddingAnotherAccount
+        previousAccountIdBeforeAdd = null
+        val newAccountId = if (wasAddingAnother) {
+            "acct_${System.currentTimeMillis()}"
+        } else {
+            _state.value.activeAccountId ?: "acct_${System.currentTimeMillis()}"
+        }
         _state.value = _state.value.copy(
             isSignInWebViewVisible = false,
-            isAccountCardVisible = false
+            isAccountCardVisible = false,
+            isAddingAnotherAccount = false,
+            profile = if (wasAddingAnother) null else _state.value.profile,
+            activeAccountId = newAccountId
+        )
+        persistCurrentSessionAsSavedAccount(
+            profileOverride = if (wasAddingAnother) null else (_state.value.profile ?: loadCachedProfile()),
+            preferredId = newAccountId
         )
         refreshAuthState(fetchProfileIfSignedIn = true)
         YouTubeFeedRepository.clearCache()
+        YouTubeChannelRepository.clearCache()
         onComplete()
+    }
+
+    /**
+     * Instantly switches the active YouTube session to a previously saved Google account.
+     */
+    fun switchToAccount(
+        accountId: String,
+        onSwitched: (YouTubeAccountProfile) -> Unit = {}
+    ) {
+        val current = _state.value
+        val target = current.savedAccounts.firstOrNull { it.id == accountId } ?: return
+        if (current.isSignedIn && current.activeAccountId == accountId) {
+            closeAccountCard()
+            return
+        }
+        // Snapshot the outgoing account's latest cookies before swapping jars
+        if (isSignedIn() && !current.activeAccountId.isNullOrBlank()) {
+            persistCurrentSessionAsSavedAccount(
+                profileOverride = current.profile,
+                preferredId = current.activeAccountId
+            )
+        }
+        restoreSavedAccountCookiesInternal(target)
+        saveCachedProfile(target.profile)
+        val updatedList = _state.value.savedAccounts.map {
+            if (it.id == target.id) it.copy(lastUsedMs = System.currentTimeMillis()) else it
+        }
+        saveSavedAccounts(updatedList, activeId = target.id)
+        _state.value = _state.value.copy(
+            isSignedIn = true,
+            profile = target.profile,
+            activeAccountId = target.id,
+            savedAccounts = updatedList,
+            isAccountCardVisible = false,
+            isSignInWebViewVisible = false,
+            isAddingAnotherAccount = false
+        )
+        YouTubeFeedRepository.clearCache()
+        YouTubeChannelRepository.clearCache()
+        refreshAuthState(fetchProfileIfSignedIn = true)
+        onSwitched(target.profile)
+    }
+
+    fun removeSavedAccount(
+        accountId: String,
+        onActiveAccountRemoved: () -> Unit = {}
+    ) {
+        val wasActive = _state.value.activeAccountId == accountId
+        val remaining = _state.value.savedAccounts.filterNot { it.id == accountId }
+        if (wasActive) {
+            clearYouTubeAuthCookiesInternal()
+            clearCachedProfileOnly()
+            saveSavedAccounts(remaining, activeId = null)
+            _state.value = _state.value.copy(
+                isSignedIn = false,
+                profile = null,
+                activeAccountId = null,
+                savedAccounts = remaining,
+                isFetchingProfile = false,
+                isAccountCardVisible = false,
+                isSignInWebViewVisible = false
+            )
+            YouTubeFeedRepository.clearCache()
+            YouTubeChannelRepository.clearCache()
+            onActiveAccountRemoved()
+        } else {
+            saveSavedAccounts(remaining, activeId = _state.value.activeAccountId)
+            _state.value = _state.value.copy(savedAccounts = remaining)
+        }
     }
 
     /**
@@ -206,16 +359,26 @@ object YouTubeAuthManager {
     }
 
     fun signOut(onSignedOut: () -> Unit = {}) {
+        val activeId = _state.value.activeAccountId
+        val remaining = if (!activeId.isNullOrBlank()) {
+            _state.value.savedAccounts.filterNot { it.id == activeId }
+        } else {
+            _state.value.savedAccounts
+        }
         clearYouTubeAuthCookiesInternal()
-        prefs?.edit()?.clear()?.apply()
+        clearCachedProfileOnly()
+        saveSavedAccounts(remaining, activeId = null)
         _state.value = YouTubeAuthState(
             isSignedIn = false,
             profile = null,
             isFetchingProfile = false,
             isAccountCardVisible = false,
-            isSignInWebViewVisible = false
+            isSignInWebViewVisible = false,
+            savedAccounts = remaining,
+            activeAccountId = null
         )
         YouTubeFeedRepository.clearCache()
+        YouTubeChannelRepository.clearCache()
         onSignedOut()
     }
 
@@ -290,7 +453,7 @@ object YouTubeAuthManager {
                 avatarUrl = ""
             )
 
-        if (fetched != null) {
+            if (fetched != null) {
             saveCachedProfile(fetched)
         }
 
@@ -298,6 +461,10 @@ object YouTubeAuthManager {
             isSignedIn = true,
             profile = resolvedProfile,
             isFetchingProfile = false
+        )
+        persistCurrentSessionAsSavedAccount(
+            profileOverride = resolvedProfile,
+            preferredId = _state.value.activeAccountId
         )
     }
 
@@ -475,6 +642,173 @@ object YouTubeAuthManager {
             avatarUrl = avatar
         )
     }
+    private fun clearCachedProfileOnly() {
+        prefs?.edit()
+            ?.remove(KEY_DISPLAY_NAME)
+            ?.remove(KEY_HANDLE)
+            ?.remove(KEY_AVATAR_URL)
+            ?.apply()
+    }
+
+    private fun persistCurrentSessionAsSavedAccount(
+        profileOverride: YouTubeAccountProfile?,
+        preferredId: String?
+    ) {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val ytCookies = runCatching { cm.getCookie("https://www.youtube.com").orEmpty() }.getOrDefault("")
+        val mYtCookies = runCatching { cm.getCookie("https://m.youtube.com").orEmpty() }.getOrDefault("")
+        val musicCookies = runCatching { cm.getCookie("https://music.youtube.com").orEmpty() }.getOrDefault("")
+        val googleCookies = runCatching { cm.getCookie("https://accounts.google.com").orEmpty() }.getOrDefault("")
+        if (ytCookies.isBlank() && mYtCookies.isBlank()) return
+
+        val resolvedProfile = profileOverride
+            ?: _state.value.profile
+            ?: loadCachedProfile()
+            ?: YouTubeAccountProfile(
+                displayName = "YouTube Account",
+                handle = "Signed in",
+                avatarUrl = ""
+            )
+
+        val normalizedHandle = resolvedProfile.handle.trim().lowercase(Locale.US)
+        val hasRealHandle = normalizedHandle.isNotBlank() &&
+            normalizedHandle != "signed in" &&
+            normalizedHandle != "youtube member"
+
+        val existingList = _state.value.savedAccounts.ifEmpty { loadSavedAccounts() }.toMutableList()
+
+        val matchedIndex = existingList.indexOfFirst { acct ->
+            (hasRealHandle && acct.profile.handle.trim().lowercase(Locale.US) == normalizedHandle) ||
+                (!preferredId.isNullOrBlank() && acct.id == preferredId)
+        }
+
+        val finalId = if (matchedIndex >= 0) {
+            existingList[matchedIndex].id
+        } else {
+            preferredId?.takeIf { it.isNotBlank() } ?: "acct_${System.currentTimeMillis()}"
+        }
+
+        val updatedAccount = SavedYouTubeAccount(
+            id = finalId,
+            profile = resolvedProfile,
+            youtubeCookies = ytCookies,
+            mobileYoutubeCookies = mYtCookies,
+            musicYoutubeCookies = musicCookies,
+            googleCookies = googleCookies,
+            lastUsedMs = System.currentTimeMillis()
+        )
+
+        if (matchedIndex >= 0) {
+            existingList[matchedIndex] = updatedAccount
+        } else {
+            existingList.add(0, updatedAccount)
+        }
+
+        // Deduplicate by real handle if an earlier temp entry matched after profile fetch
+        val deduped = existingList
+            .filterNot { it.id != finalId && hasRealHandle && it.profile.handle.trim().lowercase(Locale.US) == normalizedHandle }
+            .sortedByDescending { it.lastUsedMs }
+
+        saveSavedAccounts(deduped, activeId = finalId)
+        _state.value = _state.value.copy(
+            savedAccounts = deduped,
+            activeAccountId = finalId
+        )
+    }
+
+    private fun restoreSavedAccountCookiesInternal(account: SavedYouTubeAccount) {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            clearYouTubeAuthCookiesInternal()
+            restoreCookieString(cm, "https://www.youtube.com", ".youtube.com", account.youtubeCookies)
+            restoreCookieString(cm, "https://m.youtube.com", ".youtube.com", account.mobileYoutubeCookies.ifBlank { account.youtubeCookies })
+            restoreCookieString(cm, "https://music.youtube.com", ".youtube.com", account.musicYoutubeCookies.ifBlank { account.youtubeCookies })
+            if (account.googleCookies.isNotBlank()) {
+                restoreCookieString(cm, "https://accounts.google.com", ".google.com", account.googleCookies)
+            }
+            cm.flush()
+        }
+    }
+
+    private fun restoreCookieString(
+        cm: CookieManager,
+        url: String,
+        domain: String,
+        rawCookies: String
+    ) {
+        if (rawCookies.isBlank()) return
+        rawCookies.split(';').forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) return@forEach
+            val name = pair.substring(0, idx).trim()
+            val value = pair.substring(idx + 1).trim()
+            if (name.isEmpty() || value.isEmpty()) return@forEach
+            val cookieLine = when {
+                name.startsWith("__Host-") -> "$name=$value; Path=/; Secure"
+                name.startsWith("__Secure-") -> "$name=$value; Path=/; Domain=$domain; Secure"
+                else -> "$name=$value; Path=/; Domain=$domain"
+            }
+            cm.setCookie(url, cookieLine)
+        }
+    }
+
+    private fun loadSavedAccounts(): List<SavedYouTubeAccount> {
+        val raw = prefs?.getString(KEY_SAVED_ACCOUNTS_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<SavedYouTubeAccount>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val yt = obj.optString("youtubeCookies")
+                if (id.isEmpty() || yt.isBlank()) continue
+                list.add(
+                    SavedYouTubeAccount(
+                        id = id,
+                        profile = YouTubeAccountProfile(
+                            displayName = obj.optString("displayName").ifBlank { "YouTube Account" },
+                            handle = obj.optString("handle").ifBlank { "Signed in" },
+                            avatarUrl = obj.optString("avatarUrl")
+                        ),
+                        youtubeCookies = yt,
+                        mobileYoutubeCookies = obj.optString("mobileYoutubeCookies"),
+                        musicYoutubeCookies = obj.optString("musicYoutubeCookies"),
+                        googleCookies = obj.optString("googleCookies"),
+                        lastUsedMs = obj.optLong("lastUsedMs", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.lastUsedMs }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveSavedAccounts(accounts: List<SavedYouTubeAccount>, activeId: String?) {
+        val arr = JSONArray()
+        accounts.forEach { acct ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", acct.id)
+                    put("displayName", acct.profile.displayName)
+                    put("handle", acct.profile.handle)
+                    put("avatarUrl", acct.profile.avatarUrl)
+                    put("youtubeCookies", acct.youtubeCookies)
+                    put("mobileYoutubeCookies", acct.mobileYoutubeCookies)
+                    put("musicYoutubeCookies", acct.musicYoutubeCookies)
+                    put("googleCookies", acct.googleCookies)
+                    put("lastUsedMs", acct.lastUsedMs)
+                }
+            )
+        }
+        prefs?.edit()
+            ?.putString(KEY_SAVED_ACCOUNTS_JSON, arr.toString())
+            ?.apply {
+                if (activeId.isNullOrBlank()) remove(KEY_ACTIVE_ACCOUNT_ID)
+                else putString(KEY_ACTIVE_ACCOUNT_ID, activeId)
+            }
+            ?.apply()
+    }
+
 
     private fun saveCachedProfile(profile: YouTubeAccountProfile) {
         prefs?.edit()
