@@ -3489,7 +3489,40 @@ fun VideosHubScreen(
                         onShowStatusNotice("Signed out — Browsing in Guest Mode")
                     }
                 },
-                onShowStatusNotice = onShowStatusNotice
+                                onShowStatusNotice = onShowStatusNotice,
+                onAddAnotherAccount = {
+                    YouTubeAuthManager.startAddAnotherAccountFlow()
+                },
+                onSwitchAccount = { accountId ->
+                    YouTubeAuthManager.switchToAccount(accountId) { profile ->
+                        activeChannelTarget = null
+                        subscribedChannels = emptyList()
+                        selectedSubscribedChannel = null
+                        isAllChannelsOverlayOpen = false
+                        if (activeSearchQuery.isNotEmpty()) {
+                            searchInput = ""
+                            activeSearchQuery = ""
+                        }
+                        selectedCategory = VideoFeedCategory.HOME
+                        loadFeed(category = VideoFeedCategory.HOME, query = "", forceRefresh = true)
+                        activeWatchItem?.let { currentVid ->
+                            loadInitialCommentsForVideo(currentVid.videoId, commentsUiState.sortOrder)
+                        }
+                        onShowStatusNotice("Switched to ${profile.displayName}")
+                    }
+                },
+                onRemoveSavedAccount = { accountId ->
+                    YouTubeAuthManager.removeSavedAccount(accountId) {
+                        val fallbackCat = VideoFeedCategory.ALL
+                        activeChannelTarget = null
+                        subscribedChannels = emptyList()
+                        selectedSubscribedChannel = null
+                        isAllChannelsOverlayOpen = false
+                        selectedCategory = fallbackCat
+                        loadFeed(category = fallbackCat, query = activeSearchQuery, forceRefresh = true)
+                        onShowStatusNotice("Removed account — Browsing in Guest Mode")
+                    }
+                }
             )
         }
 
@@ -3505,7 +3538,11 @@ fun VideosHubScreen(
                     YouTubeAuthManager.cancelOptionalSignInFlow()
                 },
                 onSignInCompleted = {
-                    YouTubeAuthManager.onSignInSuccessDetected {
+                                        YouTubeAuthManager.onSignInSuccessDetected {
+                        activeChannelTarget = null
+                        subscribedChannels = emptyList()
+                        selectedSubscribedChannel = null
+                        isAllChannelsOverlayOpen = false
                         selectedCategory = VideoFeedCategory.HOME
                         loadFeed(category = VideoFeedCategory.HOME, query = "", forceRefresh = true)
                         activeWatchItem?.let { currentVid ->
