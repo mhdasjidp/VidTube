@@ -1,2 +1,2 @@
-- Added a "Clear all" button with a confirmation dialog in the History section to clear YouTube watch history directly from VidTube
-- Updated the History tab to a compact horizontal layout with a small 16:9 thumbnail on the left and video details on the right
+- Added multi-account support so you can sign into multiple Google accounts and switch between them in two taps from the Account Card
+- Preserved saved account sessions across switches and sign-outs with one-tap account removal and instant feed/subscription refresh
