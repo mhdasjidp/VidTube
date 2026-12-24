@@ -1,1 +1,1 @@
-- Reduced margins and spacing between the video player, video details card, comments, and feed thumbnails for a tighter, edge-to-edge layout
+- Added Custom Playback Speed controls with a 0.25x to 3.0x slider in 0.05x steps, -0.05/+0.05 fine-tune buttons, and quick speed presets
