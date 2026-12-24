@@ -2917,11 +2917,11 @@ fun VidTubeInTreeCommentsPanel(
                             }
                         }
                 }
-                LazyColumn(
+                               LazyColumn(
                     state = commentsListState,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+       modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .clipToBounds()
