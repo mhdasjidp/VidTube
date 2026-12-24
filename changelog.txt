@@ -1,2 +1,1 @@
-- Upgraded Ambient Mode to dynamically sample live colors from the playing video in real time with smooth crossfading
-- Contained the Ambient Mode glow strictly inside the video details card so it no longer bleeds over Comments or Up Next
+- Eliminated Ambient Mode color delay with faster 150ms live frame sampling and snappy 200ms color transitions
