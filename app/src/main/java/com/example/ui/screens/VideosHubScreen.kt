@@ -2323,13 +2323,13 @@ fun VideosHubScreen(
                                                 state = feedGridState,
                                                 columns = gridCells,
                                                 contentPadding = PaddingValues(
-                                                    start = 16.dp,
-                                                    end = 16.dp,
-                                                    top = headerHeightDp + 8.dp,
+                                                    start = 8.dp,
+                                                    end = 8.dp,
+                                                    top = headerHeightDp + 6.dp,
                                                     bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
                                                 ),
-                                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(14.dp),
                                                 modifier = Modifier
                                                     .fillMaxSize()
                                                     .nestedScroll(quickReturnNestedScrollConnection)
@@ -2494,15 +2494,15 @@ fun VideosHubScreen(
                                                         }
                                                     }
                                             }
-                                            LazyColumn(
+                                                                                       LazyColumn(
                                                 state = feedListState,
                                                 contentPadding = PaddingValues(
-                                                    start = 14.dp,
-                                                    end = 14.dp,
-                                                    top = headerHeightDp + 6.dp,
+                                                    start = 6.dp,
+                                                    end = 6.dp,
+                                                    top = headerHeightDp + 4.dp,
                                                     bottom = if (activeWatchItem != null && !isWatchSheetExpanded) 96.dp else 24.dp
                                                 ),
-                                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                                verticalArrangement = Arrangement.spacedBy(14.dp),
                                                 modifier = Modifier
                                                     .fillMaxSize()
                                                     .nestedScroll(quickReturnNestedScrollConnection)
@@ -5941,10 +5941,10 @@ private fun NativeVideoWatchOverlay(
                                     .clipToBounds()
                             )
                         } else {
-                            LazyColumn(
+                                                        LazyColumn(
                                 state = leftDetailsListState,
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -5980,10 +5980,10 @@ private fun NativeVideoWatchOverlay(
                     )
 
                     // Right "Up Next" Column (weight 0.35f, ~35% width, independently scrollable LazyColumn)
-                    LazyColumn(
+                                        LazyColumn(
                         state = tabletUpNextListState,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier
                             .weight(0.35f)
                             .fillMaxHeight()
@@ -6085,11 +6085,11 @@ private fun NativeVideoWatchOverlay(
                     ) {
                         // Scrollable Watch Metadata, Comments Preview & "Up Next" List (2-column grid on Tablet Portrait, 1-column on Phone)
                         val relatedPairs = remember(relatedVideos) { relatedVideos.chunked(2) }
-                        LazyColumn(
+                                LazyColumn(
                             state = singleColumnWatchListState,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier
+                            contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                           modifier = Modifier
                                 .fillMaxSize()
                                 .clipToBounds()
                                 .graphicsLayer {
@@ -6100,9 +6100,9 @@ private fun NativeVideoWatchOverlay(
                                 key = "portrait_watch_header_${item.videoId}",
                                 contentType = "watch_header"
                             ) {
-                                WatchMetadataAndActionsCard()
+                                                                WatchMetadataAndActionsCard()
 
-                                Spacer(modifier = Modifier.height(12.dp))
+                                Spacer(modifier = Modifier.height(6.dp))
 
                                 // Sleek Comments Preview Card below video title/channel info (above "Up Next")
                                 VidTubeCommentsPreviewCard(
@@ -6112,7 +6112,7 @@ private fun NativeVideoWatchOverlay(
                                     onOpenComposerInPanel = onOpenCommentsPanelWithComposer
                                 )
 
-                                Spacer(modifier = Modifier.height(14.dp))
+                                Spacer(modifier = Modifier.height(10.dp))
 
                                 WatchUpNextHeaderRow(
                                     isShuffleEnabled = isShuffleEnabled,
@@ -7055,13 +7055,13 @@ private fun VideosShimmerSkeletonList(
         LazyVerticalGrid(
             columns = shimmerGridCells,
             contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = topContentPadding + 8.dp,
+                start = 8.dp,
+                end = 8.dp,
+                top = topContentPadding + 6.dp,
                 bottom = 16.dp
             ),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
@@ -7075,14 +7075,14 @@ private fun VideosShimmerSkeletonList(
             }
         }
     } else {
-        LazyColumn(
+         LazyColumn(
             contentPadding = PaddingValues(
-                start = 14.dp,
-                end = 14.dp,
-                top = topContentPadding + 6.dp,
+                start = 6.dp,
+                end = 6.dp,
+                top = topContentPadding + 4.dp,
                 bottom = 8.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
