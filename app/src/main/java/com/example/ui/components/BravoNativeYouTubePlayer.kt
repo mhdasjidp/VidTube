@@ -3187,7 +3187,7 @@ object NativeYouTubePlayerEngine {
                         ambientBlocked = true;
                     }
                 }
-            }, 150);
+            }, 800);
 
             window.addEventListener('message', function(ev) {
                 if (!ev || !ev.data) return;
@@ -13248,14 +13248,14 @@ fun VidTubeAmbientModeGlow(
 
     val targetColors = liveColors ?: thumbnailColors
 
-        val primaryGlow by animateColorAsState(
+            val primaryGlow by animateColorAsState(
         targetValue = targetColors.first,
-        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
         label = "ambient_glow_primary"
     )
     val secondaryGlow by animateColorAsState(
         targetValue = targetColors.second,
-        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
         label = "ambient_glow_secondary"
     )
 
