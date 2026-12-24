@@ -223,6 +223,10 @@ import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SearchHistoryStore
+import com.example.browser.SearchDuration
+import com.example.browser.SearchFilterState
+import com.example.browser.SearchSortBy
+import com.example.browser.SearchUploadDate
 import com.example.browser.SleepTimerManager
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
@@ -368,6 +372,7 @@ fun VideosHubScreen(
     var isClearingHistory by remember { mutableStateOf(false) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
+    var searchFilter by remember { mutableStateOf(SearchFilterState()) }
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchTopBarHeightPx by remember { mutableFloatStateOf(0f) }
     val searchHistory by SearchHistoryStore.history.collectAsStateWithLifecycle()
@@ -873,10 +878,11 @@ fun VideosHubScreen(
             selectedMusicMood
         } else {
             null
-        }
+        },
+        filter: SearchFilterState = if (query.isNotBlank()) searchFilter else SearchFilterState()
     ) {
         val moodKey = musicMood?.params.orEmpty()
-        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey"
+        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey|${filter.cacheKeySuffix()}"
         feedLoadJob?.cancel()
         feedPaginationJob?.cancel()
         activeFeedRequestId += 1L
@@ -1012,7 +1018,8 @@ fun VideosHubScreen(
                         category = category,
                         searchQuery = query,
                         continuationToken = null,
-                        forceRefresh = shouldBypassCache
+                        forceRefresh = shouldBypassCache,
+                        searchFilter = filter
                     )
                 }
                 if (requestId != activeFeedRequestId) return@launch
@@ -1111,7 +1118,8 @@ fun VideosHubScreen(
                             category = selectedCategory,
                             searchQuery = activeSearchQuery,
                             continuationToken = token,
-                            forceRefresh = false
+                            forceRefresh = false,
+                            searchFilter = if (activeSearchQuery.isNotBlank()) searchFilter else SearchFilterState()
                         )
                     }
                 }
@@ -1935,7 +1943,8 @@ fun VideosHubScreen(
         selectedCategory,
         activeSearchQuery,
         selectedSubscribedChannel?.channelId,
-        selectedMusicMood?.params
+        selectedMusicMood?.params,
+        searchFilter
     ) {
         loadFeed(
             category = selectedCategory,
@@ -1950,7 +1959,8 @@ fun VideosHubScreen(
                 selectedMusicMood
             } else {
                 null
-            }
+            },
+            filter = if (activeSearchQuery.isNotBlank()) searchFilter else SearchFilterState()
         )
     }
 
@@ -2213,8 +2223,9 @@ fun VideosHubScreen(
                                 .padding(top = headerHeightDp)
                         )
                     } else {
-                        val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}"
-                        val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
+                                               val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}|${searchFilter.cacheKeySuffix()}"
+
+                      val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
 
                         AnimatedContent(
                             targetState = Triple(
@@ -2685,6 +2696,7 @@ fun VideosHubScreen(
                             },
                             onClearSearch = {
                                 searchInput = ""
+                                searchFilter = SearchFilterState()
                                 resetHeaderToVisible()
                                 if (activeSearchQuery.isNotEmpty()) {
                                     activeSearchQuery = ""
@@ -2741,7 +2753,18 @@ fun VideosHubScreen(
                         }
                     )
 
-             
+                                 // 2a. Search Filters bar (Upload Date, Duration, Sort By) shown while viewing search results
+                    if (activeSearchQuery.isNotEmpty()) {
+                        VidTubeSearchFiltersBar(
+                            filter = searchFilter,
+                            onFilterChanged = { updated ->
+                                resetHeaderToVisible()
+                                searchFilter = updated
+                            }
+                        )
+                    }
+
+
                     // 2b. YouTube-Style Horizontal Subscribed Channels Avatar Bar inside Subscriptions tab
                     val isTabletScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
                     if (authState.isSignedIn &&
@@ -4183,6 +4206,171 @@ private fun VideosCategoryChipsRow(
         }
     }
 }
+@Composable
+private fun VidTubeSearchFiltersBar(
+    filter: SearchFilterState,
+    onFilterChanged: (SearchFilterState) -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    @Composable
+    fun FilterChipPill(
+        label: String,
+        selected: Boolean,
+        testTag: String,
+        onClick: () -> Unit
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (selected) colorScheme.primary.copy(alpha = 0.16f) else colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                1.dp,
+                if (selected) colorScheme.primary else colorScheme.outlineVariant
+            ),
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onClick)
+                .testTag(testTag)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 12.sp
+                ),
+                color = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+            )
+        }
+    }
+
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colorScheme.surface)
+            .clipToBounds()
+            .testTag("search_filters_bar")
+    ) {
+        if (!filter.isDefault) {
+            item(key = "search_filter_reset") {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = VidTubeBrandRed.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, VidTubeBrandRed.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onFilterChanged(SearchFilterState()) }
+                        .testTag("search_filter_reset_chip")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Reset search filters",
+                            tint = VidTubeBrandRed,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Reset",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            ),
+                            color = VidTubeBrandRed
+                        )
+                    }
+                }
+            }
+        }
+
+        // Sort By chips
+        item(key = "sort_latest") {
+            val isSelected = filter.sortBy == SearchSortBy.UPLOAD_DATE
+            FilterChipPill(
+                label = SearchSortBy.UPLOAD_DATE.label,
+                selected = isSelected,
+                testTag = "search_filter_sort_latest",
+                onClick = {
+                    onFilterChanged(
+                        filter.copy(
+                            sortBy = if (isSelected) SearchSortBy.RELEVANCE else SearchSortBy.UPLOAD_DATE
+                        )
+                    )
+                }
+            )
+        }
+        item(key = "sort_views") {
+            val isSelected = filter.sortBy == SearchSortBy.VIEW_COUNT
+            FilterChipPill(
+                label = SearchSortBy.VIEW_COUNT.label,
+                selected = isSelected,
+                testTag = "search_filter_sort_views",
+                onClick = {
+                    onFilterChanged(
+                        filter.copy(
+                            sortBy = if (isSelected) SearchSortBy.RELEVANCE else SearchSortBy.VIEW_COUNT
+                        )
+                    )
+                }
+            )
+        }
+
+        // Upload Date chips
+        listOf(
+            SearchUploadDate.TODAY,
+            SearchUploadDate.THIS_WEEK,
+            SearchUploadDate.THIS_MONTH
+        ).forEach { dateOpt ->
+            item(key = "date_${dateOpt.name}") {
+                val isSelected = filter.uploadDate == dateOpt
+                FilterChipPill(
+                    label = dateOpt.label,
+                    selected = isSelected,
+                    testTag = "search_filter_date_${dateOpt.name.lowercase()}",
+                    onClick = {
+                        onFilterChanged(
+                            filter.copy(
+                                uploadDate = if (isSelected) SearchUploadDate.ANY else dateOpt
+                            )
+                        )
+                    }
+                )
+            }
+        }
+
+        // Duration chips
+        listOf(
+            SearchDuration.SHORT,
+            SearchDuration.MEDIUM,
+            SearchDuration.LONG
+        ).forEach { durOpt ->
+            item(key = "dur_${durOpt.name}") {
+                val isSelected = filter.duration == durOpt
+                FilterChipPill(
+                    label = durOpt.label,
+                    selected = isSelected,
+                    testTag = "search_filter_dur_${durOpt.name.lowercase()}",
+                    onClick = {
+                        onFilterChanged(
+                            filter.copy(
+                                duration = if (isSelected) SearchDuration.ANY else durOpt
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
 
 @Composable
 private fun VidTubeMusicMoodChipsStrip(
