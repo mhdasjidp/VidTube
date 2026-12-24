@@ -1,1 +1,1 @@
-- Eliminated Ambient Mode color delay with faster 150ms live frame sampling and snappy 200ms color transitions
+- Tuned Ambient Mode to a smoother 800ms frame sample rate and 750ms color crossfade for natural transitions with slightly reduced lag
