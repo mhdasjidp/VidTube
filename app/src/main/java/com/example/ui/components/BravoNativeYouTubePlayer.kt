@@ -3136,8 +3136,10 @@ object NativeYouTubePlayerEngine {
             var ambientCanvas = null;
             var ambientCtx = null;
             var ambientBlocked = false;
+            var lastAmbientC1 = 0;
+            var lastAmbientC2 = 0;
             setInterval(function() {
-                if (ambientBlocked || document.hidden) return;
+    if (ambientBlocked || document.hidden) return;
                 var v = getActiveVideo();
                 if (!v || v.paused || v.ended || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
                 try {
@@ -3171,10 +3173,13 @@ object NativeYouTubePlayerEngine {
                     }
                     var c1 = avgHalf(0, 6);
                     var c2 = avgHalf(6, 12);
-                    if (c1 !== null && c2 !== null &&
+                                       if (c1 !== null && c2 !== null &&
+                        (c1 !== lastAmbientC1 || c2 !== lastAmbientC2) &&
                         window.BravoPlayerBridge &&
                         typeof window.BravoPlayerBridge.onAmbientColorsSampled === 'function'
                     ) {
+                        lastAmbientC1 = c1;
+                        lastAmbientC2 = c2;
                         window.BravoPlayerBridge.onAmbientColorsSampled(c1, c2);
                     }
                 } catch (e) {
@@ -3182,7 +3187,7 @@ object NativeYouTubePlayerEngine {
                         ambientBlocked = true;
                     }
                 }
-            }, 1500);
+            }, 150);
 
             window.addEventListener('message', function(ev) {
                 if (!ev || !ev.data) return;
@@ -13243,14 +13248,14 @@ fun VidTubeAmbientModeGlow(
 
     val targetColors = liveColors ?: thumbnailColors
 
-    val primaryGlow by animateColorAsState(
+        val primaryGlow by animateColorAsState(
         targetValue = targetColors.first,
-        animationSpec = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "ambient_glow_primary"
     )
     val secondaryGlow by animateColorAsState(
         targetValue = targetColors.second,
-        animationSpec = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "ambient_glow_secondary"
     )
 
