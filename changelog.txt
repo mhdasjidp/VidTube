@@ -1,1 +1,1 @@
-- Added Custom Playback Speed controls with a 0.25x to 3.0x slider in 0.05x steps, -0.05/+0.05 fine-tune buttons, and quick speed presets
+- Added Search Filters bar for sorting (Latest, Most Viewed), upload date (Today, This week, This month), and duration (< 4 min, 4–20 min, > 20 min)
