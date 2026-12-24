@@ -125,6 +125,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -3224,12 +3226,21 @@ object NativeYouTubePlayerEngine {
                         }
                         return;
                     }
-                    if (data && data.__vidtubeSetAudioTrackCommand === true) {
+                                       if (data && data.__vidtubeSetAudioTrackCommand === true) {
                         if (typeof window.__vidtubeSetAudioTrack === 'function') {
                             window.__vidtubeSetAudioTrack(data.index);
                         }
                     }
-                } catch (_) {}
+                    if (data && data.__vidtubeSetPlaybackRate === true) {
+                        var targetRate = Number(data.rate);
+                        if (isFinite(targetRate) && targetRate >= 0.25 && targetRate <= 3.0) {
+                            var vidEl = getActiveVideo();
+                            if (vidEl) {
+                                try { vidEl.playbackRate = targetRate; } catch (_) {}
+                            }
+                        }
+                    }
+               } catch (_) {}
             }, false);
         })();
     """
@@ -8257,24 +8268,30 @@ object NativeYouTubePlayerEngine {
     }
 
     private fun applyPlaybackRateInWebView(rate: Float) {
+        val clampedRate = ((rate.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
         playerWebView?.evaluateJavascript(
             """
             (function() {
                 try {
-                    window.__bravoPlaybackRate = $rate;
-                    var applied = false;
-                    if (window.bravoPlayer && typeof window.bravoPlayer.setPlaybackRate === 'function') {
-                        window.bravoPlayer.setPlaybackRate($rate);
-                        applied = true;
+                    var r = $clampedRate;
+                    window.__bravoPlaybackRate = r;
+                    if (r <= 2.0) {
+                        if (window.bravoPlayer && typeof window.bravoPlayer.setPlaybackRate === 'function') {
+                            window.bravoPlayer.setPlaybackRate(r);
+                        }
+                        var mp = document.getElementById('movie_player');
+                        if (mp && typeof mp.setPlaybackRate === 'function') {
+                            mp.setPlaybackRate(r);
+                        }
                     }
-                    var mp = document.getElementById('movie_player');
-                    if (mp && typeof mp.setPlaybackRate === 'function') {
-                        mp.setPlaybackRate($rate);
-                        applied = true;
-                    }
-                    if (!applied) {
-                        var v = document.querySelector('video');
-                        if (v) v.playbackRate = $rate;
+                    var v = document.querySelector('video');
+                    if (v) v.playbackRate = r;
+                    var frames = document.querySelectorAll('iframe');
+                    var msg = JSON.stringify({ __vidtubeSetPlaybackRate: true, rate: r });
+                    for (var i = 0; i < frames.length; i++) {
+                        if (frames[i] && frames[i].contentWindow) {
+                            frames[i].contentWindow.postMessage(msg, '*');
+                        }
                     }
                 } catch (_) {}
             })();
@@ -8315,10 +8332,11 @@ object NativeYouTubePlayerEngine {
         isTempSpeedBoostActive = false
         savedRateBeforeTempBoost = null
         val currentSpeed = _state.value.playbackSpeed
-        val nextSpeed = speed ?: run {
+        val rawNext = speed ?: run {
             val idx = playbackSpeeds.indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.05f }
             playbackSpeeds[(idx + 1) % playbackSpeeds.size]
         }
+        val nextSpeed = ((rawNext.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
         _state.value = _state.value.copy(playbackSpeed = nextSpeed)
         applyPlaybackRateInWebView(nextSpeed)
     }
@@ -11328,49 +11346,16 @@ fun BravoNativeYouTubePlayer(
                                 }
                             }
 
-                            InTreePlayerMenu.SPEED -> {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp)
-                                ) {
-                                    NativeYouTubePlayerEngine.playbackSpeeds.forEach { spd ->
-                                        val selected = kotlin.math.abs(playerState.playbackSpeed - spd) < 0.05f
-                                        val label = if (spd % 1f == 0f) "${spd.toInt()}x" else "${spd}x"
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = if (selected) playerPillActiveBlue else playerPanelChipUnselected,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
-                                            ),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
-                                                    markControlInteraction()
-                                                    activeInTreeMenu = InTreePlayerMenu.NONE
-                                                    NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
-                                                }
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier.padding(vertical = 10.dp)
-                                            ) {
-                                                Text(
-                                                    text = label,
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontFamily = JetBrainsMonoFontFamily,
-                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        fontSize = 12.5.sp
-                                                    ),
-                                                    color = Color.White
-                                                )
-                                            }
-                                        }
+                                                       InTreePlayerMenu.SPEED -> {
+                                VidTubeCustomSpeedMenuContent(
+                                    currentSpeed = playerState.playbackSpeed,
+                                    playerPillActiveBlue = playerPillActiveBlue,
+                                    playerPanelChipUnselected = playerPanelChipUnselected,
+                                    onSelectSpeed = { spd ->
+                                        markControlInteraction()
+                                        NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
                                     }
-                                }
+                                )
                             }
 
                             InTreePlayerMenu.AUDIO_TRACK -> {
@@ -12990,48 +12975,15 @@ fun BravoPlayerSettingsBottomSheet(
                             }
                         }
 
-                        InTreePlayerMenu.SPEED -> {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                            ) {
-                                NativeYouTubePlayerEngine.playbackSpeeds.forEach { spd ->
-                                    val selected = kotlin.math.abs(playerState.playbackSpeed - spd) < 0.05f
-                                    val label = if (spd % 1f == 0f) "${spd.toInt()}x" else "${spd}x"
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (selected) playerPillActiveBlue else playerPanelChipUnselected,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
-                                        ),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable {
-                                                activeInTreeMenu = InTreePlayerMenu.NONE
-                                                NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
-                                            }
-                                    ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier.padding(vertical = 10.dp)
-                                        ) {
-                                            Text(
-                                                text = label,
-                                                style = MaterialTheme.typography.labelMedium.copy(
-                                                    fontFamily = JetBrainsMonoFontFamily,
-                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                    fontSize = 12.5.sp
-                                                ),
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
+                                              InTreePlayerMenu.SPEED -> {
+                            VidTubeCustomSpeedMenuContent(
+                                currentSpeed = playerState.playbackSpeed,
+                                playerPillActiveBlue = playerPillActiveBlue,
+                                playerPanelChipUnselected = playerPanelChipUnselected,
+                                onSelectSpeed = { spd ->
+                                    NativeYouTubePlayerEngine.cycleOrSelectPlaybackSpeed(spd)
                                 }
-                            }
+                            )
                         }
 
                         InTreePlayerMenu.AUDIO_TRACK -> {
@@ -13290,6 +13242,153 @@ fun VidTubeAmbientModeGlow(
                 radius = radius * 0.92f
             )
         )
+    }
+}
+
+private fun formatPlaybackSpeedLabel(speed: Float): String {
+    val snapped = ((speed.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
+    return when {
+        kotlin.math.abs(snapped - snapped.toInt()) < 0.001f -> "${snapped.toInt()}x"
+        kotlin.math.abs(snapped * 10f - (snapped * 10f).roundToInt()) < 0.01f ->
+            String.format(java.util.Locale.US, "%.1fx", snapped)
+        else -> String.format(java.util.Locale.US, "%.2fx", snapped)
+    }
+}
+
+@Composable
+private fun VidTubeCustomSpeedMenuContent(
+    currentSpeed: Float,
+    playerPillActiveBlue: Color,
+    playerPanelChipUnselected: Color,
+    onSelectSpeed: (Float) -> Unit
+) {
+    val snappedSpeed = ((currentSpeed.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
+    val presetSpeeds = remember { listOf(0.5f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f) }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .testTag("native_yt_custom_speed_panel")
+    ) {
+        // Fine-tune row: -0.05x | Current Speed | +0.05x
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = playerPanelChipUnselected,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = snappedSpeed > 0.25f) {
+                        onSelectSpeed((snappedSpeed - 0.05f).coerceAtLeast(0.25f))
+                    }
+                    .testTag("native_yt_speed_minus_button")
+            ) {
+                Text(
+                    text = "-0.05",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    ),
+                    color = if (snappedSpeed > 0.25f) Color.White else Color.White.copy(alpha = 0.4f),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
+
+            Text(
+                text = formatPlaybackSpeedLabel(snappedSpeed),
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 18.sp
+                ),
+                color = Color.White,
+                modifier = Modifier.testTag("native_yt_speed_value_label")
+            )
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = playerPanelChipUnselected,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = snappedSpeed < 3.0f) {
+                        onSelectSpeed((snappedSpeed + 0.05f).coerceAtMost(3.0f))
+                    }
+                    .testTag("native_yt_speed_plus_button")
+            ) {
+                Text(
+                    text = "+0.05",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    ),
+                    color = if (snappedSpeed < 3.0f) Color.White else Color.White.copy(alpha = 0.4f),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        // Smooth 0.25x - 3.0x slider in 0.05x steps
+        Slider(
+            value = snappedSpeed,
+            onValueChange = { raw ->
+                val step = ((raw.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
+                if (kotlin.math.abs(step - snappedSpeed) >= 0.04f) {
+                    onSelectSpeed(step)
+                }
+            },
+            valueRange = 0.25f..3.0f,
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = playerPillActiveBlue,
+                inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("native_yt_speed_slider")
+        )
+
+        // Quick preset chips
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            presetSpeeds.forEach { preset ->
+                val selected = kotlin.math.abs(snappedSpeed - preset) < 0.025f
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) playerPillActiveBlue else playerPanelChipUnselected,
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f)
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectSpeed(preset) }
+                ) {
+                    Text(
+                        text = formatPlaybackSpeedLabel(preset),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 12.sp
+                        ),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
