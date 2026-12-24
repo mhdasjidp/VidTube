@@ -183,6 +183,72 @@ data class SubscribedChannel(
     val hasNewContent: Boolean = false,
     val videosParams: String? = null
 )
+enum class SearchSortBy(val label: String, val protoValue: Int) {
+    RELEVANCE("Relevance", 0),
+    UPLOAD_DATE("Latest", 2),
+    VIEW_COUNT("Most Viewed", 3)
+}
+
+enum class SearchUploadDate(val label: String, val protoValue: Int) {
+    ANY("Any time", 0),
+    TODAY("Today", 2),
+    THIS_WEEK("This week", 3),
+    THIS_MONTH("This month", 4)
+}
+
+enum class SearchDuration(val label: String, val protoValue: Int) {
+    ANY("Any length", 0),
+    SHORT("< 4 min", 1),
+    MEDIUM("4–20 min", 3),
+    LONG("> 20 min", 2)
+}
+
+@Immutable
+data class SearchFilterState(
+    val sortBy: SearchSortBy = SearchSortBy.RELEVANCE,
+    val uploadDate: SearchUploadDate = SearchUploadDate.ANY,
+    val duration: SearchDuration = SearchDuration.ANY
+) {
+    val isDefault: Boolean
+        get() = sortBy == SearchSortBy.RELEVANCE &&
+            uploadDate == SearchUploadDate.ANY &&
+            duration == SearchDuration.ANY
+
+    fun cacheKeySuffix(): String =
+        if (isDefault) "" else "${sortBy.name}:${uploadDate.name}:${duration.name}"
+
+    fun toInnerTubeParams(): String? {
+        if (isDefault) return null
+        val outer = java.io.ByteArrayOutputStream()
+        if (sortBy != SearchSortBy.RELEVANCE) {
+            outer.write(0x08)
+            outer.write(sortBy.protoValue)
+        }
+        val inner = java.io.ByteArrayOutputStream()
+        if (uploadDate != SearchUploadDate.ANY) {
+            inner.write(0x08)
+            inner.write(uploadDate.protoValue)
+        }
+        if (duration != SearchDuration.ANY) {
+            inner.write(0x18)
+            inner.write(duration.protoValue)
+        }
+        val innerBytes = inner.toByteArray()
+        if (innerBytes.isNotEmpty()) {
+            outer.write(0x12)
+            outer.write(innerBytes.size)
+            outer.write(innerBytes)
+        }
+        val bytes = outer.toByteArray()
+        return if (bytes.isEmpty()) {
+            null
+        } else {
+            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        }
+    }
+}
+
+
 
 enum class CommentSortOrder(val label: String) {
     TOP("Top"),
@@ -1188,7 +1254,8 @@ object YouTubeFeedRepository {
         category: VideoFeedCategory,
         searchQuery: String = "",
         continuationToken: String? = null,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        searchFilter: SearchFilterState = SearchFilterState()
     ): Result<VideoFeedPage> = withContext(Dispatchers.IO) {
         runSuspendCatching {
             val signedIn = YouTubeAuthManager.isSignedIn()
@@ -1200,8 +1267,9 @@ object YouTubeFeedRepository {
 
             val cleanQuery = searchQuery.trim()
             val authPrefix = if (signedIn) "auth" else "guest"
+            val filterSuffix = searchFilter.cacheKeySuffix()
             val cacheKey = if (cleanQuery.isNotEmpty()) {
-                "$authPrefix:search:${cleanQuery.lowercase()}"
+                "$authPrefix:search:${cleanQuery.lowercase()}:$filterSuffix"
             } else {
                 "$authPrefix:cat:${effectiveCategory.name}"
             }
@@ -1274,11 +1342,12 @@ object YouTubeFeedRepository {
                     }
                 }
 
-                // 2. Explicit user search query
+                              // 2. Explicit user search query
                 cleanQuery.isNotEmpty() -> {
                     executeSearchRequest(
                         query = cleanQuery,
-                        continuationToken = null
+                        continuationToken = null,
+                        params = searchFilter.toInnerTubeParams()
                     )
                 }
 
@@ -2554,12 +2623,16 @@ object YouTubeFeedRepository {
     private fun postAndroidInnerTubeSearch(
         query: String?,
         continuationToken: String? = null,
+        params: String? = null,
         allowAuth: Boolean = true
     ): JSONObject? {
         val payload = JSONObject().apply {
             put("context", buildAndroidSearchContextJson())
             if (!query.isNullOrBlank()) {
                 put("query", query)
+            }
+            if (!params.isNullOrBlank() && continuationToken.isNullOrBlank()) {
+                put("params", params)
             }
             if (!continuationToken.isNullOrBlank()) {
                 put("continuation", continuationToken)
@@ -2580,7 +2653,7 @@ object YouTubeFeedRepository {
         return runCatching {
             httpClient.newCall(requestBuilder.build()).execute().use { response ->
                 if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
-                    return postAndroidInnerTubeSearch(query, continuationToken, allowAuth = false)
+                    return postAndroidInnerTubeSearch(query, continuationToken, params, allowAuth = false)
                 }
                 if (!response.isSuccessful) return@use null
                 val raw = response.body?.string().orEmpty()
@@ -2591,7 +2664,8 @@ object YouTubeFeedRepository {
 
     private fun executeSearchRequest(
         query: String?,
-        continuationToken: String?
+        continuationToken: String?,
+        params: String? = null
     ): VideoFeedPage {
         val androidContPrefix = "yt_android_search:"
         if (!continuationToken.isNullOrBlank() && continuationToken.startsWith(androidContPrefix)) {
@@ -2609,6 +2683,9 @@ object YouTubeFeedRepository {
             if (!query.isNullOrBlank()) {
                 put("query", query)
             }
+            if (!params.isNullOrBlank() && continuationToken.isNullOrBlank()) {
+                put("params", params)
+            }
             if (!continuationToken.isNullOrBlank()) {
                 put("continuation", continuationToken)
             }
@@ -2620,7 +2697,7 @@ object YouTubeFeedRepository {
         }
 
         // Merge ANDROID client results whenever WEB search returns empty or sparse results (< 12)
-        val androidRoot = postAndroidInnerTubeSearch(query = query) ?: return webPage
+        val androidRoot = postAndroidInnerTubeSearch(query = query, params = params) ?: return webPage
         val androidPage = parseVideoFeedPageFromJson(androidRoot)
         val mergedItems = (webPage.items + androidPage.items).distinctBy { it.videoId }
         val nextToken = androidPage.continuationToken
