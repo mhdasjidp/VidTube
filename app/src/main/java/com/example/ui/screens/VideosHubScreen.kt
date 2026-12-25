@@ -223,10 +223,6 @@ import com.example.browser.MusicMoodChip
 import com.example.browser.MusicTasteStore
 import com.example.browser.ReturnYouTubeDislikeRepository
 import com.example.browser.SearchHistoryStore
-import com.example.browser.SearchDuration
-import com.example.browser.SearchFilterState
-import com.example.browser.SearchSortBy
-import com.example.browser.SearchUploadDate
 import com.example.browser.SleepTimerManager
 import com.example.browser.SubscribedChannel
 import com.example.browser.VideoDescriptionData
@@ -309,16 +305,6 @@ internal fun resolveFeedGridColumns(maxWidth: Dp): Int = when {
     maxWidth < 1200.dp -> 3
     else -> 4
 }
-private val ThumbnailBottomScrimBrush = Brush.verticalGradient(
-    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
-)
-private val ThumbnailBadgeShadow = Shadow(
-    color = Color.Black.copy(alpha = 0.75f),
-    offset = Offset(0f, 1f),
-    blurRadius = 3f
-)
-private val ThumbnailBadgeShape = RoundedCornerShape(6.dp)
-
 
 private val FALLBACK_MUSIC_MOOD_CHIPS = listOf(
     MusicMoodChip(label = "All", params = ""),
@@ -382,7 +368,6 @@ fun VideosHubScreen(
     var isClearingHistory by remember { mutableStateOf(false) }
     var searchInput by remember { mutableStateOf("") }
     var activeSearchQuery by remember { mutableStateOf("") }
-    var searchFilter by remember { mutableStateOf(SearchFilterState()) }
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchTopBarHeightPx by remember { mutableFloatStateOf(0f) }
     val searchHistory by SearchHistoryStore.history.collectAsStateWithLifecycle()
@@ -888,11 +873,10 @@ fun VideosHubScreen(
             selectedMusicMood
         } else {
             null
-        },
-        filter: SearchFilterState = if (query.isNotBlank()) searchFilter else SearchFilterState()
+        }
     ) {
         val moodKey = musicMood?.params.orEmpty()
-        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey|${filter.cacheKeySuffix()}"
+        val targetFeedKey = "${category.name}|${query.trim()}|${channelFilter?.channelId.orEmpty()}|$moodKey"
         feedLoadJob?.cancel()
         feedPaginationJob?.cancel()
         activeFeedRequestId += 1L
@@ -1028,8 +1012,7 @@ fun VideosHubScreen(
                         category = category,
                         searchQuery = query,
                         continuationToken = null,
-                        forceRefresh = shouldBypassCache,
-                        searchFilter = filter
+                        forceRefresh = shouldBypassCache
                     )
                 }
                 if (requestId != activeFeedRequestId) return@launch
@@ -1128,8 +1111,7 @@ fun VideosHubScreen(
                             category = selectedCategory,
                             searchQuery = activeSearchQuery,
                             continuationToken = token,
-                            forceRefresh = false,
-                            searchFilter = if (activeSearchQuery.isNotBlank()) searchFilter else SearchFilterState()
+                            forceRefresh = false
                         )
                     }
                 }
@@ -1953,8 +1935,7 @@ fun VideosHubScreen(
         selectedCategory,
         activeSearchQuery,
         selectedSubscribedChannel?.channelId,
-        selectedMusicMood?.params,
-        searchFilter
+        selectedMusicMood?.params
     ) {
         loadFeed(
             category = selectedCategory,
@@ -1969,8 +1950,7 @@ fun VideosHubScreen(
                 selectedMusicMood
             } else {
                 null
-            },
-            filter = if (activeSearchQuery.isNotBlank()) searchFilter else SearchFilterState()
+            }
         )
     }
 
@@ -2233,9 +2213,8 @@ fun VideosHubScreen(
                                 .padding(top = headerHeightDp)
                         )
                     } else {
-                                               val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}|${searchFilter.cacheKeySuffix()}"
-
-                      val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
+                        val activeFeedKey = "${selectedCategory.name}|${activeSearchQuery.trim()}|${selectedSubscribedChannel?.channelId.orEmpty()}|${selectedMusicMood?.params.orEmpty()}"
+                        val showFullScreenInitialLoading = isLoadingInitial && feedItems.isEmpty()
 
                         AnimatedContent(
                             targetState = Triple(
@@ -2706,7 +2685,6 @@ fun VideosHubScreen(
                             },
                             onClearSearch = {
                                 searchInput = ""
-                                searchFilter = SearchFilterState()
                                 resetHeaderToVisible()
                                 if (activeSearchQuery.isNotEmpty()) {
                                     activeSearchQuery = ""
@@ -2763,18 +2741,7 @@ fun VideosHubScreen(
                         }
                     )
 
-                                 // 2a. Search Filters bar (Upload Date, Duration, Sort By) shown while viewing search results
-                    if (activeSearchQuery.isNotEmpty()) {
-                        VidTubeSearchFiltersBar(
-                            filter = searchFilter,
-                            onFilterChanged = { updated ->
-                                resetHeaderToVisible()
-                                searchFilter = updated
-                            }
-                        )
-                    }
-
-
+             
                     // 2b. YouTube-Style Horizontal Subscribed Channels Avatar Bar inside Subscriptions tab
                     val isTabletScreen = LocalConfiguration.current.smallestScreenWidthDp >= 600
                     if (authState.isSignedIn &&
@@ -2985,20 +2952,18 @@ fun VideosHubScreen(
                     !updateUiState.isPopupVisible &&
                     activeVideoCardOptions == null &&
                     saveToPlaylistTarget == null
-                       androidx.compose.animation.AnimatedVisibility(
+                val searchHistoryTopOffsetDp = with(LocalDensity.current) {
+                    (searchTopBarHeightPx + headerOffsetPx).coerceAtLeast(0f).toDp()
+                }
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showSearchHistoryPanel,
                     enter = fadeIn(tween(140, easing = FastOutSlowInEasing)),
                     exit = fadeOut(tween(110, easing = FastOutSlowInEasing)),
                     modifier = Modifier
                         .fillMaxSize()
-                        .offset {
-                            IntOffset(
-                                x = 0,
-                                y = (searchTopBarHeightPx + headerOffsetPx).coerceAtLeast(0f).roundToInt()
-                            )
-                        }
+                        .padding(top = searchHistoryTopOffsetDp)
                 ) {
-             VidTubeSearchHistoryPanel(
+                    VidTubeSearchHistoryPanel(
                         historyItems = filteredSearchHistory,
                         searchInput = searchInput,
                         onSelectQuery = { selectedQuery ->
@@ -4218,171 +4183,6 @@ private fun VideosCategoryChipsRow(
         }
     }
 }
-@Composable
-private fun VidTubeSearchFiltersBar(
-    filter: SearchFilterState,
-    onFilterChanged: (SearchFilterState) -> Unit
-) {
-    val colorScheme = MaterialTheme.colorScheme
-
-    @Composable
-    fun FilterChipPill(
-        label: String,
-        selected: Boolean,
-        testTag: String,
-        onClick: () -> Unit
-    ) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = if (selected) colorScheme.primary.copy(alpha = 0.16f) else colorScheme.surfaceContainerHigh,
-            border = BorderStroke(
-                1.dp,
-                if (selected) colorScheme.primary else colorScheme.outlineVariant
-            ),
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(onClick = onClick)
-                .testTag(testTag)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    fontSize = 12.sp
-                ),
-                color = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-            )
-        }
-    }
-
-    LazyRow(
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colorScheme.surface)
-            .clipToBounds()
-            .testTag("search_filters_bar")
-    ) {
-        if (!filter.isDefault) {
-            item(key = "search_filter_reset") {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = VidTubeBrandRed.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, VidTubeBrandRed.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable { onFilterChanged(SearchFilterState()) }
-                        .testTag("search_filter_reset_chip")
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Reset search filters",
-                            tint = VidTubeBrandRed,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = "Reset",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            ),
-                            color = VidTubeBrandRed
-                        )
-                    }
-                }
-            }
-        }
-
-        // Sort By chips
-        item(key = "sort_latest") {
-            val isSelected = filter.sortBy == SearchSortBy.UPLOAD_DATE
-            FilterChipPill(
-                label = SearchSortBy.UPLOAD_DATE.label,
-                selected = isSelected,
-                testTag = "search_filter_sort_latest",
-                onClick = {
-                    onFilterChanged(
-                        filter.copy(
-                            sortBy = if (isSelected) SearchSortBy.RELEVANCE else SearchSortBy.UPLOAD_DATE
-                        )
-                    )
-                }
-            )
-        }
-        item(key = "sort_views") {
-            val isSelected = filter.sortBy == SearchSortBy.VIEW_COUNT
-            FilterChipPill(
-                label = SearchSortBy.VIEW_COUNT.label,
-                selected = isSelected,
-                testTag = "search_filter_sort_views",
-                onClick = {
-                    onFilterChanged(
-                        filter.copy(
-                            sortBy = if (isSelected) SearchSortBy.RELEVANCE else SearchSortBy.VIEW_COUNT
-                        )
-                    )
-                }
-            )
-        }
-
-        // Upload Date chips
-        listOf(
-            SearchUploadDate.TODAY,
-            SearchUploadDate.THIS_WEEK,
-            SearchUploadDate.THIS_MONTH
-        ).forEach { dateOpt ->
-            item(key = "date_${dateOpt.name}") {
-                val isSelected = filter.uploadDate == dateOpt
-                FilterChipPill(
-                    label = dateOpt.label,
-                    selected = isSelected,
-                    testTag = "search_filter_date_${dateOpt.name.lowercase()}",
-                    onClick = {
-                        onFilterChanged(
-                            filter.copy(
-                                uploadDate = if (isSelected) SearchUploadDate.ANY else dateOpt
-                            )
-                        )
-                    }
-                )
-            }
-        }
-
-        // Duration chips
-        listOf(
-            SearchDuration.SHORT,
-            SearchDuration.MEDIUM,
-            SearchDuration.LONG
-        ).forEach { durOpt ->
-            item(key = "dur_${durOpt.name}") {
-                val isSelected = filter.duration == durOpt
-                FilterChipPill(
-                    label = durOpt.label,
-                    selected = isSelected,
-                    testTag = "search_filter_dur_${durOpt.name.lowercase()}",
-                    onClick = {
-                        onFilterChanged(
-                            filter.copy(
-                                duration = if (isSelected) SearchDuration.ANY else durOpt
-                            )
-                        )
-                    }
-                )
-            }
-        }
-    }
-}
-
 
 @Composable
 private fun VidTubeMusicMoodChipsStrip(
@@ -4507,16 +4307,12 @@ fun VidMateVideoCard(
             )
         }
     }
-      val thumbnailRequest = remember(resolvedThumbnailUrl, useHdThumbnail, isGridCard) {
+    val thumbnailRequest = remember(resolvedThumbnailUrl, useHdThumbnail) {
         ImageRequest.Builder(context)
             .data(resolvedThumbnailUrl)
             .apply {
                 if (useHdThumbnail) {
-                    if (isGridCard) {
-                        size(640, 360)
-                        precision(Precision.INEXACT)
-                    }
-                    crossfade(!isGridCard)
+                    crossfade(true)
                 } else {
                     size(480, 270)
                     precision(Precision.INEXACT)
@@ -4572,26 +4368,37 @@ fun VidMateVideoCard(
                     .fillMaxWidth()
                     .height(54.dp)
                     .align(Alignment.BottomCenter)
-                    .background(ThumbnailBottomScrimBrush)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
+                        )
+                    )
+            )
+
+            val thumbnailBadgeShadow = Shadow(
+                color = Color.Black.copy(alpha = 0.75f),
+                offset = Offset(0f, 1f),
+                blurRadius = 3f
             )
 
             // Bottom-left lighter translucent badge showing view count (e.g., "14K views")
             if (item.viewCountText.isNotBlank()) {
-                Box(
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.46f),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 10.dp, bottom = 9.dp)
-                        .background(Color(0x75000000), ThumbnailBadgeShape)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = item.viewCountText,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 11.5.sp,
-                            shadow = ThumbnailBadgeShadow
+                            shadow = thumbnailBadgeShadow
                         ),
-                        color = Color.White
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
             }
@@ -4611,23 +4418,17 @@ fun VidMateVideoCard(
                 else -> ""
             }
             if (badgeLabel.isNotBlank()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isLiveCard) VidTubeBrandRed else Color.Black.copy(alpha = 0.46f),
+                    border = if (isLiveCard) {
+                        BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
+                    } else {
+                        null
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 10.dp, bottom = 9.dp)
-                        .background(
-                            if (isLiveCard) VidTubeBrandRed else Color(0x75000000),
-                            ThumbnailBadgeShape
-                        )
-                        .then(
-                            if (isLiveCard) {
-                                Modifier.border(1.dp, Color.White.copy(alpha = 0.24f), ThumbnailBadgeShape)
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
                         .testTag(
                             if (isLiveCard) {
                                 "video_live_badge_${item.videoId}"
@@ -4636,28 +4437,33 @@ fun VidMateVideoCard(
                             }
                         )
                 ) {
-                    if (isLiveCard) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(Color.White)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        if (isLiveCard) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = if (isLiveCard) FontWeight.Bold else FontWeight.SemiBold,
+                                fontSize = 11.5.sp,
+                                fontFeatureSettings = "tnum",
+                                shadow = thumbnailBadgeShadow
+                            ),
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
                     }
-                    Text(
-                        text = badgeLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = if (isLiveCard) FontWeight.Bold else FontWeight.SemiBold,
-                            fontSize = 11.5.sp,
-                            fontFeatureSettings = "tnum",
-                            shadow = ThumbnailBadgeShadow
-                        ),
-                        color = Color.White,
-                        maxLines = 1,
-                        softWrap = false
-                    )
                 }
             }
 
@@ -5227,6 +5033,8 @@ private fun ChannelAvatarBadge(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val initial = channelName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
+    var isAvatarLoaded by remember(avatarUrl) { mutableStateOf(false) }
+
     val visualAvatar: @Composable () -> Unit = {
         Box(
             contentAlignment = Alignment.Center,
@@ -5236,7 +5044,7 @@ private fun ChannelAvatarBadge(
                 .background(colorScheme.surfaceVariant)
                 .border(1.dp, colorScheme.outlineVariant, CircleShape)
         ) {
-            if (avatarUrl.isBlank()) {
+            if (avatarUrl.isBlank() || !isAvatarLoaded) {
                 Text(
                     text = initial,
                     style = MaterialTheme.typography.labelLarge.copy(
@@ -5245,7 +5053,8 @@ private fun ChannelAvatarBadge(
                     ),
                     color = colorScheme.primary
                 )
-            } else {
+            }
+            if (avatarUrl.isNotBlank()) {
                 val avatarRequest = remember(avatarUrl) {
                     ImageRequest.Builder(context)
                         .data(avatarUrl)
@@ -5258,6 +5067,8 @@ private fun ChannelAvatarBadge(
                     model = avatarRequest,
                     contentDescription = if (onClick != null) "Open $channelName channel" else channelName,
                     contentScale = ContentScale.Crop,
+                    onSuccess = { isAvatarLoaded = true },
+                    onError = { isAvatarLoaded = false },
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(CircleShape)
@@ -5531,20 +5342,12 @@ private fun NativeVideoWatchOverlay(
         val expandedPlayerTopY = 0.dp
 
         // Tablet docked mini-player anchors in the bottom-end (bottom-right) corner with widthIn(max = 400.dp) and 16.dp margin
-               val miniBarBottomMargin = if (isTablet) 16.dp else 12.dp
-        val miniBarHeight = 66.dp
-        val miniPlayerVideoWidth = 96.dp
-        val miniPlayerVideoHeight = 54.dp
-        val miniBarWidth = if (isTablet) {
-            minOf(400.dp, (containerWidth - 32.dp).coerceAtLeast(240.dp))
-        } else {
-            (containerWidth - 24.dp).coerceAtLeast(200.dp)
-        }
-        val miniBarLeftX = if (isTablet) {
-            (containerWidth - miniBarWidth - 16.dp).coerceAtLeast(16.dp)
-        } else {
-            12.dp
-        }
+                     val miniBarBottomMargin = if (isTablet) 16.dp else 14.dp
+        val miniBarWidth = if (isTablet) 240.dp else 184.dp
+        val miniBarHeight = if (isTablet) 135.dp else 104.dp
+        val miniPlayerVideoWidth = miniBarWidth
+        val miniPlayerVideoHeight = miniBarHeight
+        val miniBarLeftX = (containerWidth - miniBarWidth - 12.dp).coerceAtLeast(12.dp)
         val miniBarTopY = (containerHeight - miniBarHeight - miniBarBottomMargin).coerceAtLeast(0.dp)
         val maxVerticalDragPx = with(density) { miniBarTopY.toPx().coerceAtLeast(1f) }
         val dismissSlidePx = with(density) { 72.dp.toPx() }
@@ -6485,9 +6288,9 @@ private fun NativeVideoWatchOverlay(
         val expandedPlayerHeightPx = with(density) { resolvedExpandedHeight.toPx().coerceAtLeast(1f) }
         val miniVideoWidthPx = with(density) { miniPlayerVideoWidth.toPx().coerceAtLeast(1f) }
         val miniVideoHeightPx = with(density) { miniPlayerVideoHeight.toPx().coerceAtLeast(1f) }
-        val miniOffsetXPx = with(density) { (miniBarLeftX + 6.dp).toPx() }
-        val miniOffsetYPx = with(density) { (miniBarTopY + 6.dp).toPx() }
-        val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullscreen) {
+                val miniOffsetXPx = with(density) { miniBarLeftX.toPx() }
+        val miniOffsetYPx = with(density) { miniBarTopY.toPx() }
+val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullscreen) {
             trackedPlayerBounds.left.toFloat()
         } else {
             with(density) { expandedPlayerLeftX.toPx() }
@@ -6500,18 +6303,14 @@ private fun NativeVideoWatchOverlay(
 
         val targetScaleX = (miniVideoWidthPx / expandedPlayerWidthPx).coerceIn(0.05f, 1f)
         val targetScaleY = (miniVideoHeightPx / expandedPlayerHeightPx).coerceIn(0.05f, 1f)
-        val currentScaleX = if (isFullyMinimized) 0.01f else 1f + (targetScaleX - 1f) * miniProgress
-        val currentScaleY = if (isFullyMinimized) 0.01f else 1f + (targetScaleY - 1f) * miniProgress
+              val currentScaleX = 1f + (targetScaleX - 1f) * miniProgress
+        val currentScaleY = 1f + (targetScaleY - 1f) * miniProgress
         val currentTranslationX = expandedLeftXPx + (miniOffsetXPx - expandedLeftXPx) * miniProgress
         val currentTranslationY = expandedTopYPx + ((miniOffsetYPx - expandedTopYPx) * miniProgress) + (dismissProgress * dismissSlidePx)
         val expandedCorner = 0.dp
-        val playerCornerRadius = lerp(expandedCorner, 11.dp, miniProgress)
+        val playerCornerRadius = lerp(expandedCorner, 14.dp, miniProgress)
         val isRestingExpanded = !isFullyMinimized && miniProgress <= 0.001f && dismissProgress <= 0.001f
-        val liveVideoAlpha = when {
-            isFullyMinimized -> 0f
-            isRestingExpanded -> 1f
-            else -> (((expandFraction - 0.02f) / 0.16f).coerceIn(0f, 1f) * (1f - dismissProgress)).coerceIn(0f, 1f)
-        }
+        val liveVideoAlpha = (1f - dismissProgress).coerceIn(0f, 1f)
 
         val isCompactMiniModeForPlayer = isInPipMode || (!playerState.isFullscreen && expandFraction < 0.72f)
         val liveFullscreenTranslationYPx = when {
@@ -6604,8 +6403,8 @@ private fun NativeVideoWatchOverlay(
                     .fillMaxSize()
                     .align(Alignment.Center),
                 isCompactMiniMode = isCompactMiniModeForPlayer,
-                isFullyMinimized = isFullyMinimized,
-                onPortraitVerticalDragDelta = { deltaPx ->
+                              isFullyMinimized = false,
+  onPortraitVerticalDragDelta = { deltaPx ->
                     if (!isInPipMode) {
                         handleVerticalDragDelta(deltaPx)
                     }
@@ -6659,236 +6458,96 @@ private fun NativeVideoWatchOverlay(
         // Inside the left slot (Modifier.padding(6.dp)), renders ONLY the current video's 16:9 thumbnail (96.dp x 54.dp)
         // clipped with Modifier.clip(RoundedCornerShape(11.dp)) over an obsidian #0B0E14 placeholder.
         // Includes an inset 2.dp playback progress bar strictly inside the bottom edge of the clipped card.
-        if (!isInPipMode && !playerState.isFullscreen && expandFraction < 0.98f) {
-            val miniCardAlpha = (miniProgress * (1f - dismissProgress)).coerceIn(0f, 1f)
-            val miniMetadataAlpha = (((miniProgress - 0.16f) / 0.84f) * (1f - dismissProgress)).coerceIn(0f, 1f)
+               if (!isInPipMode && !playerState.isFullscreen && expandFraction < 0.98f) {
+            val miniOverlayAlpha = (((miniProgress - 0.25f) / 0.75f) * (1f - dismissProgress)).coerceIn(0f, 1f)
             val currentCardX = lerp(expandedPlayerLeftX, miniBarLeftX, miniProgress)
             val currentCardY = lerp(expandedPlayerTopY, miniBarTopY, miniProgress)
             val currentCardWidth = lerp(expandedPlayerWidth, miniBarWidth, miniProgress)
             val currentCardHeight = lerp(expandedPlayerHeight, miniBarHeight, miniProgress)
-            val currentCardCorner = lerp(expandedCorner, 16.dp, miniProgress)
-            val resolvedMiniThumbUrl = if (item.videoId.isNotBlank()) {
-                item.thumbnailUrl.ifBlank { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" }
-            } else {
-                item.thumbnailUrl
-            }
+            val currentCardCorner = lerp(expandedCorner, 14.dp, miniProgress)
             val isLiveInMiniPlayer = playerState.isLive || item.isLive || item.durationText.equals("LIVE", ignoreCase = true)
 
-            Surface(
-                shape = RoundedCornerShape(currentCardCorner),
-                color = colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, colorScheme.outlineVariant),
-                shadowElevation = 12.dp,
+            Box(
                 modifier = Modifier
                     .offset(x = currentCardX, y = currentCardY)
                     .size(width = currentCardWidth, height = currentCardHeight)
                     .graphicsLayer {
-                        alpha = miniCardAlpha
+                        alpha = miniOverlayAlpha
                         translationY = dismissProgress * dismissSlidePx
                     }
                     .clip(RoundedCornerShape(currentCardCorner))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(currentCardCorner))
                     .then(miniPlayerSwipeModifier)
                     .clickable(enabled = expandFraction < 0.5f) {
                         onExpandFromMiniPlayer()
                     }
                     .testTag("videos_mini_player_bar")
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(start = 6.dp, top = 6.dp, bottom = 6.dp, end = 10.dp)
-                    ) {
-                        // Left 16:9 Thumbnail-Only Slot (strict 96.dp x 54.dp, clipped to 11.dp rounded corners):
-                        // Solid Obsidian #0B0E14 placeholder + Coil AsyncImage thumbnail with ContentScale.Crop.
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(width = miniPlayerVideoWidth, height = miniPlayerVideoHeight)
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(Color(0xFF0B0E14))
-                                .testTag("mini_player_thumbnail_slot")
-                        ) {
-                            VidTubeLogoMark(
-                                modifier = Modifier.size(width = 28.dp, height = 20.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
                             )
-                            if (resolvedMiniThumbUrl.isNotBlank()) {
-                                val miniThumbRequest = remember(resolvedMiniThumbUrl) {
-                                    ImageRequest.Builder(context)
-                                        .data(resolvedMiniThumbUrl)
-                                        .size(480, 270)
-                                        .precision(Precision.INEXACT)
-                                        .crossfade(false)
-                                        .allowHardware(false)
-                                        .build()
-                                }
-                                AsyncImage(
-                                    model = miniThumbRequest,
-                                    contentDescription = item.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(11.dp))
-                                )
-                            }
-                            if (playerState.isAudioOnlyMode) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color(0xB80B0E14))
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.GraphicEq,
-                                        contentDescription = "Background Audio Active",
-                                        tint = colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
+                        )
+                )
+
+                val isBuffering = playerState.isBuffering || playerState.isExtracting
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable(enabled = !isBuffering) {
+                            NativeYouTubePlayerEngine.togglePlayPause()
                         }
-
-                        Spacer(modifier = Modifier.width(10.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .graphicsLayer { alpha = miniMetadataAlpha }
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 13.5.sp
-                                    ),
-                                    color = colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (isLiveInMiniPlayer) {
-                                        Surface(
-                                            shape = RoundedCornerShape(4.dp),
-                                            color = VidTubeBrandRed,
-                                            modifier = Modifier.testTag("mini_player_live_badge")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(5.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color.White)
-                                                )
-                                                Spacer(modifier = Modifier.width(3.dp))
-                                                Text(
-                                                    text = "LIVE",
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontFamily = JetBrainsMonoFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 9.sp
-                                                    ),
-                                                    color = Color.White
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        text = if (playerState.isAudioOnlyMode) {
-                                            "${item.channelName} • Background Audio"
-                                        } else {
-                                            item.channelName
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (playerState.isAudioOnlyMode) {
-                                            colorScheme.primary
-                                        } else {
-                                            colorScheme.onSurfaceVariant
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            // Play/Pause & Close buttons with generous 36.dp tap targets
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val isBuffering = playerState.isBuffering || playerState.isExtracting
-                                if (isBuffering) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = colorScheme.primary,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                } else {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(colorScheme.surfaceVariant)
-                                            .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                                            .clickable {
-                                                NativeYouTubePlayerEngine.togglePlayPause()
-                                            }
-                                            .testTag("mini_player_play_pause_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                            tint = colorScheme.onSurface,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(colorScheme.surfaceVariant)
-                                        .border(1.dp, colorScheme.outlineVariant, CircleShape)
-                                        .clickable(onClick = onClosePlayer)
-                                        .testTag("mini_player_close_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Close mini-player",
-                                        tint = colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
+                        .testTag("mini_player_play_pause_button")
+                ) {
+                    if (isBuffering) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
+                }
 
-                    // Inset 2.dp playback progress bar isolated in a tiny leaf composable so 500ms playback ticks
-                    // NEVER recompose NativeVideoWatchOverlay, feed grids, tablet Up Next, or Comments.
-                                       MiniPlayerProgressBar(
-                        isLive = isLiveInMiniPlayer,
-                        modifier = Modifier.align(Alignment.BottomStart)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable(onClick = onClosePlayer)
+                        .testTag("mini_player_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close mini-player",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
+
+                MiniPlayerProgressBar(
+                    isLive = isLiveInMiniPlayer,
+                    modifier = Modifier.align(Alignment.BottomStart)
+                )
             }
         }
 
