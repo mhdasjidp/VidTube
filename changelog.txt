@@ -1,1 +1,2 @@
-- Added Search Filters bar for sorting (Latest, Most Viewed), upload date (Today, This week, This month), and duration (< 4 min, 4–20 min, > 20 min)
+- Fixed tablet video grid scroll lag by eliminating per-frame header recompositions during scrolling
+- Optimized video cards with shared thumbnail overlay brushes, lightweight badges, capped grid HD decode resolution, and zero mid-scroll avatar recompositions
