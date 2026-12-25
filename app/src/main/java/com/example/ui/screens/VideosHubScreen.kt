@@ -309,6 +309,16 @@ internal fun resolveFeedGridColumns(maxWidth: Dp): Int = when {
     maxWidth < 1200.dp -> 3
     else -> 4
 }
+private val ThumbnailBottomScrimBrush = Brush.verticalGradient(
+    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
+)
+private val ThumbnailBadgeShadow = Shadow(
+    color = Color.Black.copy(alpha = 0.75f),
+    offset = Offset(0f, 1f),
+    blurRadius = 3f
+)
+private val ThumbnailBadgeShape = RoundedCornerShape(6.dp)
+
 
 private val FALLBACK_MUSIC_MOOD_CHIPS = listOf(
     MusicMoodChip(label = "All", params = ""),
@@ -2975,18 +2985,20 @@ fun VideosHubScreen(
                     !updateUiState.isPopupVisible &&
                     activeVideoCardOptions == null &&
                     saveToPlaylistTarget == null
-                val searchHistoryTopOffsetDp = with(LocalDensity.current) {
-                    (searchTopBarHeightPx + headerOffsetPx).coerceAtLeast(0f).toDp()
-                }
-                androidx.compose.animation.AnimatedVisibility(
+                       androidx.compose.animation.AnimatedVisibility(
                     visible = showSearchHistoryPanel,
                     enter = fadeIn(tween(140, easing = FastOutSlowInEasing)),
                     exit = fadeOut(tween(110, easing = FastOutSlowInEasing)),
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = searchHistoryTopOffsetDp)
+                        .offset {
+                            IntOffset(
+                                x = 0,
+                                y = (searchTopBarHeightPx + headerOffsetPx).coerceAtLeast(0f).roundToInt()
+                            )
+                        }
                 ) {
-                    VidTubeSearchHistoryPanel(
+             VidTubeSearchHistoryPanel(
                         historyItems = filteredSearchHistory,
                         searchInput = searchInput,
                         onSelectQuery = { selectedQuery ->
@@ -4495,12 +4507,16 @@ fun VidMateVideoCard(
             )
         }
     }
-    val thumbnailRequest = remember(resolvedThumbnailUrl, useHdThumbnail) {
+      val thumbnailRequest = remember(resolvedThumbnailUrl, useHdThumbnail, isGridCard) {
         ImageRequest.Builder(context)
             .data(resolvedThumbnailUrl)
             .apply {
                 if (useHdThumbnail) {
-                    crossfade(true)
+                    if (isGridCard) {
+                        size(640, 360)
+                        precision(Precision.INEXACT)
+                    }
+                    crossfade(!isGridCard)
                 } else {
                     size(480, 270)
                     precision(Precision.INEXACT)
@@ -4556,37 +4572,26 @@ fun VidMateVideoCard(
                     .fillMaxWidth()
                     .height(54.dp)
                     .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
-                        )
-                    )
-            )
-
-            val thumbnailBadgeShadow = Shadow(
-                color = Color.Black.copy(alpha = 0.75f),
-                offset = Offset(0f, 1f),
-                blurRadius = 3f
+                    .background(ThumbnailBottomScrimBrush)
             )
 
             // Bottom-left lighter translucent badge showing view count (e.g., "14K views")
             if (item.viewCountText.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color.Black.copy(alpha = 0.46f),
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 10.dp, bottom = 9.dp)
+                        .background(Color(0x75000000), ThumbnailBadgeShape)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = item.viewCountText,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 11.5.sp,
-                            shadow = thumbnailBadgeShadow
+                            shadow = ThumbnailBadgeShadow
                         ),
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        color = Color.White
                     )
                 }
             }
@@ -4606,17 +4611,23 @@ fun VidMateVideoCard(
                 else -> ""
             }
             if (badgeLabel.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isLiveCard) VidTubeBrandRed else Color.Black.copy(alpha = 0.46f),
-                    border = if (isLiveCard) {
-                        BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
-                    } else {
-                        null
-                    },
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 10.dp, bottom = 9.dp)
+                        .background(
+                            if (isLiveCard) VidTubeBrandRed else Color(0x75000000),
+                            ThumbnailBadgeShape
+                        )
+                        .then(
+                            if (isLiveCard) {
+                                Modifier.border(1.dp, Color.White.copy(alpha = 0.24f), ThumbnailBadgeShape)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                         .testTag(
                             if (isLiveCard) {
                                 "video_live_badge_${item.videoId}"
@@ -4625,33 +4636,28 @@ fun VidMateVideoCard(
                             }
                         )
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        if (isLiveCard) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-                        Text(
-                            text = badgeLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontWeight = if (isLiveCard) FontWeight.Bold else FontWeight.SemiBold,
-                                fontSize = 11.5.sp,
-                                fontFeatureSettings = "tnum",
-                                shadow = thumbnailBadgeShadow
-                            ),
-                            color = Color.White,
-                            maxLines = 1,
-                            softWrap = false
+                    if (isLiveCard) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
                     }
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = if (isLiveCard) FontWeight.Bold else FontWeight.SemiBold,
+                            fontSize = 11.5.sp,
+                            fontFeatureSettings = "tnum",
+                            shadow = ThumbnailBadgeShadow
+                        ),
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
@@ -5221,8 +5227,6 @@ private fun ChannelAvatarBadge(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val initial = channelName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "Y"
-    var isAvatarLoaded by remember(avatarUrl) { mutableStateOf(false) }
-
     val visualAvatar: @Composable () -> Unit = {
         Box(
             contentAlignment = Alignment.Center,
@@ -5232,7 +5236,7 @@ private fun ChannelAvatarBadge(
                 .background(colorScheme.surfaceVariant)
                 .border(1.dp, colorScheme.outlineVariant, CircleShape)
         ) {
-            if (avatarUrl.isBlank() || !isAvatarLoaded) {
+            if (avatarUrl.isBlank()) {
                 Text(
                     text = initial,
                     style = MaterialTheme.typography.labelLarge.copy(
@@ -5241,8 +5245,7 @@ private fun ChannelAvatarBadge(
                     ),
                     color = colorScheme.primary
                 )
-            }
-            if (avatarUrl.isNotBlank()) {
+            } else {
                 val avatarRequest = remember(avatarUrl) {
                     ImageRequest.Builder(context)
                         .data(avatarUrl)
@@ -5255,8 +5258,6 @@ private fun ChannelAvatarBadge(
                     model = avatarRequest,
                     contentDescription = if (onClick != null) "Open $channelName channel" else channelName,
                     contentScale = ContentScale.Crop,
-                    onSuccess = { isAvatarLoaded = true },
-                    onError = { isAvatarLoaded = false },
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(CircleShape)
