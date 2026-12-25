@@ -1,2 +1,1 @@
-- Fixed tablet video grid scroll lag by eliminating per-frame header recompositions during scrolling
-- Optimized video cards with shared thumbnail overlay brushes, lightweight badges, capped grid HD decode resolution, and zero mid-scroll avatar recompositions
+- Upgraded the minimized player to a YouTube-style floating 16:9 live video miniplayer with top-left Play/Pause, top-right Close, and bottom progress bar
