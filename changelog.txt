@@ -1,1 +1,2 @@
-- Adapted floating miniplayer dimensions to match portrait video aspect ratios so vertical videos no longer appear squashed
+- Replaced simulated seekbar buffer bar with real-time pre-download buffer progress directly from the video player
+- Fixed mid-playback buffering spinner not appearing during internet drops by detecting frozen video timestamps and active buffering states
