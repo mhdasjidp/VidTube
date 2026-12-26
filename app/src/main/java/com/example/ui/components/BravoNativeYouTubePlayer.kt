@@ -373,6 +373,8 @@ object NativeYouTubePlayerEngine {
     private var liveSeekToEdgeGraceUntilMs: Long = 0L
     private var liveDvrSeekPendingUntilMs: Long = 0L
     private var lastAuthoritativeLiveDvrAtMs: Long = 0L
+    private var lastObservedPositionMs: Long = -1L
+    private var lastPositionAdvancedAtMs: Long = 0L
     private var lastRealBufferedFraction: Double = -1.0
     private const val MAX_LIVE_DVR_WINDOW_SEC: Double = 43_200.0
 
@@ -383,6 +385,8 @@ object NativeYouTubePlayerEngine {
         liveSeekToEdgeGraceUntilMs = 0L
         liveDvrSeekPendingUntilMs = 0L
         lastAuthoritativeLiveDvrAtMs = 0L
+        lastObservedPositionMs = -1L
+        lastPositionAdvancedAtMs = 0L
         lastRealBufferedFraction = -1.0
         _ambientColors.value = null
     }
@@ -4305,19 +4309,26 @@ object NativeYouTubePlayerEngine {
                 } else if (isActuallyPlaying) {
                     scheduleFirstFrameSafetyTimeout(requestId)
                 }
-                if (isActuallyPlaying || (readyNow && !current.isVideoReadyForDisplay)) {
+                     if (isActuallyPlaying || (readyNow && !current.isVideoReadyForDisplay)) {
                     enforceExpandedWebViewVisibleAndOpaque()
-                }
-                if (isActuallyPlaying) {
-                    clearMidPlaybackBufferingOnMain()
-                    internalAllowPause = false
-                    webView?.userExplicitlyPaused = false
                 }
                 val isEnded = !current.isLive &&
                     durationSec.isFinite() &&
                     durationSec > 0.0 &&
                     positionSec >= durationSec - 0.4
-                val effectivePlaying = when {
+                if (isActuallyPlaying) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (lastObservedPositionMs < 0L || posMs != lastObservedPositionMs) {
+                        lastObservedPositionMs = posMs
+                        lastPositionAdvancedAtMs = nowElapsed
+                        clearMidPlaybackBufferingOnMain()
+                    } else if (readyNow && !isEnded && lastPositionAdvancedAtMs > 0L && (nowElapsed - lastPositionAdvancedAtMs) >= 1_200L) {
+                        scheduleMidPlaybackBufferingOnMain()
+                    }
+                    internalAllowPause = false
+                    webView?.userExplicitlyPaused = false
+                }
+           val effectivePlaying = when {
                     isActuallyPlaying -> true
                     webView?.userExplicitlyPaused == true || isEnded -> false
                     else -> current.isPlaying
@@ -8405,6 +8416,8 @@ object NativeYouTubePlayerEngine {
             webView.isPlayerSessionActive = true
             webView.userExplicitlyPaused = false
             webView.ensureAwakeAndVisible()
+                        lastObservedPositionMs = -1L
+            lastPositionAdvancedAtMs = SystemClock.elapsedRealtime()
             _state.value = _state.value.copy(isPlaying = true, isVideoEnded = false)
             webView.evaluateJavascript(
                 """
@@ -8690,6 +8703,8 @@ object NativeYouTubePlayerEngine {
         webView.userExplicitlyPaused = false
         webView.ensureAwakeAndVisible()
         _progressState.value = _progressState.value.copy(positionMs = 0L)
+                    lastObservedPositionMs = -1L
+            lastPositionAdvancedAtMs = SystemClock.elapsedRealtime()
         _state.value = _state.value.copy(isPlaying = true, isVideoEnded = false)
         webView.evaluateJavascript(
             """
@@ -8781,7 +8796,10 @@ object NativeYouTubePlayerEngine {
                         dur = window.bravoPlayer.getDuration() || 0;
                         var st = (typeof window.bravoPlayer.getPlayerState === 'function') ? window.bravoPlayer.getPlayerState() : -1;
                         playing = (st === 1) && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause;
-                                                if (typeof window.bravoPlayer.getVideoLoadedFraction === 'function') {
+                                            if (st === 3 && !window.__bravoUserPaused && !window.__vidtubeUserPaused && window.BravoPlayerBridge && typeof window.BravoPlayerBridge.onVideoBufferingEvent === 'function') {
+                            window.BravoPlayerBridge.onVideoBufferingEvent(true);
+                        }
+                            if (typeof window.bravoPlayer.getVideoLoadedFraction === 'function') {
                             loadedFrac = window.bravoPlayer.getVideoLoadedFraction();
                         }
                     } catch (e) {}
