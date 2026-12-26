@@ -373,6 +373,7 @@ object NativeYouTubePlayerEngine {
     private var liveSeekToEdgeGraceUntilMs: Long = 0L
     private var liveDvrSeekPendingUntilMs: Long = 0L
     private var lastAuthoritativeLiveDvrAtMs: Long = 0L
+    private var lastRealBufferedFraction: Double = -1.0
     private const val MAX_LIVE_DVR_WINDOW_SEC: Double = 43_200.0
 
     private fun resetLiveAnchorState() {
@@ -382,6 +383,7 @@ object NativeYouTubePlayerEngine {
         liveSeekToEdgeGraceUntilMs = 0L
         liveDvrSeekPendingUntilMs = 0L
         lastAuthoritativeLiveDvrAtMs = 0L
+        lastRealBufferedFraction = -1.0
         _ambientColors.value = null
     }
 
@@ -4185,6 +4187,25 @@ object NativeYouTubePlayerEngine {
                 )
             }
         }
+        @JavascriptInterface
+        fun onBufferedFractionChanged(bufferedFraction: Double, requestId: Long) {
+            mainHandler.post {
+                if (requestId > 0L && requestId != currentPlaybackRequestId) return@post
+                if (!bufferedFraction.isFinite() || bufferedFraction < 0.0) return@post
+                val clamped = bufferedFraction.coerceIn(0.0, 1.0)
+                lastRealBufferedFraction = clamped
+                val current = _state.value
+                val currentProgress = _progressState.value
+                if (!current.isLive && currentProgress.durationMs > 0L) {
+                    val realBufferedMs = (currentProgress.durationMs * clamped).toLong()
+                        .coerceIn(currentProgress.positionMs, currentProgress.durationMs)
+                    if (realBufferedMs != currentProgress.bufferedMs) {
+                        _progressState.value = currentProgress.copy(bufferedMs = realBufferedMs)
+                    }
+                }
+            }
+        }
+
 
         @JavascriptInterface
         fun onProgress(positionSec: Double, durationSec: Double) {
@@ -4216,14 +4237,15 @@ object NativeYouTubePlayerEngine {
                     } else {
                         durMs
                     }
-                    val bufferedMs = if (current.isLive) {
+                                      val bufferedMs = if (current.isLive) {
                         effectiveDurMs
-                    } else if (effectiveDurMs > 0L) {
-                        (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
+                    } else if (effectiveDurMs > 0L && lastRealBufferedFraction >= 0.0) {
+                        (effectiveDurMs * lastRealBufferedFraction).toLong()
+                            .coerceIn(posMs, effectiveDurMs)
                     } else {
-                        0L
+                        posMs
                     }
-                    _progressState.value = PlaybackProgressState(
+  _progressState.value = PlaybackProgressState(
                         positionMs = posMs,
                         durationMs = effectiveDurMs,
                         bufferedMs = bufferedMs,
@@ -4324,14 +4346,15 @@ object NativeYouTubePlayerEngine {
                     } else {
                         durMs
                     }
-                    val bufferedMs = if (current.isLive) {
+                                       val bufferedMs = if (current.isLive) {
                         effectiveDurMs
-                    } else if (effectiveDurMs > 0L) {
-                        (posMs + (effectiveDurMs * 0.14).toLong()).coerceIn(posMs, effectiveDurMs)
+                    } else if (effectiveDurMs > 0L && lastRealBufferedFraction >= 0.0) {
+                        (effectiveDurMs * lastRealBufferedFraction).toLong()
+                            .coerceIn(posMs, effectiveDurMs)
                     } else {
-                        0L
+                        posMs
                     }
-                    _progressState.value = PlaybackProgressState(
+ _progressState.value = PlaybackProgressState(
                         positionMs = posMs,
                         durationMs = effectiveDurMs,
                         bufferedMs = bufferedMs,
@@ -8738,6 +8761,7 @@ object NativeYouTubePlayerEngine {
                 var dur = 0;
                 var playing = false;
                 var matchesTarget = true;
+                var loadedFrac = -1;
                 var v = document.querySelector('video');
                 if (window.bravoPlayer && typeof window.bravoPlayer.getCurrentTime === 'function') {
                     try {
@@ -8757,6 +8781,9 @@ object NativeYouTubePlayerEngine {
                         dur = window.bravoPlayer.getDuration() || 0;
                         var st = (typeof window.bravoPlayer.getPlayerState === 'function') ? window.bravoPlayer.getPlayerState() : -1;
                         playing = (st === 1) && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause;
+                                                if (typeof window.bravoPlayer.getVideoLoadedFraction === 'function') {
+                            loadedFrac = window.bravoPlayer.getVideoLoadedFraction();
+                        }
                     } catch (e) {}
                 } else if (v) {
                     if (window.__bravoExpectedVideoId) {
@@ -8767,9 +8794,22 @@ object NativeYouTubePlayerEngine {
                     cur = v.currentTime || 0;
                     dur = v.duration || 0;
                     playing = !v.paused && !v.ended && !window.__bravoUserPaused && !window.__vidtubeUserPaused && !window.__vidtubeFadingOutToPause;
+                                        if (v.buffered && v.buffered.length > 0 && dur > 0 && isFinite(dur)) {
+                        var bufEnd = 0;
+                        for (var bi = 0; bi < v.buffered.length; bi++) {
+                            if (v.buffered.start(bi) <= cur + 0.5 && v.buffered.end(bi) >= bufEnd) {
+                                bufEnd = v.buffered.end(bi);
+                            }
+                        }
+                        if (bufEnd <= 0) bufEnd = v.buffered.end(v.buffered.length - 1);
+                        loadedFrac = Math.max(0, Math.min(1, bufEnd / dur));
+                    }
                 }
                 if (matchesTarget && window.BravoPlayerBridge) {
                     window.BravoPlayerBridge.onProgressWithState(cur, dur, playing, activeReqId);
+                                        if (isFinite(loadedFrac) && loadedFrac >= 0 && typeof window.BravoPlayerBridge.onBufferedFractionChanged === 'function') {
+                        window.BravoPlayerBridge.onBufferedFractionChanged(loadedFrac, activeReqId);
+                    }
                 }
                 if (matchesTarget && (window.__vidtubeIsLive === true || ${_state.value.isLive || _state.value.stream?.isLive == true})) {
                     var queriedIframe = false;
@@ -11900,12 +11940,12 @@ private fun BravoPlayerBottomSeekbarSection(
     val bufferedFraction = if (isLive) {
         1f
     } else if (progressState.durationMs > 0L) {
-        val rawBuffered = if (progressState.bufferedMs > 0L) {
+             val rawBuffered = if (progressState.bufferedMs > 0L) {
             progressState.bufferedMs.toFloat() / progressState.durationMs.toFloat()
         } else {
-            sliderFraction + 0.14f
+            sliderFraction
         }
-        rawBuffered.coerceIn(sliderFraction, 1f)
+   rawBuffered.coerceIn(sliderFraction, 1f)
     } else {
         0f
     }
