@@ -1,1 +1,1 @@
-- Upgraded the minimized player to a YouTube-style floating 16:9 live video miniplayer with top-left Play/Pause, top-right Close, and bottom progress bar
+- Adapted floating miniplayer dimensions to match portrait video aspect ratios so vertical videos no longer appear squashed
