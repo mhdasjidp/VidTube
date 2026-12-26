@@ -5343,8 +5343,19 @@ private fun NativeVideoWatchOverlay(
 
         // Tablet docked mini-player anchors in the bottom-end (bottom-right) corner with widthIn(max = 400.dp) and 16.dp margin
                      val miniBarBottomMargin = if (isTablet) 16.dp else 14.dp
-        val miniBarWidth = if (isTablet) 240.dp else 184.dp
-        val miniBarHeight = if (isTablet) 135.dp else 104.dp
+                val expandedAspect = (expandedPlayerWidth.value / expandedPlayerHeight.value.coerceAtLeast(1f))
+            .coerceIn(0.56f, 2.2f)
+        val miniBarWidth = if (playerState.isPortraitVideo) {
+            val portraitHeight = if (isTablet) 210.dp else 168.dp
+            (portraitHeight * expandedAspect).coerceIn(96.dp, if (isTablet) 180.dp else 148.dp)
+        } else {
+            if (isTablet) 240.dp else 184.dp
+        }
+        val miniBarHeight = if (playerState.isPortraitVideo) {
+            (miniBarWidth / expandedAspect).coerceAtLeast(112.dp)
+        } else {
+            if (isTablet) 135.dp else 104.dp
+        }
         val miniPlayerVideoWidth = miniBarWidth
         val miniPlayerVideoHeight = miniBarHeight
         val miniBarLeftX = (containerWidth - miniBarWidth - 12.dp).coerceAtLeast(12.dp)
