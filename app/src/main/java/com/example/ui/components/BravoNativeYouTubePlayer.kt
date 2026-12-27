@@ -3147,8 +3147,8 @@ object NativeYouTubePlayerEngine {
             var lastAmbientC1 = 0;
             var lastAmbientC2 = 0;
             setInterval(function() {
-    if (ambientBlocked || document.hidden) return;
-                var v = getActiveVideo();
+                    if (ambientBlocked || window.__vidtubeAmbientActive !== true) return;
+            var v = getActiveVideo();
                 if (!v || v.paused || v.ended || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
                 try {
                     if (!ambientCanvas) {
@@ -3232,6 +3232,11 @@ object NativeYouTubePlayerEngine {
                         }
                         return;
                     }
+                                        if (data && typeof data.__vidtubeSetAmbientActive === 'boolean') {
+                        window.__vidtubeAmbientActive = data.__vidtubeSetAmbientActive;
+                        return;
+                    }
+
                                        if (data && data.__vidtubeSetAudioTrackCommand === true) {
                         if (typeof window.__vidtubeSetAudioTrack === 'function') {
                             window.__vidtubeSetAudioTrack(data.index);
@@ -8282,6 +8287,26 @@ object NativeYouTubePlayerEngine {
             _state.value = current.copy(ambientModeEnabled = enabled)
         }
     }
+    fun setAmbientSamplingActive(active: Boolean) {
+        playerWebView?.evaluateJavascript(
+            """
+            (function() {
+                window.__vidtubeAmbientActive = $active;
+                try {
+                    var frames = document.querySelectorAll('iframe');
+                    var msg = JSON.stringify({ __vidtubeSetAmbientActive: $active });
+                    for (var i = 0; i < frames.length; i++) {
+                        if (frames[i] && frames[i].contentWindow) {
+                            frames[i].contentWindow.postMessage(msg, '*');
+                        }
+                    }
+                } catch (_) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
 
     fun toggleAmbientMode(context: Context) {
         ensurePrefsLoaded(context)
@@ -9333,14 +9358,34 @@ fun BravoNativeYouTubePlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val isLifecycleStarted = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val shouldSampleAmbient = isLifecycleStarted &&
+        playerState.ambientModeEnabled &&
+        playerState.isPlaying &&
+        !playerState.isFullscreen &&
+        !playerState.isAudioOnlyMode &&
+        !isCompactMiniMode &&
+        !isFullyMinimized
+    LaunchedEffect(shouldSampleAmbient, playerState.videoId) {
+        NativeYouTubePlayerEngine.setAmbientSamplingActive(shouldSampleAmbient)
+    }
 
     // Poll progress & live play/pause state every 500ms ONLY while Activity lifecycle is at least STARTED (foreground).
     // Automatically pauses all JS bridge polling when backgrounded to eliminate main-thread/IPC storms.
-    LaunchedEffect(playerState.stream?.videoId, playerState.playbackRequestId, isLifecycleStarted) {
+    LaunchedEffect(
+        playerState.stream?.videoId,
+        playerState.playbackRequestId,
+        isLifecycleStarted,
+        playerState.isPlaying,
+        playerState.isBuffering,
+        controlsVisible,
+        isCompactMiniMode
+    ) {
         if (!isLifecycleStarted) return@LaunchedEffect
+        if (!playerState.isPlaying && !playerState.isBuffering) return@LaunchedEffect
+        val pollIntervalMs = if (controlsVisible || isCompactMiniMode) 500L else 1500L
         while (isLifecycleStarted) {
             NativeYouTubePlayerEngine.refreshProgressIfPlayingInForeground()
-            delay(500L)
+            delay(pollIntervalMs)
         }
     }
 
