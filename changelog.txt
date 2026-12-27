@@ -1,2 +1,2 @@
-- Replaced simulated seekbar buffer bar with real-time pre-download buffer progress directly from the video player
-- Fixed mid-playback buffering spinner not appearing during internet drops by detecting frozen video timestamps and active buffering states
+- Reduced battery usage by pausing Ambient Mode frame sampling whenever the video details card is hidden (fullscreen, miniplayer, background, or screen off)
+- Eliminated idle JS polling when paused and throttled background seekbar polling when player controls are hidden
