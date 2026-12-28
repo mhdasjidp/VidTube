@@ -1,1 +1,2 @@
 - Removed all fallback "Trending" badges from video thumbnails so only real view counts are shown
+- Fixed invisible background playback after exiting VidTube with the Back key by stopping the player and closing the app cleanly
