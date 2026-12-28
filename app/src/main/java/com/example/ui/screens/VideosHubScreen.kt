@@ -4381,18 +4381,21 @@ fun VidMateVideoCard(
                 blurRadius = 3f
             )
 
-            // Bottom-left lighter translucent badge showing view count (e.g., "14K views")
-            if (item.viewCountText.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color.Black.copy(alpha = 0.46f),
+                  // Bottom-left lighter translucent badge showing view count (e.g., "14K views")
+            val displayViewCount = item.viewCountText.trim().takeUnless {
+                it.equals("Trending", ignoreCase = true)
+            }.orEmpty()
+            if (displayViewCount.isNotBlank()) {
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 10.dp, bottom = 9.dp)
+                        .background(Color(0x75000000), ThumbnailBadgeShape)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = item.viewCountText,
-                        style = MaterialTheme.typography.labelSmall.copy(
+                        text = displayViewCount,
+                  style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 11.5.sp,
                             shadow = thumbnailBadgeShadow
