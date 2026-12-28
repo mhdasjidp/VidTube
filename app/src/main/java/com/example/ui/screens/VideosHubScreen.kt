@@ -1972,9 +1972,7 @@ fun VideosHubScreen(
         }
     }
     BackHandler(
-        enabled = !isPlayerFullscreen &&
-            !authState.isSignInWebViewVisible &&
-            (isSearchFocused || activeVideoCardOptions != null || updateUiState.isPopupVisible || saveToPlaylistTarget != null || authState.isAccountCardVisible || isAllChannelsOverlayOpen || isCommentsPanelOpen || !isStandaloneVideosApp || isWatchSheetExpanded || isPlayerMostlyExpanded || activeChannelTarget != null || selectedSubscribedChannel != null || (selectedCategory == VideoFeedCategory.WATCH_LATER && watchLaterSubTab == WatchLaterSubTab.MY_PLAYLISTS && selectedLocalPlaylistId != null) || activeSearchQuery.isNotEmpty() || isFeedScrolledDown)
+        enabled = !isPlayerFullscreen && !authState.isSignInWebViewVisible
     ) {
         when {
             isSearchFocused -> {
@@ -2024,12 +2022,22 @@ fun VideosHubScreen(
             isFeedScrolledDown -> {
                 scrollFeedToTopRef.scrollToTop()
             }
-            else -> {
+                       else -> {
                 if (!isStandaloneVideosApp) {
                     onBackToBrowser()
+                } else {
+                    extractionJob?.cancel()
+                    relatedVideosJob?.cancel()
+                    musicUpNextAvatarResolutionJob?.cancel()
+                    commentsJob?.cancel()
+                    commentsPaginationJob?.cancel()
+                    NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
+                    activeWatchItem = null
+                    isWatchSheetExpanded = false
+                    (context as? android.app.Activity)?.finishAndRemoveTask()
                 }
             }
-        }
+       }
     }
 
     val isPipFullBleed = (isInPipMode || isTransitioningToPip) && activeWatchItem != null
