@@ -4398,8 +4398,8 @@ fun VidMateVideoCard(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 10.dp, bottom = 9.dp)
-                        .background(Color(0x75000000), ThumbnailBadgeShape)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                             .background(Color(0x75000000), RoundedCornerShape(6.dp))
+   .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = displayViewCount,
