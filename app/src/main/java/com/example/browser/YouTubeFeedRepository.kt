@@ -3276,7 +3276,7 @@ object YouTubeFeedRepository {
             channelAvatarUrl = normalizeImageUrl(avatarUrl),
             thumbnailUrl = thumbUrl.ifBlank { "https://i.ytimg.com/vi/$contentId/hqdefault.jpg" },
             durationText = durationText,
-            viewCountText = viewCountText.ifBlank { "Trending" },
+            viewCountText = viewCountText,
             publishedTimeText = publishedTimeText,
             isLive = isLive,
             channelId = channelId
