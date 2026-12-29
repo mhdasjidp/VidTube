@@ -1,1 +1,2 @@
-- Added an Auto-Clear Cache on Exit toggle in Settings to automatically wipe thumbnail and temporary cache when closing VidTube with the Back key
+- Upgraded Account & Settings to a full-screen page with a sticky top bar
+- Organized settings into Playback & Controls, Audio & Data, and App & Storage sections
