@@ -2034,6 +2034,9 @@ fun VideosHubScreen(
                     NativeYouTubePlayerEngine.releaseOrHideForTab(VIDEOS_HUB_VIRTUAL_TAB_ID)
                     activeWatchItem = null
                     isWatchSheetExpanded = false
+                                      if (MainActivity.isAutoClearCacheOnExitEnabled(context)) {
+                        MainActivity.clearAppCacheSafely(context)
+                    }
                     (context as? android.app.Activity)?.finishAndRemoveTask()
                 }
             }
