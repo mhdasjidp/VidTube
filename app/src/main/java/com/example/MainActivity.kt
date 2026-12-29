@@ -196,6 +196,7 @@ class MainActivity : ComponentActivity() {
         _pipEnabledState.value = isPipEnabled(applicationContext)
         _hdThumbnailsEnabledState.value = isHdThumbnailsEnabled(applicationContext)
         _autoplayNextEnabledState.value = isAutoplayNextEnabled(applicationContext)
+                _autoClearCacheOnExitState.value = isAutoClearCacheOnExitEnabled(applicationContext)
                 handleUpdateNotificationIntent(intent)
         handleExternalYouTubeIntent(intent)
 
@@ -797,6 +798,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_HD_THUMBNAILS_ENABLED = "hd_thumbnails_enabled"
         private const val KEY_AUTOPLAY_NEXT_ENABLED = "autoplay_next_enabled"
         private const val KEY_BACKGROUND_AUDIO_ENABLED = "background_audio_enabled"
+        private const val KEY_AUTO_CLEAR_CACHE_ON_EXIT = "auto_clear_cache_on_exit"
 
         const val ACTION_PIP_TOGGLE_PLAY_PAUSE = "com.example.vidtube.action.PIP_TOGGLE_PLAY_PAUSE"
         const val ACTION_PIP_NEXT = "com.example.vidtube.action.PIP_NEXT"
@@ -813,6 +815,9 @@ class MainActivity : ComponentActivity() {
 
         private val _autoplayNextEnabledState = MutableStateFlow(true)
         val autoplayNextEnabledState: StateFlow<Boolean> = _autoplayNextEnabledState.asStateFlow()
+
+        private val _autoClearCacheOnExitState = MutableStateFlow(false)
+        val autoClearCacheOnExitState: StateFlow<Boolean> = _autoClearCacheOnExitState.asStateFlow()
 
         private val _isInPictureInPictureModeFlow = MutableStateFlow(false)
         val isInPictureInPictureModeFlow: StateFlow<Boolean> = _isInPictureInPictureModeFlow.asStateFlow()
@@ -874,6 +879,36 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putBoolean(KEY_AUTOPLAY_NEXT_ENABLED, enabled).apply()
             _autoplayNextEnabledState.value = enabled
         }
+        fun isAutoClearCacheOnExitEnabled(context: Context): Boolean {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_AUTO_CLEAR_CACHE_ON_EXIT, false)
+            _autoClearCacheOnExitState.value = enabled
+            return enabled
+        }
+
+        fun setAutoClearCacheOnExitEnabled(context: Context, enabled: Boolean) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_AUTO_CLEAR_CACHE_ON_EXIT, enabled).apply()
+            _autoClearCacheOnExitState.value = enabled
+        }
+
+        fun clearAppCacheSafely(context: Context) {
+            val appContext = context.applicationContext
+            runCatching { Coil.imageLoader(appContext).memoryCache?.clear() }
+            Thread {
+                runCatching {
+                    appContext.cacheDir?.listFiles()?.forEach { file ->
+                        file.deleteRecursively()
+                    }
+                }
+                runCatching {
+                    appContext.externalCacheDir?.listFiles()?.forEach { file ->
+                        file.deleteRecursively()
+                    }
+                }
+            }.start()
+        }
+
 
         fun isBackgroundAudioEnabled(context: Context): Boolean {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
