@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DataSaverOn
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
@@ -360,6 +361,7 @@ fun VidTubeOptionalAccountCardOverlay(
     val pipEnabled by MainActivity.pipEnabledState.collectAsStateWithLifecycle()
     val hdThumbnailsEnabled by MainActivity.hdThumbnailsEnabledState.collectAsStateWithLifecycle()
     val autoplayNextEnabled by MainActivity.autoplayNextEnabledState.collectAsStateWithLifecycle()
+        val autoClearCacheOnExit by MainActivity.autoClearCacheOnExitState.collectAsStateWithLifecycle()
     val resumePlaybackEnabled by WatchProgressStore.resumeEnabled.collectAsStateWithLifecycle()
 
     LaunchedEffect(context) {
@@ -367,6 +369,7 @@ fun VidTubeOptionalAccountCardOverlay(
         MainActivity.isPipEnabled(context)
         MainActivity.isHdThumbnailsEnabled(context)
         MainActivity.isAutoplayNextEnabled(context)
+    MainActivity.isAutoClearCacheOnExitEnabled(context)
         WatchProgressStore.initialize(context)
         WatchProgressStore.isResumePlaybackEnabled(context)
     }
@@ -1405,6 +1408,83 @@ fun VidTubeOptionalAccountCardOverlay(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
+                // Auto-Clear Cache on Exit toggle inside the Account / Settings sheet
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        1.dp,
+                        if (autoClearCacheOnExit) {
+                            ShieldEmerald.copy(alpha = 0.45f)
+                        } else {
+                            colorScheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            MainActivity.setAutoClearCacheOnExitEnabled(
+                                context,
+                                !autoClearCacheOnExit
+                            )
+                        }
+                        .testTag("vidtube_auto_clear_cache_row")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = if (autoClearCacheOnExit) ShieldEmerald else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Clear Cache on Exit",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Automatically clear thumbnail & temporary cache when exiting with Back key",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = autoClearCacheOnExit,
+                            onCheckedChange = { enabled ->
+                                MainActivity.setAutoClearCacheOnExitEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ShieldEmerald
+                            ),
+                            modifier = Modifier.testTag("vidtube_auto_clear_cache_switch")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
 
                 // Compact "Background Audio Stability" status row inside the Account / Settings sheet
                 Surface(
