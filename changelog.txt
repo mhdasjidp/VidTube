@@ -1,2 +1,1 @@
-- Removed all fallback "Trending" badges from video thumbnails so only real view counts are shown
-- Fixed invisible background playback after exiting VidTube with the Back key by stopping the player and closing the app cleanly
+- Added an Auto-Clear Cache on Exit toggle in Settings to automatically wipe thumbnail and temporary cache when closing VidTube with the Back key
