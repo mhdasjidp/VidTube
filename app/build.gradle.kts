@@ -144,6 +144,7 @@ dependencies {
   implementation("androidx.media:media:1.7.0")
   implementation(libs.coil.compose)
   implementation(libs.firebase.messaging)
+  implementation("com.google.firebase:firebase-analytics")
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
   testImplementation(libs.androidx.compose.ui.test.junit4)
@@ -394,5 +395,4 @@ val ensureDebugKeystore = tasks.register<EnsureDebugKeystoreTask>("ensureDebugKe
 tasks.matching { it.name == "preBuild" }.configureEach {
   dependsOn(ensureDebugKeystore)
 }
-
 
