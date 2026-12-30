@@ -2281,6 +2281,11 @@ fun VideosHubScreen(
                                             .fillMaxSize()
                                             .testTag("videos_hub_pull_to_refresh")
                                     ) {
+                                                                              val isHistoryFeedActive = selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()
+                                        val groupedHistorySections = remember(feedItems, isHistoryFeedActive) {
+                                            if (isHistoryFeedActive) groupHistoryItemsByDate(feedItems) else emptyList()
+                                        }
+
                                         if (isTabletGrid) {
                                             val feedGridState = rememberLazyGridState()
                                             SideEffect {
@@ -2347,29 +2352,76 @@ fun VideosHubScreen(
                                                     .clipToBounds()
                                                     .testTag("videos_hub_tablet_grid")
                                             ) {
-                                                                                                itemsIndexed(
-                                                    items = feedItems,
-                                                    key = { _, item -> "grid_video_${item.videoId}" },
-                                                    contentType = { _, _ ->
-                                                        if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
-                                                            "history_row_card"
-                                                        } else {
-                                                            "video_card"
+                                                                                                                                            if (isHistoryFeedActive) {
+                                                    groupedHistorySections.forEachIndexed { groupIdx, (dateLabel, groupItems) ->
+                                                        item(
+                                                            key = "grid_history_date_${groupIdx}_$dateLabel",
+                                                            contentType = "history_date_header",
+                                                            span = { GridItemSpan(maxLineSpan) }
+                                                        ) {
+                                                            HistoryDateSectionHeader(dateLabel = dateLabel)
+                                                        }
+                                                        itemsIndexed(
+                                                            items = groupItems,
+                                                            key = { _, item -> "grid_video_${item.videoId}" },
+                                                            contentType = { _, _ -> "history_row_card" }
+                                                        ) { _, item ->
+                                                            HistoryVideoRowCard(
+                                                                item = item,
+                                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                                onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                                onPlayNext = if (activeWatchItem != null) {
+                                                                    { enqueuePlayNext(item) }
+                                                                } else {
+                                                                    null
+                                                                },
+                                                                onSaveToPlaylist = {
+                                                                    saveToPlaylistTarget = item to false
+                                                                },
+                                                                onCopyLink = {
+                                                                    copyYouTubeLink(context, item.videoId)
+                                                                    onShowStatusNotice("Copied YouTube link to clipboard")
+                                                                },
+                                                                onShareVideo = {
+                                                                    shareYouTubeVideo(context, item)
+                                                                },
+                                                                onChannelClick = {
+                                                                    openChannelPage(
+                                                                        ChannelTarget(
+                                                                            channelId = item.channelId,
+                                                                            channelName = item.channelName,
+                                                                            avatarUrl = item.channelAvatarUrl,
+                                                                            fallbackVideoId = item.videoId
+                                                                        )
+                                                                    )
+                                                                },
+                                                                onNotInterested = { handleNotInterested(item) },
+                                                                onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                                watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                                hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                            )
                                                         }
                                                     }
-                                                ) { _, item ->
-                                                    if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
-                                                        HistoryVideoRowCard(
+                                                } else {
+                                                    itemsIndexed(
+                                                        items = feedItems,
+                                                        key = { _, item -> "grid_video_${item.videoId}" },
+                                                        contentType = { _, _ -> "video_card" }
+                                                    ) { _, item ->
+                                                        VidMateVideoCard(
                                                             item = item,
                                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
                                                             onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                                            onPlayNext = if (activeWatchItem != null) {
+                                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
                                                                 { enqueuePlayNext(item) }
                                                             } else {
                                                                 null
                                                             },
                                                             onSaveToPlaylist = {
-                                                                saveToPlaylistTarget = item to false
+                                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
+                                                            },
+                                                            onOpenInBrowserTab = {
+                                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
                                                             },
                                                             onCopyLink = {
                                                                 copyYouTubeLink(context, item.videoId)
@@ -2388,51 +2440,13 @@ fun VideosHubScreen(
                                                                     )
                                                                 )
                                                             },
+                                                            isGridCard = true,
                                                             onNotInterested = { handleNotInterested(item) },
                                                             onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
                                                             hdThumbnailsEnabled = hdThumbnailsEnabled
                                                         )
-                                                    } else {
-                                                    VidMateVideoCard(
-                                                        item = item,
-                                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                                        onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
-                                                            { enqueuePlayNext(item) }
-                                                        } else {
-                                                            null
-                                                        },
-                                                        onSaveToPlaylist = {
-                                                            saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
-                                                        },
-                                                        onOpenInBrowserTab = {
-                                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                                        },
-                                                        onCopyLink = {
-                                                            copyYouTubeLink(context, item.videoId)
-                                                            onShowStatusNotice("Copied YouTube link to clipboard")
-                                                        },
-                                                        onShareVideo = {
-                                                            shareYouTubeVideo(context, item)
-                                                        },
-                                                        onChannelClick = {
-                                                            openChannelPage(
-                                                                ChannelTarget(
-                                                                    channelId = item.channelId,
-                                                                    channelName = item.channelName,
-                                                                    avatarUrl = item.channelAvatarUrl,
-                                                                    fallbackVideoId = item.videoId
-                                                                )
-                                                            )
-                                                        },
-                                                        isGridCard = true,
-                                                                                                                onNotInterested = { handleNotInterested(item) },
-                                                        onDontRecommendChannel = { handleDontRecommendChannel(item) },
-                                                        avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                       watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
-                                                                                                                hdThumbnailsEnabled = hdThumbnailsEnabled
-                                                    )
                                                     }
                                                 }
 
@@ -2520,29 +2534,75 @@ fun VideosHubScreen(
                                                     .clipToBounds()
                                                     .testTag("videos_hub_phone_list")
                                             ) {
-                                                                                                itemsIndexed(
-                                                    items = feedItems,
-                                                    key = { _, item -> "phone_video_${item.videoId}" },
-                                                    contentType = { _, _ ->
-                                                        if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
-                                                            "history_row_card"
-                                                        } else {
-                                                            "video_card"
+                                                                                                                                                if (isHistoryFeedActive) {
+                                                    groupedHistorySections.forEachIndexed { groupIdx, (dateLabel, groupItems) ->
+                                                        item(
+                                                            key = "phone_history_date_${groupIdx}_$dateLabel",
+                                                            contentType = "history_date_header"
+                                                        ) {
+                                                            HistoryDateSectionHeader(dateLabel = dateLabel)
+                                                        }
+                                                        itemsIndexed(
+                                                            items = groupItems,
+                                                            key = { _, item -> "phone_video_${item.videoId}" },
+                                                            contentType = { _, _ -> "history_row_card" }
+                                                        ) { _, item ->
+                                                            HistoryVideoRowCard(
+                                                                item = item,
+                                                                onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
+                                                                onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
+                                                                onPlayNext = if (activeWatchItem != null) {
+                                                                    { enqueuePlayNext(item) }
+                                                                } else {
+                                                                    null
+                                                                },
+                                                                onSaveToPlaylist = {
+                                                                    saveToPlaylistTarget = item to false
+                                                                },
+                                                                onCopyLink = {
+                                                                    copyYouTubeLink(context, item.videoId)
+                                                                    onShowStatusNotice("Copied YouTube link to clipboard")
+                                                                },
+                                                                onShareVideo = {
+                                                                    shareYouTubeVideo(context, item)
+                                                                },
+                                                                onChannelClick = {
+                                                                    openChannelPage(
+                                                                        ChannelTarget(
+                                                                            channelId = item.channelId,
+                                                                            channelName = item.channelName,
+                                                                            avatarUrl = item.channelAvatarUrl,
+                                                                            fallbackVideoId = item.videoId
+                                                                        )
+                                                                    )
+                                                                },
+                                                                onNotInterested = { handleNotInterested(item) },
+                                                                onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                                watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
+                                                                hdThumbnailsEnabled = hdThumbnailsEnabled
+                                                            )
                                                         }
                                                     }
-                                                ) { _, item ->
-                                                    if (selectedCategory == VideoFeedCategory.HISTORY && activeSearchQuery.isEmpty()) {
-                                                        HistoryVideoRowCard(
+                                                } else {
+                                                    itemsIndexed(
+                                                        items = feedItems,
+                                                        key = { _, item -> "phone_video_${item.videoId}" },
+                                                        contentType = { _, _ -> "video_card" }
+                                                    ) { _, item ->
+                                                        VidMateVideoCard(
                                                             item = item,
                                                             onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
                                                             onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                                            onPlayNext = if (activeWatchItem != null) {
+                                                            onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
                                                                 { enqueuePlayNext(item) }
                                                             } else {
                                                                 null
                                                             },
                                                             onSaveToPlaylist = {
-                                                                saveToPlaylistTarget = item to false
+                                                                saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
+                                                            },
+                                                            onOpenInBrowserTab = {
+                                                                handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
                                                             },
                                                             onCopyLink = {
                                                                 copyYouTubeLink(context, item.videoId)
@@ -2563,48 +2623,10 @@ fun VideosHubScreen(
                                                             },
                                                             onNotInterested = { handleNotInterested(item) },
                                                             onDontRecommendChannel = { handleDontRecommendChannel(item) },
+                                                            avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
                                                             watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
                                                             hdThumbnailsEnabled = hdThumbnailsEnabled
                                                         )
-                                                    } else {
-                                                    VidMateVideoCard(
-                                                        item = item,
-                                                        onPlayVideo = { startNativeVideoPlayback(item, audioOnly = false) },
-                                                        onPlayAudioBackground = { startNativeVideoPlayback(item, audioOnly = true) },
-                                                        onPlayNext = if (selectedCategory == VideoFeedCategory.MUSIC || activeWatchItem != null) {
-                                                            { enqueuePlayNext(item) }
-                                                        } else {
-                                                            null
-                                                        },
-                                                        onSaveToPlaylist = {
-                                                            saveToPlaylistTarget = item to (selectedCategory == VideoFeedCategory.MUSIC)
-                                                        },
-                                                        onOpenInBrowserTab = {
-                                                            handleOpenInBrowser("https://m.youtube.com/watch?v=${item.videoId}")
-                                                        },
-                                                        onCopyLink = {
-                                                            copyYouTubeLink(context, item.videoId)
-                                                            onShowStatusNotice("Copied YouTube link to clipboard")
-                                                        },
-                                                        onShareVideo = {
-                                                            shareYouTubeVideo(context, item)
-                                                        },
-                                                        onChannelClick = {
-                                                            openChannelPage(
-                                                                ChannelTarget(
-                                                                    channelId = item.channelId,
-                                                                    channelName = item.channelName,
-                                                                    avatarUrl = item.channelAvatarUrl,
-                                                                    fallbackVideoId = item.videoId
-                                                                )
-                                                            )
-                                                        },
-                                                                                                                onNotInterested = { handleNotInterested(item) },
-                                                        onDontRecommendChannel = { handleDontRecommendChannel(item) },
-                                                        avatarSizeDp = if (selectedCategory == VideoFeedCategory.MUSIC) 36 else 38,
-                                                       watchedProgress = watchedProgressMap[item.videoId] ?: 0f,
-                                                                                                               hdThumbnailsEnabled = hdThumbnailsEnabled
-                                                    )
                                                     }
                                                 }
 
