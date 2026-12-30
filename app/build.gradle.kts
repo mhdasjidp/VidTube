@@ -10,6 +10,7 @@ plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+  alias(libs.plugins.firebase.crashlytics)
 }
 
 val versionPropsFile = rootProject.file("version.properties")
@@ -144,6 +145,7 @@ dependencies {
   implementation("androidx.media:media:1.7.0")
   implementation(libs.coil.compose)
   implementation(libs.firebase.messaging)
+  implementation(libs.firebase.crashlytics)
   implementation("com.google.firebase:firebase-analytics")
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
@@ -395,4 +397,3 @@ val ensureDebugKeystore = tasks.register<EnsureDebugKeystoreTask>("ensureDebugKe
 tasks.matching { it.name == "preBuild" }.configureEach {
   dependsOn(ensureDebugKeystore)
 }
-
