@@ -1017,9 +1017,45 @@ fun VideosHubScreen(
                 }
                 if (requestId != activeFeedRequestId) return@launch
                 result.onSuccess { page ->
+                                       val channelsSnapshot = subscribedChannels
                     val dedupedItems = withContext(Dispatchers.Default) {
-                        page.items.distinctBy { it.videoId }
+                        page.items.distinctBy { it.videoId }.map { item ->
+                            when {
+                                channelFilter != null -> {
+                                    val looksLikeViewCount = item.channelName.contains("view", ignoreCase = true) ||
+                                        item.channelName.trim().firstOrNull()?.isDigit() == true
+                                    item.copy(
+                                        channelId = item.channelId.ifBlank { channelFilter.channelId },
+                                        channelName = if (item.channelName.isBlank() || looksLikeViewCount) {
+                                            channelFilter.title
+                                        } else {
+                                            item.channelName
+                                        },
+                                        channelAvatarUrl = item.channelAvatarUrl.ifBlank { channelFilter.avatarUrl },
+                                        viewCountText = item.viewCountText.ifBlank {
+                                            if (looksLikeViewCount) item.channelName else ""
+                                        }
+                                    )
+                                }
+                                category == VideoFeedCategory.SUBSCRIPTIONS && item.channelAvatarUrl.isBlank() -> {
+                                    val matched = channelsSnapshot.firstOrNull { ch ->
+                                        (item.channelId.isNotBlank() && ch.channelId == item.channelId) ||
+                                            (item.channelName.isNotBlank() && ch.title.equals(item.channelName.trim(), ignoreCase = true))
+                                    }
+                                    if (matched != null && matched.avatarUrl.isNotBlank()) {
+                                        item.copy(
+                                            channelId = item.channelId.ifBlank { matched.channelId },
+                                            channelAvatarUrl = matched.avatarUrl
+                                        )
+                                    } else {
+                                        item
+                                    }
+                                }
+                                else -> item
+                            }
+                        }
                     }
+ }
                     if (requestId != activeFeedRequestId) return@onSuccess
                     loadedFeedKey = targetFeedKey
                     feedItems = dedupedItems
@@ -1119,14 +1155,52 @@ fun VideosHubScreen(
                 result.onSuccess { page ->
                     if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@onSuccess
                     if (page.items.isNotEmpty()) {
-                        val currentSnapshot = feedItems
+                                       val currentSnapshot = feedItems
+                        val channelsSnapshot = subscribedChannels
+                        val isSubscriptionsTab = selectedCategory == VideoFeedCategory.SUBSCRIPTIONS
                         val mergedItems = withContext(Dispatchers.Default) {
                             val existingIds = HashSet<String>(currentSnapshot.size + page.items.size)
                             currentSnapshot.forEach { existingIds.add(it.videoId) }
-                            val appended = page.items.filter { existingIds.add(it.videoId) }
+                            val appended = page.items
+                                .filter { existingIds.add(it.videoId) }
+                                .map { item ->
+                                    when {
+                                        channelFilter != null -> {
+                                            val looksLikeViewCount = item.channelName.contains("view", ignoreCase = true) ||
+                                                item.channelName.trim().firstOrNull()?.isDigit() == true
+                                            item.copy(
+                                                channelId = item.channelId.ifBlank { channelFilter.channelId },
+                                                channelName = if (item.channelName.isBlank() || looksLikeViewCount) {
+                                                    channelFilter.title
+                                                } else {
+                                                    item.channelName
+                                                },
+                                                channelAvatarUrl = item.channelAvatarUrl.ifBlank { channelFilter.avatarUrl },
+                                                viewCountText = item.viewCountText.ifBlank {
+                                                    if (looksLikeViewCount) item.channelName else ""
+                                                }
+                                            )
+                                        }
+                                        isSubscriptionsTab && item.channelAvatarUrl.isBlank() -> {
+                                            val matched = channelsSnapshot.firstOrNull { ch ->
+                                                (item.channelId.isNotBlank() && ch.channelId == item.channelId) ||
+                                                    (item.channelName.isNotBlank() && ch.title.equals(item.channelName.trim(), ignoreCase = true))
+                                            }
+                                            if (matched != null && matched.avatarUrl.isNotBlank()) {
+                                                item.copy(
+                                                    channelId = item.channelId.ifBlank { matched.channelId },
+                                                    channelAvatarUrl = matched.avatarUrl
+                                                )
+                                            } else {
+                                                item
+                                            }
+                                        }
+                                        else -> item
+                                    }
+                                }
                             if (appended.isEmpty()) currentSnapshot else currentSnapshot + appended
                         }
-                        if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@onSuccess
+         if (requestId != activeFeedRequestId || loadedFeedKey != expectedFeedKey) return@onSuccess
                         feedItems = mergedItems
                         if (relatedVideos.isEmpty() && !isMusicSession) {
                             NativeYouTubePlayerEngine.updateUpNextCandidates(mergedItems)
