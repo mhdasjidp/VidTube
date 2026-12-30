@@ -4631,6 +4631,58 @@ fun VidMateVideoCard(
         }
     }
 }
+private fun groupHistoryItemsByDate(
+    items: List<VideoFeedItem>
+): List<Pair<String, List<VideoFeedItem>>> {
+    if (items.isEmpty()) return emptyList()
+    val groups = mutableListOf<Pair<String, MutableList<VideoFeedItem>>>()
+    var lastLabel = ""
+    for (item in items) {
+        val label = item.historyDateLabel.trim().ifBlank {
+            lastLabel.ifBlank { "Recent" }
+        }
+        if (groups.isEmpty() || groups.last().first != label) {
+            groups.add(label to mutableListOf(item))
+        } else {
+            groups.last().second.add(item)
+        }
+        lastLabel = label
+    }
+    return groups
+}
+
+@Composable
+private fun HistoryDateSectionHeader(
+    dateLabel: String,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp, start = 4.dp, end = 4.dp)
+            .testTag("history_date_header_$dateLabel")
+    ) {
+        Text(
+            text = dateLabel,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 14.sp
+            ),
+            color = colorScheme.primary,
+            maxLines = 1
+        )
+        HorizontalDivider(
+            color = colorScheme.outlineVariant.copy(alpha = 0.55f),
+            thickness = 1.dp,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+
 @Composable
 private fun HistoryVideoRowCard(
     item: VideoFeedItem,
