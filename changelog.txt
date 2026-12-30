@@ -1,1 +1,1 @@
-- Integrated Firebase Crashlytics for automatic crash reporting and faster bug fixes
+- Fixed missing channel profile pictures and channel names on video cards when browsing filtered Subscriptions
