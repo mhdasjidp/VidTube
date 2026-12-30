@@ -1,2 +1,1 @@
-- Upgraded Account & Settings to a full-screen page with a sticky top bar
-- Organized settings into Playback & Controls, Audio & Data, and App & Storage sections
+- Grouped Watch History videos under YouTube date section headers (Today, Yesterday, day of week, and date) across phone and tablet layouts
