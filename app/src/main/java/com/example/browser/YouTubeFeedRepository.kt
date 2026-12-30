@@ -141,7 +141,8 @@ data class VideoFeedItem(
     val viewCountText: String,
     val publishedTimeText: String,
     val isLive: Boolean = false,
-    val channelId: String = ""
+        val channelId: String = "",
+    val historyDateLabel: String = ""
 ) {
     val duration: String
         get() = durationText
@@ -2826,53 +2827,47 @@ object YouTubeFeedRepository {
             return false
         }
 
-        fun walk(node: Any?, depth: Int) {
+               fun putItem(item: VideoFeedItem, sectionDateLabel: String) {
+            val tagged = if (sectionDateLabel.isNotBlank() && item.historyDateLabel.isBlank()) {
+                item.copy(historyDateLabel = sectionDateLabel)
+            } else {
+                item
+            }
+            collected.putIfAbsent(tagged.videoId, tagged)
+        }
+
+        fun walk(node: Any?, depth: Int, sectionDateLabel: String = "") {
             if (node == null || depth > 28 || collected.size >= 80) return
             when (node) {
                 is JSONObject -> {
                     // 0. richItemRenderer wrapper (Home, Subscriptions, etc.)
                     node.optJSONObject("richItemRenderer")?.optJSONObject("content")?.let { content ->
                         if (!content.has("reelItemRenderer") && !content.has("shortsLockupViewModel")) {
-                            walk(content, depth + 1)
+                            walk(content, depth + 1, sectionDateLabel)
                         }
                     }
 
                     // 1. Standard & Playlist video renderers (Shorts dropped inside parser)
                     node.optJSONObject("videoRenderer")?.let { vr ->
-                        parseStandardVideoRenderer(vr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(vr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("compactVideoRenderer")?.let { cvr ->
-                        parseStandardVideoRenderer(cvr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(cvr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("gridVideoRenderer")?.let { gvr ->
-                        parseStandardVideoRenderer(gvr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(gvr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("playlistVideoRenderer")?.let { pvr ->
-                        parseStandardVideoRenderer(pvr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(pvr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("playlistPanelVideoRenderer")?.let { ppvr ->
-                                          
-                        parseStandardVideoRenderer(ppvr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(ppvr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("movieRenderer")?.let { mr ->
-                        parseStandardVideoRenderer(mr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseStandardVideoRenderer(mr)?.let { putItem(it, sectionDateLabel) }
                     }
-                                        node.optJSONObject("videoWithContextRenderer")?.let { vwcr ->
-                        parseStandardVideoRenderer(vwcr)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                    node.optJSONObject("videoWithContextRenderer")?.let { vwcr ->
+                        parseStandardVideoRenderer(vwcr)?.let { putItem(it, sectionDateLabel) }
                     }
                     node.optJSONObject("videoWithContextData")?.let { vwcd ->
                         val vid = extractValidVideoIdFromCandidate(
@@ -2906,8 +2901,7 @@ object YouTubeFeedRepository {
                             } else {
                                 ""
                             }
-                            collected.putIfAbsent(
-                                vid,
+                            putItem(
                                 VideoFeedItem(
                                     videoId = vid,
                                     title = title,
@@ -2916,17 +2910,17 @@ object YouTubeFeedRepository {
                                     thumbnailUrl = thumbUrl.ifBlank { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" },
                                     durationText = dur,
                                     viewCountText = normalizeViewCount(views),
-                                    publishedTimeText = published
-                                )
+                                    publishedTimeText = published,
+                                    historyDateLabel = sectionDateLabel
+                                ),
+                                sectionDateLabel
                             )
                         }
                     }
 
                     // 2. Modern YouTube lockupViewModel (Shorts dropped inside parser)
                     node.optJSONObject("lockupViewModel")?.let { lvm ->
-                        parseLockupViewModel(lvm)?.let { item ->
-                            collected.putIfAbsent(item.videoId, item)
-                        }
+                        parseLockupViewModel(lvm)?.let { putItem(it, sectionDateLabel) }
                     }
 
                     // 3. Continuation token extraction
@@ -2966,20 +2960,30 @@ object YouTubeFeedRepository {
                         ) {
                             continue
                         }
-                        walk(child, depth + 1)
+                        val nextSectionLabel = if (key == "itemSectionRenderer" && child is JSONObject) {
+                            val headerObj = child.optJSONObject("header")
+                            extractText(headerObj?.optJSONObject("itemSectionHeaderRenderer")?.optJSONObject("title"))
+                                .ifBlank { extractText(headerObj?.optJSONObject("sectionHeaderViewModel")?.optJSONObject("headline")) }
+                                .ifBlank { extractText(headerObj?.optJSONObject("shelfHeaderViewModel")?.optJSONObject("title")) }
+                                .trim()
+                                .ifBlank { sectionDateLabel }
+                        } else {
+                            sectionDateLabel
+                        }
+                        walk(child, depth + 1, nextSectionLabel)
                     }
                 }
 
                 is JSONArray -> {
                     for (i in 0 until node.length()) {
-                        walk(node.opt(i), depth + 1)
+                        walk(node.opt(i), depth + 1, sectionDateLabel)
                     }
                 }
             }
         }
 
-        walk(root, 0)
-        return VideoFeedPage(
+        walk(root, 0, "")
+ return VideoFeedPage(
             items = collected.values.toList(),
             continuationToken = continuationToken
         )
