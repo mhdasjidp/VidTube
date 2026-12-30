@@ -1,1 +1,1 @@
-- Enabled Firebase Analytics to track active users and app version adoption
+- Integrated Firebase Crashlytics for automatic crash reporting and faster bug fixes
