@@ -1298,18 +1298,31 @@ object YouTubeFeedRepository {
             val effectiveContinuation = continuationToken?.takeIf { it.isNotBlank() } ?: previousRefreshToken
 
                     val rawPage: VideoFeedPage = when {
-                // 1. Continuation pagination or pull-to-refresh next-batch request
+                              // 1. Continuation pagination or pull-to-refresh next-batch request
                 !effectiveContinuation.isNullOrBlank() -> {
+                    val isPersonalFeed = signedIn && effectiveCategory.isPersonalSection
                     if (effectiveCategory.browseId != null && cleanQuery.isEmpty()) {
                         val browseAttempt = runSuspendCatching {
                             executeBrowseRequest(
                                 browseId = null,
-                                continuationToken = effectiveContinuation
+                                continuationToken = effectiveContinuation,
+                                requireAuth = isPersonalFeed
                             )
                         }
                         val browseContPage = browseAttempt.getOrNull()
                         if (browseContPage != null && browseContPage.items.isNotEmpty()) {
                             browseContPage
+                        } else if (isPersonalFeed) {
+                            if (continuationToken == null) {
+                                executeBrowseRequest(
+                                    browseId = effectiveCategory.browseId,
+                                    continuationToken = null,
+                                    requireAuth = true
+                                )
+                            } else {
+                                browseAttempt.exceptionOrNull()?.let { throw it }
+                                VideoFeedPage(emptyList(), null)
+                            }
                         } else {
                             val searchFallback = executeSearchRequest(
                                 query = null,
@@ -1343,7 +1356,7 @@ object YouTubeFeedRepository {
                     }
                 }
 
-                              // 2. Explicit user search query
+                // 2. Explicit user search query
                 cleanQuery.isNotEmpty() -> {
                     executeSearchRequest(
                         query = cleanQuery,
@@ -1353,55 +1366,38 @@ object YouTubeFeedRepository {
                 }
 
                 // 3. Personal Signed-In Sections (Home, Subscriptions, History, Watch Later, Liked)
+                // Strictly authenticated — never fall back to FEtrending or generic search
                 effectiveCategory.isPersonalSection && effectiveCategory.browseId != null -> {
-                    val personalPage = runSuspendCatching {
-                        executeBrowseRequest(
-                            browseId = effectiveCategory.browseId,
-                            continuationToken = null
-                        )
-                    }.getOrNull()
-
-                    if (personalPage != null && (personalPage.items.isNotEmpty() || effectiveCategory != VideoFeedCategory.HOME)) {
-                        personalPage
-                    } else {
-                        // Only fall back for HOME if FEwhat_to_watch returned empty on a brand-new account
-                        val trendingFallback = runSuspendCatching {
-                            executeBrowseRequest(browseId = "FEtrending", continuationToken = null)
-                        }.getOrNull()
-                        if (trendingFallback != null && trendingFallback.items.isNotEmpty()) {
-                            trendingFallback
-                        } else {
-                            executeSearchRequest(
-                                query = effectiveCategory.defaultQuery,
-                                continuationToken = null
-                            )
-                        }
+                    val personalPage = executeBrowseRequest(
+                        browseId = effectiveCategory.browseId,
+                        continuationToken = null,
+                        requireAuth = true
+                    )
+                    if (personalPage.items.isEmpty() && effectiveCategory == VideoFeedCategory.HOME) {
+                        throw IllegalStateException("Could not load your personalized Home feed. Pull to refresh or sign in again.")
                     }
+                    personalPage
                 }
 
-                // 4. "All" or "Trending" browse with automatic search fallback
+                // 4. "All" or "Trending" browse (signed-in ALL routes strictly to authenticated Home)
                 effectiveCategory.browseId != null -> {
-                    val primaryBrowseId = if (signedIn && effectiveCategory == VideoFeedCategory.ALL) {
-                        "FEwhat_to_watch"
-                    } else {
-                        effectiveCategory.browseId
-                    }
-                    val browsePage = runSuspendCatching {
-                        executeBrowseRequest(browseId = primaryBrowseId, continuationToken = null)
-                    }.getOrNull()
-
-                    if (browsePage != null && browsePage.items.size >= 4) {
-                        browsePage
-                    } else {
-                        val secondTry = if (primaryBrowseId != effectiveCategory.browseId) {
-                            runSuspendCatching {
-                                executeBrowseRequest(browseId = effectiveCategory.browseId, continuationToken = null)
-                            }.getOrNull()
-                        } else {
-                            null
+                    if (signedIn && effectiveCategory == VideoFeedCategory.ALL) {
+                        val homePage = executeBrowseRequest(
+                            browseId = "FEwhat_to_watch",
+                            continuationToken = null,
+                            requireAuth = true
+                        )
+                        if (homePage.items.isEmpty()) {
+                            throw IllegalStateException("Could not load your personalized Home feed. Pull to refresh or sign in again.")
                         }
-                        if (secondTry != null && secondTry.items.size >= 4) {
-                            secondTry
+                        homePage
+                    } else {
+                        val browsePage = runSuspendCatching {
+                            executeBrowseRequest(browseId = effectiveCategory.browseId, continuationToken = null)
+                        }.getOrNull()
+
+                        if (browsePage != null && browsePage.items.size >= 4) {
+                            browsePage
                         } else {
                             executeSearchRequest(
                                 query = effectiveCategory.defaultQuery,
@@ -1410,6 +1406,7 @@ object YouTubeFeedRepository {
                         }
                     }
                 }
+
 
                 // 5. Category chip filter (Music, Gaming, News, Tech, Education)
                 else -> {
@@ -2584,7 +2581,8 @@ object YouTubeFeedRepository {
 
     private fun executeBrowseRequest(
         browseId: String?,
-        continuationToken: String?
+        continuationToken: String?,
+        requireAuth: Boolean = false
     ): VideoFeedPage {
         val payload = JSONObject().apply {
             put("context", buildWebContextJson())
@@ -2597,7 +2595,12 @@ object YouTubeFeedRepository {
                 put("continuation", continuationToken)
             }
         }
-        val root = postInnerTubeJson(BROWSE_ENDPOINT, payload) ?: return VideoFeedPage(emptyList(), null)
+        val root = postInnerTubeJson(
+            endpoint = BROWSE_ENDPOINT,
+            payload = payload,
+            allowAuth = true,
+            requireAuth = requireAuth
+        ) ?: return VideoFeedPage(emptyList(), null)
         return parseVideoFeedPageFromJson(root)
     }
 
@@ -2731,9 +2734,21 @@ object YouTubeFeedRepository {
     internal fun postInnerTubeJson(
         endpoint: String,
         payload: JSONObject,
-        allowAuth: Boolean = true
+        allowAuth: Boolean = true,
+        requireAuth: Boolean = false,
+        useFreshCookieHeaders: Boolean = false
     ): JSONObject? {
-        val authHeaders = if (allowAuth) YouTubeAuthManager.buildAuthHeaders() else emptyMap()
+        val authHeaders = when {
+            !allowAuth -> emptyMap()
+            useFreshCookieHeaders -> buildAuthenticatedWriteHeaders().ifEmpty { YouTubeAuthManager.buildAuthHeaders() }
+            else -> YouTubeAuthManager.buildAuthHeaders().ifEmpty {
+                if (YouTubeAuthManager.isSignedIn() || requireAuth) buildAuthenticatedWriteHeaders() else emptyMap()
+            }
+        }
+        if (requireAuth && authHeaders.isEmpty()) {
+            throw IllegalStateException("YouTube account session unavailable. Please sign in again.")
+        }
+
         val requestBuilder = Request.Builder()
             .url(endpoint)
             .header("User-Agent", WEB_USER_AGENT)
@@ -2751,13 +2766,41 @@ object YouTubeFeedRepository {
 
         httpClient.newCall(requestBuilder.build()).execute().use { response ->
             if ((response.code == 401 || response.code == 403) && authHeaders.isNotEmpty() && allowAuth) {
+                if (requireAuth) {
+                    if (!useFreshCookieHeaders) {
+                        return postInnerTubeJson(
+                            endpoint = endpoint,
+                            payload = payload,
+                            allowAuth = true,
+                            requireAuth = true,
+                            useFreshCookieHeaders = true
+                        )
+                    }
+                    throw IllegalStateException("Your YouTube session expired. Please sign in again.")
+                }
                 YouTubeAuthManager.handleExpiredSessionFallbackToGuest()
-                return postInnerTubeJson(endpoint, payload, allowAuth = false)
+                return postInnerTubeJson(endpoint, payload, allowAuth = false, requireAuth = false)
             }
             if (!response.isSuccessful) return null
             val raw = response.body?.string().orEmpty()
             if (raw.isBlank()) return null
-            return runCatching { JSONObject(raw) }.getOrNull()
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val isLoggedOutResponse = json.optJSONObject("responseContext")
+                ?.optJSONObject("mainAppWebResponseContext")
+                ?.optBoolean("loggedOut", false) == true
+            if (requireAuth && isLoggedOutResponse) {
+                if (!useFreshCookieHeaders) {
+                    return postInnerTubeJson(
+                        endpoint = endpoint,
+                        payload = payload,
+                        allowAuth = true,
+                        requireAuth = true,
+                        useFreshCookieHeaders = true
+                    )
+                }
+                throw IllegalStateException("YouTube returned a logged-out feed. Please tap Retry or sign in again.")
+            }
+            return json
         }
     }
 
