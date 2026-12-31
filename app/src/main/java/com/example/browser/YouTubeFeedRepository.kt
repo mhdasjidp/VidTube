@@ -483,6 +483,27 @@ object YouTubeFeedRepository {
         }
     }
 
+    private fun pruneHiddenItemsFromCaches() {
+        feedCache.entries.forEach { (key, cached) ->
+            val filtered = cached.page.items.filterNot(::isItemHiddenByUser)
+            if (filtered.size != cached.page.items.size) {
+                feedCache[key] = cached.copy(page = cached.page.copy(items = filtered))
+            }
+        }
+        relatedCache.entries.forEach { (key, items) ->
+            val filtered = items.filterNot(::isItemHiddenByUser)
+            if (filtered.size != items.size) {
+                relatedCache[key] = filtered
+            }
+        }
+        musicUpNextCache.entries.forEach { (key, items) ->
+            val filtered = items.filterNot(::isItemHiddenByUser)
+            if (filtered.size != items.size) {
+                musicUpNextCache[key] = filtered
+            }
+        }
+    }
+
     fun markVideoNotInterested(context: Context, videoId: String) {
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return
@@ -492,6 +513,7 @@ object YouTubeFeedRepository {
             .edit()
             .putStringSet(KEY_NOT_INTERESTED_VIDEOS, HashSet(notInterestedVideoIds))
             .apply()
+        pruneHiddenItemsFromCaches()
     }
 
     fun blockChannelRecommendations(context: Context, channelId: String, channelName: String) {
@@ -514,8 +536,10 @@ object YouTubeFeedRepository {
                 .edit()
                 .putStringSet(KEY_BLOCKED_CHANNELS, HashSet(blockedChannelKeys))
                 .apply()
+            pruneHiddenItemsFromCaches()
         }
     }
+
 
     fun isItemHiddenByUser(item: VideoFeedItem): Boolean {
         val vid = item.videoId.trim()
@@ -1283,16 +1307,23 @@ object YouTubeFeedRepository {
                     (isDiscoveryFeed || cleanQuery.isNotEmpty()) && it.isNotBlank()
                 }
             } else {
-                if (!forceRefresh && continuationToken == null && cleanQuery.isEmpty()) {
+                                if (!forceRefresh && continuationToken == null && cleanQuery.isEmpty()) {
                     feedCache[cacheKey]?.let { cached ->
                         if (System.currentTimeMillis() - cached.timestampMs < CACHE_TTL_MS &&
                             cached.page.items.isNotEmpty()
                         ) {
-                            return@runSuspendCatching cached.page
+                            val items = if (isDiscoveryFeed) {
+                                cached.page.items.filterNot(::isItemHiddenByUser)
+                            } else {
+                                cached.page.items
+                            }
+                            if (items.isNotEmpty()) {
+                                return@runSuspendCatching cached.page.copy(items = items)
+                            }
                         }
                     }
                 }
-                null
+     null
             }
 
             val effectiveContinuation = continuationToken?.takeIf { it.isNotBlank() } ?: previousRefreshToken
@@ -1448,8 +1479,9 @@ object YouTubeFeedRepository {
         val cleanId = videoId.trim()
         if (cleanId.isEmpty()) return@withContext emptyList()
 
-        relatedCache[cleanId]?.let { cached ->
-            if (cached.isNotEmpty()) return@withContext cached
+               relatedCache[cleanId]?.let { cached ->
+            val filteredCached = cached.filterNot(::isItemHiddenByUser)
+            if (filteredCached.isNotEmpty()) return@withContext filteredCached
         }
 
         val fromNext = runSuspendCatching {
@@ -6024,6 +6056,7 @@ object YouTubeFeedRepository {
     }
 
     internal fun isStrictMusicSongItem(item: VideoItem): Boolean {
+              if (isItemHiddenByUser(item)) return false
         if (!STRICT_VIDEO_ID_REGEX.matches(item.videoId)) return false
         if (item.isLive) return false
         val title = item.title.trim()
