@@ -5403,7 +5403,28 @@ private fun NativeVideoWatchOverlay(
     BackHandler(enabled = !isInPipMode && playerState.isFullscreen) {
         NativeYouTubePlayerEngine.setFullscreen(false)
     }
+    val detailsPullDownFraction = remember(item.videoId) { Animatable(0f) }
+    val isDetailsPulledDown = detailsPullDownFraction.value > 0.5f
 
+    LaunchedEffect(playerState.isFullscreen, isExpanded, isCommentsPanelOpen, isInPipMode) {
+        if (playerState.isFullscreen || !isExpanded || isCommentsPanelOpen || isInPipMode) {
+            if (detailsPullDownFraction.value > 0f) {
+                detailsPullDownFraction.snapTo(0f)
+            }
+        }
+    }
+
+    BackHandler(enabled = !isInPipMode && !playerState.isFullscreen && isDetailsPulledDown) {
+        coroutineScope.launch {
+            detailsPullDownFraction.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.86f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
     val expandFraction = playerExpandFraction.value.coerceIn(0f, 1f)
     val dismissProgress = miniDismissFraction.value.coerceIn(0f, 1f)
     val isFullyMinimized = !isInPipMode && !playerState.isFullscreen && expandFraction <= 0.02f
@@ -5571,6 +5592,52 @@ private fun NativeVideoWatchOverlay(
         val leftDetailsListState = rememberLazyListState()
         val tabletUpNextListState = rememberLazyListState()
         val singleColumnWatchListState = rememberLazyListState()
+                val maxDetailsPullPx = with(density) { 220.dp.toPx().coerceAtLeast(1f) }
+        val detailsPullDownNestedScroll = remember(maxDetailsPullPx) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (currentIsFullscreen || isCommentsPanelOpen) return Offset.Zero
+                    val cur = detailsPullDownFraction.value
+                    if (cur > 0f && available.y < 0f) {
+                        val next = (cur + available.y / maxDetailsPullPx).coerceIn(0f, 1f)
+                        coroutineScope.launch { detailsPullDownFraction.snapTo(next) }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource
+                ): Offset {
+                    if (currentIsFullscreen || isCommentsPanelOpen || playerExpandFraction.value < 0.95f) {
+                        return Offset.Zero
+                    }
+                    if (available.y > 0f) {
+                        val next = (detailsPullDownFraction.value + available.y / maxDetailsPullPx).coerceIn(0f, 1f)
+                        coroutineScope.launch { detailsPullDownFraction.snapTo(next) }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    val cur = detailsPullDownFraction.value
+                    if (cur > 0f && cur < 1f) {
+                        val target = if (cur > 0.25f || available.y > 450f) 1f else 0f
+                        detailsPullDownFraction.animateTo(
+                            targetValue = target,
+                            animationSpec = spring(
+                                dampingRatio = 0.86f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
         val playerTargetBoundsState = remember(isTabletTwoColumnWatch, containerWidth, containerHeight) {
             mutableStateOf(IntRect.Zero)
         }
@@ -6054,8 +6121,14 @@ private fun NativeVideoWatchOverlay(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = expandFraction }
-                    .background(if (playerState.isFullscreen) Color.Black else colorScheme.background)
-                    .clickable(
+                                        .background(
+                        if (playerState.isFullscreen || detailsPullDownFraction.value > 0.05f) {
+                            Color.Black
+                        } else {
+                            colorScheme.background
+                        }
+                    )
+.clickable(
                         enabled = !playerState.isFullscreen && expandFraction > 0.5f,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -6263,13 +6336,17 @@ private fun NativeVideoWatchOverlay(
                             state = singleColumnWatchListState,
                             contentPadding = PaddingValues(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                           modifier = Modifier
+                                                      modifier = Modifier
                                 .fillMaxSize()
                                 .clipToBounds()
+                                .nestedScroll(detailsPullDownNestedScroll)
                                 .graphicsLayer {
-                                    alpha = if (isCommentsPanelOpen) 0f else 1f
+                                    val pull = detailsPullDownFraction.value.coerceIn(0f, 1f)
+                                    translationY = pull * (size.height * 0.55f)
+                                    alpha = if (isCommentsPanelOpen) 0f else (1f - pull * 1.35f).coerceIn(0f, 1f)
                                 }
-                        ) {
+                        )
+ ) {
                             item(
                                 key = "portrait_watch_header_${item.videoId}",
                                 contentType = "watch_header"
@@ -6477,11 +6554,19 @@ val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullsc
         } else {
             with(density) { expandedPlayerLeftX.toPx() }
         }
-        val expandedTopYPx = if (trackedPlayerBounds.height > 0 && !playerState.isFullscreen) {
+            val baseExpandedTopYPx = if (trackedPlayerBounds.height > 0 && !playerState.isFullscreen) {
             trackedPlayerBounds.top.toFloat()
         } else {
             with(density) { expandedPlayerTopY.toPx() }
         }
+        val containerHeightPx = with(density) { containerHeight.toPx().coerceAtLeast(1f) }
+        val centeredTopYPx = ((containerHeightPx - expandedPlayerHeightPx) / 2f).coerceAtLeast(baseExpandedTopYPx)
+        val pullFrac = if (!isTabletTwoColumnWatch && !playerState.isFullscreen && !isInPipMode) {
+            detailsPullDownFraction.value.coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val expandedTopYPx = baseExpandedTopYPx + (centeredTopYPx - baseExpandedTopYPx) * pullFrac
 
         val targetScaleX = (miniVideoWidthPx / expandedPlayerWidthPx).coerceIn(0.05f, 1f)
         val targetScaleY = (miniVideoHeightPx / expandedPlayerHeightPx).coerceIn(0.05f, 1f)
@@ -6633,6 +6718,81 @@ val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullsc
                 },
                 renderSettingsSheetLocally = false
             )
+        }
+        // Bottom swipe-up / tap pill to restore video details when player is centered
+        if (!isInPipMode && !playerState.isFullscreen && !isTabletTwoColumnWatch && pullFrac > 0.35f) {
+            Box(
+                contentAlignment = Alignment.BottomCenter,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(110.dp)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onVerticalDrag = { change, dragAmount ->
+                                if (dragAmount < 0f) {
+                                    change.consume()
+                                    val next = (detailsPullDownFraction.value + dragAmount / maxDetailsPullPx).coerceIn(0f, 1f)
+                                    coroutineScope.launch { detailsPullDownFraction.snapTo(next) }
+                                }
+                            },
+                            onDragEnd = {
+                                coroutineScope.launch {
+                                    val target = if (detailsPullDownFraction.value < 0.75f) 0f else 1f
+                                    detailsPullDownFraction.animateTo(
+                                        targetValue = target,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.86f,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
+                    .navigationBarsPadding()
+                    .padding(bottom = 18.dp)
+                    .zIndex(20f)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xCC181C24),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .graphicsLayer { alpha = ((pullFrac - 0.35f) / 0.65f).coerceIn(0f, 1f) }
+                        .clip(CircleShape)
+                        .clickable {
+                            coroutineScope.launch {
+                                detailsPullDownFraction.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.86f,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                )
+                            }
+                        }
+                        .testTag("watch_restore_details_pill")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "Show video details",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Show details",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White
+                        )
+                    }
+                }
+            }
         }
 
         // Layer 2 (Thumbnail-Only Rounded Mini-Player Card — Zero Live Video Behind Mini-Player):
