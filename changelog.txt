@@ -1,1 +1,2 @@
-- Fixed top bar layout on compact screens so the Update button is always visible
+- Hardened signed-in YouTube feeds to strictly block fallback to guest or generic trending videos
+- Added automatic fresh-cookie retry when YouTube returns a logged-out session response
