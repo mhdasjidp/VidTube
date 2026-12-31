@@ -1,2 +1,1 @@
-- Hardened signed-in YouTube feeds to strictly block fallback to guest or generic trending videos
-- Added automatic fresh-cookie retry when YouTube returns a logged-out session response
+- Fixed "Not interested" and "Don't recommend channel" so hidden videos and blocked channels stay removed across cached feeds, Up Next, and Music
