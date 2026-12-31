@@ -3979,18 +3979,19 @@ private fun VideosHubTopBar(
     }
 
     @Composable
-    fun StandaloneBrandLogoAndTitle() {
+     fun StandaloneBrandLogoAndTitle(modifier: Modifier = Modifier) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = modifier
         ) {
             // Reversed VidTube emblem: transparent-interior crimson-red super-rounded rectangle outline + centered rounded play triangle
             VidTubeLogoMark(
                 modifier = Modifier
-                    .size(width = 36.dp, height = 26.dp)
+                    .size(width = 34.dp, height = 24.dp)
                     .testTag("vidtube_header_logo_mark")
             )
-            Column {
+            Column(modifier = Modifier.weight(1f, fill = false)) {
                 Text(
                     text = "VidTube",
                     style = MaterialTheme.typography.titleMedium.copy(
@@ -3999,6 +4000,8 @@ private fun VideosHubTopBar(
                         lineHeight = 20.sp
                     ),
                     color = colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag("vidtube_header_title")
                 )
                 Text(
@@ -4007,9 +4010,11 @@ private fun VideosHubTopBar(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 9.5.sp,
-                        letterSpacing = 0.8.sp
+                        letterSpacing = 0.6.sp
                     ),
                     color = colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag("vidtube_header_sublabel")
                 )
             }
@@ -4020,8 +4025,8 @@ private fun VideosHubTopBar(
     fun StandaloneTopBarActionButtons() {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+       ) {
             // Compact Theme Toggle (Dark / Light) Pill Button
             Surface(
                 shape = CircleShape,
@@ -4143,9 +4148,13 @@ private fun VideosHubTopBar(
                         .padding(bottom = 10.dp)
                         .testTag("vidtube_home_header")
                 ) {
-                    StandaloneBrandLogoAndTitle()
+                                        StandaloneBrandLogoAndTitle(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
                     StandaloneTopBarActionButtons()
-                }
+ }
             }
 
             Row(
