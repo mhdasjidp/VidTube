@@ -5403,8 +5403,14 @@ private fun NativeVideoWatchOverlay(
     BackHandler(enabled = !isInPipMode && playerState.isFullscreen) {
         NativeYouTubePlayerEngine.setFullscreen(false)
     }
-    val detailsPullDownFraction = remember(item.videoId) { Animatable(0f) }
-    val isDetailsPulledDown = detailsPullDownFraction.value > 0.5f
+        val detailsPullDownFraction = remember { Animatable(0f) }
+
+    LaunchedEffect(item.videoId) {
+        if (detailsPullDownFraction.value > 0f) {
+            detailsPullDownFraction.snapTo(0f)
+        }
+    }
+val isDetailsPulledDown = detailsPullDownFraction.value > 0.5f
 
     LaunchedEffect(playerState.isFullscreen, isExpanded, isCommentsPanelOpen, isInPipMode) {
         if (playerState.isFullscreen || !isExpanded || isCommentsPanelOpen || isInPipMode) {
