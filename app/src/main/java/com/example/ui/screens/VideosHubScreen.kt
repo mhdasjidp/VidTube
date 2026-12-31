@@ -6345,7 +6345,6 @@ private fun NativeVideoWatchOverlay(
                                     translationY = pull * (size.height * 0.55f)
                                     alpha = if (isCommentsPanelOpen) 0f else (1f - pull * 1.35f).coerceIn(0f, 1f)
                                 }
-                        )
  ) {
                             item(
                                 key = "portrait_watch_header_${item.videoId}",
