@@ -1,1 +1,1 @@
-- Added YouTube-style pull-down gesture on video details to smoothly center the video player on screen
+- Fixed pull-down gesture on video details stopping after switching videos or pressing Next
