@@ -1,1 +1,1 @@
-- Fixed missing channel profile pictures and channel names on video cards when browsing filtered Subscriptions
+- Fixed top bar layout on compact screens so the Update button is always visible
