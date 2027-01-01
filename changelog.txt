@@ -1,1 +1,1 @@
-- Fixed video player accidentally centering when scrolling or flinging back to the top of the video details list
+- Added a 5-second "Up next" countdown overlay with Cancel and Play Now buttons before auto-playing the next video
