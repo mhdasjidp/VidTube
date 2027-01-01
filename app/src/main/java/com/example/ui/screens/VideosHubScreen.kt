@@ -397,6 +397,8 @@ fun VideosHubScreen(
     var repeatMode by remember { mutableStateOf(RepeatMode.OFF) }
     var isShuffleEnabled by remember { mutableStateOf(false) }
     var playNextQueue by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
+        var pendingAutoplayNextItem by remember { mutableStateOf<VideoFeedItem?>(null) }
+    var autoplayCountdownSeconds by remember { mutableStateOf(5) }
     var playedVideoIdsInSession by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sessionHistoryStack by remember { mutableStateOf<List<VideoFeedItem>>(emptyList()) }
     var relatedVideosJob by remember { mutableStateOf<Job?>(null) }
@@ -526,6 +528,7 @@ fun VideosHubScreen(
         isMusicSession = false
         activePlaylistUpNextPool = null
         playNextQueue = emptyList()
+        pendingAutoplayNextItem = null
         playedVideoIdsInSession = emptySet()
         sessionHistoryStack = emptyList()
         coroutineScope.launch {
@@ -1627,6 +1630,7 @@ fun VideosHubScreen(
                 selectedSubscribedChannel == null
         }
         isMusicSession = nextMusicSession
+              pendingAutoplayNextItem = null
         playedVideoIdsInSession = playedVideoIdsInSession + item.videoId
         if (nextMusicSession || YouTubeFeedRepository.isStrictMusicSongItem(item)) {
             MusicTasteStore.recordPlayedSong(item.videoId)
@@ -1842,6 +1846,7 @@ fun VideosHubScreen(
     val currentPlayedIdsForQueue by rememberUpdatedState(playedVideoIdsInSession)
     val currentSessionHistoryForQueue by rememberUpdatedState(sessionHistoryStack)
     val currentIsPlayerAudioOnlyForQueue by rememberUpdatedState(isPlayerAudioOnly)
+    val currentIsWatchSheetExpandedForQueue by rememberUpdatedState(isWatchSheetExpanded)
 
     fun playPreviousOrRestart(): Boolean {
         val playerSnapshot = NativeYouTubePlayerEngine.state.value
@@ -1968,15 +1973,79 @@ fun VideosHubScreen(
         return true
     }
 
+       fun peekNextAutoplayCandidate(): VideoFeedItem? {
+        val playerSnapshot = NativeYouTubePlayerEngine.state.value
+        if (playerSnapshot.isLive) return null
+        val currentId = currentActiveWatchItemForQueue?.videoId ?: playerSnapshot.videoId
+        val activeRepeatMode = currentRepeatModeForQueue
+        val musicOnly = currentIsMusicSessionForQueue
+
+        val queuedList = currentPlayNextQueue
+        if (queuedList.isNotEmpty()) return queuedList.first()
+
+        val activePlaylistPool = currentPlaylistPoolForQueue
+        val upNextPool = if (!activePlaylistPool.isNullOrEmpty()) {
+            activePlaylistPool.filter { it.videoId.isNotBlank() }
+        } else {
+            currentRelatedVideosForQueue
+                .filter { it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it)) }
+                .ifEmpty {
+                    currentFeedItemsForQueue.filter {
+                        it.videoId.isNotBlank() && (!musicOnly || YouTubeFeedRepository.isStrictMusicSongItem(it))
+                    }
+                }
+        }
+        if (upNextPool.isEmpty()) return null
+
+        if (currentIsShuffleEnabledForQueue) {
+            val candidates = upNextPool.filter { it.videoId != currentId }
+            val unplayed = candidates.filter { it.videoId !in currentPlayedIdsForQueue }
+            return unplayed.firstOrNull() ?: candidates.firstOrNull()
+        }
+
+        val currentIdx = upNextPool.indexOfFirst { it.videoId == currentId }
+        return when {
+            currentIdx >= 0 && currentIdx + 1 < upNextPool.size -> upNextPool[currentIdx + 1]
+            currentIdx >= 0 && activeRepeatMode == RepeatMode.REPEAT_ALL -> upNextPool.firstOrNull()
+            currentIdx >= 0 -> null
+            else -> upNextPool.firstOrNull { it.videoId != currentId }
+                ?: if (activeRepeatMode == RepeatMode.REPEAT_ALL) upNextPool.firstOrNull() else null
+        }
+    }
+
+    LaunchedEffect(pendingAutoplayNextItem?.videoId) {
+        val target = pendingAutoplayNextItem ?: return@LaunchedEffect
+        for (sec in 5 downTo 1) {
+            autoplayCountdownSeconds = sec
+            delay(1000L)
+            if (pendingAutoplayNextItem?.videoId != target.videoId) return@LaunchedEffect
+        }
+        pendingAutoplayNextItem = null
+        advancePlaybackQueue(isManualNext = true)
+    }
+
     DisposableEffect(Unit) {
         NativeYouTubePlayerEngine.onVideoEndedListener = {
-            if (SleepTimerManager.isAutoplaySuppressed()) {
-                false
-            } else {
-                advancePlaybackQueue(isManualNext = false)
+            when {
+                SleepTimerManager.isAutoplaySuppressed() -> false
+                currentRepeatModeForQueue == RepeatMode.REPEAT_ONE ->
+                    NativeYouTubePlayerEngine.replayCurrentFromStart()
+                !MainActivity.autoplayNextEnabledState.value -> false
+                                currentIsPlayerAudioOnlyForQueue ||
+                    MainActivity.isInPictureInPictureModeFlow.value ||
+                    (!currentIsWatchSheetExpandedForQueue && !NativeYouTubePlayerEngine.state.value.isFullscreen) ->
+                    advancePlaybackQueue(isManualNext = false)
+else -> {
+                    val nextCandidate = peekNextAutoplayCandidate()
+                    if (nextCandidate != null) {
+                        autoplayCountdownSeconds = 5
+                        pendingAutoplayNextItem = nextCandidate
+                    }
+                    false
+                }
             }
         }
-        MainActivity.onPipNextVideoRequested = {
+     MainActivity.onPipNextVideoRequested = {
             advancePlaybackQueue(isManualNext = true)
         }
         com.example.MediaPlaybackService.onSkipNextCallback = { _ ->
@@ -3329,6 +3398,13 @@ fun VideosHubScreen(
                 },
                 onShareVideo = { videoItem ->
                     shareYouTubeVideo(context, videoItem)
+                },
+                              pendingAutoplayNextItem = pendingAutoplayNextItem,
+                autoplayCountdownSeconds = autoplayCountdownSeconds,
+                onCancelAutoplayCountdown = { pendingAutoplayNextItem = null },
+                onPlayAutoplayNextNow = {
+                    pendingAutoplayNextItem = null
+                    advancePlaybackQueue(isManualNext = true)
                 },
                 onOpenChannel = { target ->
                     openChannelPage(target)
@@ -5333,6 +5409,10 @@ private fun NativeVideoWatchOverlay(
     onOpenInBrowserTab: (videoId: String) -> Unit,
     onCopyLink: (videoId: String) -> Unit,
     onShareVideo: (VideoFeedItem) -> Unit,
+    pendingAutoplayNextItem: VideoFeedItem? = null,
+    autoplayCountdownSeconds: Int = 5,
+    onCancelAutoplayCountdown: () -> Unit = {},
+    onPlayAutoplayNextNow: () -> Unit = {},
     onOpenChannel: (ChannelTarget) -> Unit
 ) {
     val context = LocalContext.current
@@ -6729,7 +6809,100 @@ val expandedLeftXPx = if (trackedPlayerBounds.width > 0 && !playerState.isFullsc
                 },
                 renderSettingsSheetLocally = false
             )
+        
+                    LaunchedEffect(playerState.isPlaying) {
+                if (playerState.isPlaying && pendingAutoplayNextItem != null) {
+                    onCancelAutoplayCountdown()
+                }
+            }
+
+            if (!isInPipMode && !isCompactMiniModeForPlayer && pendingAutoplayNextItem != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.78f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                        .padding(16.dp)
+                        .zIndex(35f)
+                        .testTag("watch_autoplay_countdown_overlay")
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xEE181C24),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                        modifier = Modifier.widthIn(max = 360.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Text(
+                                text = "Up next in ${autoplayCountdownSeconds}s",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = Color(0xFF34D399)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = pendingAutoplayNextItem.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                            if (pendingAutoplayNextItem.channelName.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = pendingAutoplayNextItem.channelName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFCBD5E1),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCancelAutoplayCountdown,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("watch_autoplay_cancel_button")
+                                ) {
+                                    Text("Cancel", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
+                                Button(
+                                    onClick = onPlayAutoplayNextNow,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = VidTubeBrandRed,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("watch_autoplay_play_now_button")
+                                ) {
+                                    Text("Play Now", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
         // Bottom swipe-up / tap pill to restore video details when player is centered
         if (!isInPipMode && !playerState.isFullscreen && !isTabletTwoColumnWatch && pullFrac > 0.35f) {
             Box(
