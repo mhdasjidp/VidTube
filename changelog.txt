@@ -1,2 +1,1 @@
-- Added optional Native Background Audio (Media3 ExoPlayer) with hardware audio offload for crisp background & audio-only playback (OFF by default in Player Settings)
-- Added automatic Chromium fallback with a clean status notice if YouTube returns a 403 / PO-Token block
+- Kept Native Background Audio (ExoPlayer) automatically active across next/previous tracks in background and Audio-Only mode
