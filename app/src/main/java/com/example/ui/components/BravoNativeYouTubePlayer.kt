@@ -5489,6 +5489,13 @@ object NativeYouTubePlayerEngine {
         // Zero artificial startup delay: commit the WebView load immediately on the main thread
         // (Compose paints the opaque #0A0C10 curtain synchronously from isVideoReadyForDisplay = false).
         commitPendingWebViewLoad(context.applicationContext, reqId, coolEcoMode)
+                if (_state.value.nativeBackgroundAudioEnabled &&
+            !isLiveStream &&
+            (isTrueBackgroundForDataSaver || isAudioOnly)
+        ) {
+            tryActivateNativeBackgroundAudio(context.applicationContext)
+        }
+
     }
 
     /**
@@ -8396,6 +8403,7 @@ object NativeYouTubePlayerEngine {
                         isPlaying = true,
                         isBuffering = false
                     )
+                    onStatusNoticeListener?.invoke("Native Audio Active (${result.stream.label})")
 
                     NativeBackgroundAudioPlayer.start(
                         context = context,
@@ -11393,8 +11401,12 @@ fun BravoNativeYouTubePlayer(
                                                             SettingsSheetRow(
                                 icon = Icons.Rounded.HighQuality,
                                 title = "Native Background Audio",
-                                valueText = if (playerState.nativeBackgroundAudioEnabled) "ON" else "OFF",
-                                highlightValue = playerState.nativeBackgroundAudioEnabled,
+                                                               valueText = when {
+                                    playerState.isNativeBackgroundAudioActive -> "ACTIVE"
+                                    playerState.nativeBackgroundAudioEnabled -> "ON"
+                                    else -> "OFF"
+                                },
+ highlightValue = playerState.nativeBackgroundAudioEnabled,
                                 showChevron = false,
                                 testTag = "native_yt_native_bg_audio_row",
                                 onClick = {
@@ -13112,8 +13124,12 @@ fun BravoPlayerSettingsBottomSheet(
                                                         SettingsSheetRow(
                                                                 icon = Icons.Rounded.HighQuality,
        title = "Native Background Audio",
-                                valueText = if (playerState.nativeBackgroundAudioEnabled) "ON" else "OFF",
-                                highlightValue = playerState.nativeBackgroundAudioEnabled,
+                                                                valueText = when {
+                                    playerState.isNativeBackgroundAudioActive -> "ACTIVE"
+                                    playerState.nativeBackgroundAudioEnabled -> "ON"
+                                    else -> "OFF"
+                                },
+highlightValue = playerState.nativeBackgroundAudioEnabled,
                                 showChevron = false,
                                 testTag = "native_yt_native_bg_audio_row",
                                 onClick = { NativeYouTubePlayerEngine.toggleNativeBackgroundAudio(context) }
