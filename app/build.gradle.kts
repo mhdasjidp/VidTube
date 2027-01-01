@@ -10,6 +10,7 @@ plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+  alias(libs.plugins.firebase.crashlytics)
 }
 
 val versionPropsFile = rootProject.file("version.properties")
@@ -145,6 +146,7 @@ dependencies {
   implementation("androidx.media3:media3-exoplayer:1.5.1")
   implementation(libs.coil.compose)
   implementation(libs.firebase.messaging)
+  implementation(libs.firebase.crashlytics)
   implementation("com.google.firebase:firebase-analytics")
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.okhttp)
