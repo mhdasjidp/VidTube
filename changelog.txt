@@ -1,1 +1,1 @@
-- Fixed pull-down gesture on video details stopping after switching videos or pressing Next
+- Fixed video player accidentally centering when scrolling or flinging back to the top of the video details list
