@@ -184,6 +184,12 @@ import com.example.browser.VideoFeedItem
 import com.example.browser.WatchProgressStore
 import com.example.browser.YouTubeQualityOption
 import com.example.browser.YouTubeStreamExtractor
+import com.example.browser.NativeBackgroundAudioPlayer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import com.example.privacy.AdBlockerEngine
 import com.example.privacy.YouTubeAdShield
 import com.example.ui.theme.IceCyan
@@ -276,6 +282,8 @@ data class NativePlayerUiState(
     val backgroundDataSaverEnabled: Boolean = true,
     val playerGesturesEnabled: Boolean = true,
     val ambientModeEnabled: Boolean = true,
+    val nativeBackgroundAudioEnabled: Boolean = false,
+    val isNativeBackgroundAudioActive: Boolean = false,
     val isBackgroundDataSaverActive: Boolean = false,
     val isMusicSessionActive: Boolean = false,
     val activeAudioTierBadge: String = "Opus 48kHz • Max",
@@ -311,7 +319,8 @@ object NativeYouTubePlayerEngine {
     private const val KEY_AUDIO_FADE_ENABLED = "audio_fade_enabled"
     private const val KEY_BACKGROUND_DATA_SAVER_ENABLED = "background_data_saver_enabled"
     private const val KEY_PLAYER_GESTURES_ENABLED = "player_gestures_enabled"
-      private const val KEY_AMBIENT_MODE_ENABLED = "ambient_mode_enabled"
+    private const val KEY_AMBIENT_MODE_ENABLED = "ambient_mode_enabled"
+    private const val KEY_NATIVE_BG_AUDIO_ENABLED = "native_background_audio_enabled"
     private const val FATAL_PLAYBACK_TIMEOUT_MS = 12_000L
     private const val FIRST_FRAME_SAFETY_TIMEOUT_MS = 2_500L
     private const val WARM_SHELL_READY_FALLBACK_MS = 900L
@@ -565,7 +574,9 @@ object NativeYouTubePlayerEngine {
     var onVideoEndedListener: (() -> Boolean)? = null
     var onSkipNextRequested: (() -> Boolean)? = null
     var onSkipPreviousRequested: (() -> Boolean)? = null
-
+    var onStatusNoticeListener: ((String) -> Unit)? = null
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var nativeBgAudioJob: Job? = null
     @Volatile
     private var upNextCandidates: List<VideoFeedItem> = emptyList()
 
@@ -649,6 +660,7 @@ object NativeYouTubePlayerEngine {
         val savedBackgroundDataSaver = sp.getBoolean(KEY_BACKGROUND_DATA_SAVER_ENABLED, true)
               val savedPlayerGestures = sp.getBoolean(KEY_PLAYER_GESTURES_ENABLED, true)
         val savedAmbientMode = sp.getBoolean(KEY_AMBIENT_MODE_ENABLED, true)
+                val savedNativeBgAudio = sp.getBoolean(KEY_NATIVE_BG_AUDIO_ENABLED, false)
         val initialAudioBadge = if (savedMaxAudio) "Opus 48kHz • Max" else "Standard Audio"
         _state.value = _state.value.copy(
             selectedQuality = initialQuality,
@@ -5382,7 +5394,18 @@ object NativeYouTubePlayerEngine {
         }
 
         // Flush outgoing video's watch progress immediately BEFORE switching streams
+                nativeBgAudioJob?.cancel()
+        if (NativeBackgroundAudioPlayer.isActive || _state.value.isNativeBackgroundAudioActive) {
+            NativeBackgroundAudioPlayer.stopAndRelease()
+            _state.value = _state.value.copy(isNativeBackgroundAudioActive = false)
+        }
+
         flushWatchProgress(force = true)
+                nativeBgAudioJob?.cancel()
+        if (NativeBackgroundAudioPlayer.isActive || _state.value.isNativeBackgroundAudioActive) {
+            NativeBackgroundAudioPlayer.stopAndRelease()
+            _state.value = _state.value.copy(isNativeBackgroundAudioActive = false)
+        }
         endTemporarySpeedBoost()
         exitingFromPip = false
         pipExitResumeGuardUntilMs = 0L
@@ -7740,10 +7763,17 @@ object NativeYouTubePlayerEngine {
                 null
             )
             if (!wasUserPaused) {
-                if (isAudioOnly) {
-                    triggerBoundedResumeCheck("[200, 600]")
+                               if (isAudioOnly && _state.value.nativeBackgroundAudioEnabled && !current.isLive) {
+                    tryActivateNativeBackgroundAudio(context)
+                } else {
+                    if (!isAudioOnly && (NativeBackgroundAudioPlayer.isActive || _state.value.isNativeBackgroundAudioActive)) {
+                        handBackFromNativeAudioToChromium(resumePlaying = !wasUserPaused)
+                    }
+                    if (isAudioOnly) {
+                        triggerBoundedResumeCheck("[200, 600]")
+                    }
                 }
-                syncForegroundService(isPlaying = true)
+ syncForegroundService(isPlaying = true)
             }
         } else {
             playExtractedStream(context, tabId, stream, coolEcoMode, overrideQuality = option)
@@ -7753,6 +7783,11 @@ object NativeYouTubePlayerEngine {
     fun toggleMute() {
         val nextMuted = !_state.value.isMuted
         _state.value = _state.value.copy(isMuted = nextMuted)
+                if (NativeBackgroundAudioPlayer.isActive) {
+            NativeBackgroundAudioPlayer.setVolume(if (nextMuted) 0f else 1f)
+            return
+        }
+
         playerWebView?.evaluateJavascript(
             "if (window.bravoSetMuted) window.bravoSetMuted($nextMuted);",
             null
@@ -8004,6 +8039,21 @@ object NativeYouTubePlayerEngine {
         isTrueBackgroundForDataSaver = inTrueBackground
         reconcileBackgroundDataSaver(deferForegroundRestore = !inTrueBackground)
     }
+        val currentState = _state.value
+        if (inTrueBackground) {
+            if (currentState.nativeBackgroundAudioEnabled &&
+                currentState.isPlaying &&
+                !currentState.isLive &&
+                !isCurrentlyInPipMode &&
+                playerWebView?.userExplicitlyPaused != true
+            ) {
+                appContext?.let { tryActivateNativeBackgroundAudio(it) }
+            }
+        } else if (NativeBackgroundAudioPlayer.isActive || currentState.isNativeBackgroundAudioActive) {
+            if (!currentState.isAudioOnlyMode) {
+                handBackFromNativeAudioToChromium(resumePlaying = currentState.isPlaying)
+            }
+        }
 
     private fun shouldActivateBackgroundDataSaver(
         stateSnapshot: NativePlayerUiState = _state.value
@@ -8279,6 +8329,190 @@ object NativeYouTubePlayerEngine {
             null
         )
     }
+        fun setNativeBackgroundAudioEnabled(context: Context, enabled: Boolean) {
+        ensurePrefsLoaded(context)
+        prefs?.edit()?.putBoolean(KEY_NATIVE_BG_AUDIO_ENABLED, enabled)?.apply()
+        val current = _state.value
+        if (current.nativeBackgroundAudioEnabled != enabled) {
+            _state.value = current.copy(nativeBackgroundAudioEnabled = enabled)
+        }
+        if (enabled) {
+            if (current.isAudioOnlyMode && !current.isLive && current.stream != null) {
+                tryActivateNativeBackgroundAudio(context)
+            }
+        } else if (NativeBackgroundAudioPlayer.isActive || current.isNativeBackgroundAudioActive) {
+            handBackFromNativeAudioToChromium(resumePlaying = current.isPlaying, noticeMessage = null)
+        }
+    }
+
+    fun toggleNativeBackgroundAudio(context: Context) {
+        ensurePrefsLoaded(context)
+        setNativeBackgroundAudioEnabled(context, !_state.value.nativeBackgroundAudioEnabled)
+    }
+
+    private fun tryActivateNativeBackgroundAudio(context: Context) {
+        val current = _state.value
+        val vid = current.videoId ?: return
+        if (!current.nativeBackgroundAudioEnabled || current.isLive || current.stream == null) return
+        if (NativeBackgroundAudioPlayer.isActive && NativeBackgroundAudioPlayer.activeVideoId == vid) return
+        if (playerWebView?.userExplicitlyPaused == true) return
+
+        nativeBgAudioJob?.cancel()
+        val requestIdAtStart = currentPlaybackRequestId
+        val startPosMs = _progressState.value.positionMs.coerceAtLeast(0L)
+
+        nativeBgAudioJob = engineScope.launch {
+            when (val result = YouTubeStreamExtractor.extractBestAudioStream(vid)) {
+                is YouTubeStreamExtractor.AudioStreamExtractionResult.Success -> {
+                    val latest = _state.value
+                    if (requestIdAtStart != currentPlaybackRequestId || latest.videoId != vid) return@launch
+                    if (!latest.nativeBackgroundAudioEnabled || latest.isLive) return@launch
+                    if (!isTrueBackgroundForDataSaver && !latest.isAudioOnlyMode) return@launch
+                    if (playerWebView?.userExplicitlyPaused == true) return@launch
+
+                    val latestPosMs = _progressState.value.positionMs.coerceAtLeast(startPosMs)
+                    // Silently pause Chromium WebView without marking userExplicitlyPaused
+                    internalAllowPause = true
+                    playerWebView?.evaluateJavascript(
+                        """
+                        (function() {
+                            window.__bravoInternalAllowPause = true;
+                            window.__vidtubeInternalSwitch = true;
+                            try {
+                                if (window.bravoPlayer && typeof window.bravoPlayer.pauseVideo === 'function') {
+                                    window.bravoPlayer.pauseVideo();
+                                } else {
+                                    var v = document.querySelector('video');
+                                    if (v) v.pause();
+                                }
+                            } catch (_) {}
+                        })();
+                        """.trimIndent(),
+                        null
+                    )
+
+                    _state.value = latest.copy(
+                        isNativeBackgroundAudioActive = true,
+                        activeAudioTierBadge = result.stream.label,
+                        isPlaying = true,
+                        isBuffering = false
+                    )
+
+                    NativeBackgroundAudioPlayer.start(
+                        context = context,
+                        videoId = vid,
+                        stream = result.stream,
+                        startPositionMs = latestPosMs,
+                        playbackSpeed = latest.playbackSpeed,
+                        isMuted = latest.isMuted,
+                        onStateChanged = { playing, buffering ->
+                            if (requestIdAtStart != currentPlaybackRequestId) return@start
+                            val st = _state.value
+                            if (st.isPlaying != playing || st.isBuffering != buffering) {
+                                _state.value = st.copy(isPlaying = playing, isBuffering = buffering)
+                                syncForegroundService(isPlaying = playing)
+                            }
+                        },
+                        onEnded = {
+                            if (requestIdAtStart != currentPlaybackRequestId) return@start
+                            NativeBackgroundAudioPlayer.stopAndRelease()
+                            _state.value = _state.value.copy(
+                                isNativeBackgroundAudioActive = false,
+                                isPlaying = false,
+                                isBuffering = false
+                            )
+                            val endedVid = _state.value.videoId ?: currentLoadedVideoId
+                            if (endedVid.isNotBlank()) {
+                                WatchProgressStore.removeProgress(endedVid)
+                            }
+                            val handledBySleep = SleepTimerManager.onVideoEndedReached()
+                            if (!handledBySleep) {
+                                val didAdvance = onVideoEndedListener?.invoke() ?: tryAutoPlayNextCandidateOnMain()
+                                if (!didAdvance) {
+                                    _state.value = _state.value.copy(isVideoEnded = true)
+                                    syncForegroundService(isPlaying = false)
+                                }
+                            }
+                        },
+                        onFallbackToChromium = { resumePosMs, notice ->
+                            if (requestIdAtStart != currentPlaybackRequestId) return@start
+                            handBackFromNativeAudioToChromium(
+                                resumePlaying = playerWebView?.userExplicitlyPaused != true,
+                                overridePositionMs = resumePosMs,
+                                noticeMessage = notice
+                            )
+                        }
+                    )
+                }
+
+                is YouTubeStreamExtractor.AudioStreamExtractionResult.Blocked -> {
+                    if (requestIdAtStart == currentPlaybackRequestId) {
+                        onStatusNoticeListener?.invoke(result.reason)
+                    }
+                }
+
+                is YouTubeStreamExtractor.AudioStreamExtractionResult.Unavailable -> {
+                    if (requestIdAtStart == currentPlaybackRequestId) {
+                        onStatusNoticeListener?.invoke(result.reason)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handBackFromNativeAudioToChromium(
+        resumePlaying: Boolean,
+        overridePositionMs: Long? = null,
+        noticeMessage: String? = null
+    ) {
+        nativeBgAudioJob?.cancel()
+        val lastPosMs = overridePositionMs ?: NativeBackgroundAudioPlayer.stopAndRelease()
+        if (overridePositionMs != null) {
+            NativeBackgroundAudioPlayer.stopAndRelease()
+        }
+        val current = _state.value
+        val restoredBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
+        _state.value = current.copy(
+            isNativeBackgroundAudioActive = false,
+            activeAudioTierBadge = restoredBadge
+        )
+        internalAllowPause = false
+        val targetSec = (lastPosMs.coerceAtLeast(0L) / 1000.0)
+        playerWebView?.let { wv ->
+            if (resumePlaying && !wv.userExplicitlyPaused) {
+                wv.isPlayerSessionActive = true
+                wv.ensureAwakeAndVisible()
+                wv.evaluateJavascript(
+                    """
+                    (function() {
+                        window.__bravoUserPaused = false;
+                        window.__vidtubeUserPaused = false;
+                        window.__bravoInternalAllowPause = false;
+                        window.__vidtubeInternalSwitch = false;
+                        if (typeof window.bravoSeekTo === 'function' && $targetSec > 0.5) {
+                            window.bravoSeekTo($targetSec);
+                        }
+                        if (typeof window.bravoPlay === 'function') {
+                            window.bravoPlay(true);
+                        }
+                    })();
+                    """.trimIndent(),
+                    null
+                )
+                syncForegroundService(isPlaying = true)
+            } else if (targetSec > 0.5) {
+                wv.evaluateJavascript(
+                    "if (typeof window.bravoSeekTo === 'function') window.bravoSeekTo($targetSec);",
+                    null
+                )
+            }
+        }
+        if (!noticeMessage.isNullOrBlank()) {
+            onStatusNoticeListener?.invoke(noticeMessage)
+        }
+    }
+
+
     fun setAmbientModeEnabled(context: Context, enabled: Boolean) {
         ensurePrefsLoaded(context)
         prefs?.edit()?.putBoolean(KEY_AMBIENT_MODE_ENABLED, enabled)?.apply()
@@ -8397,6 +8631,9 @@ object NativeYouTubePlayerEngine {
         }
         val nextSpeed = ((rawNext.coerceIn(0.25f, 3.0f) * 20f).roundToInt() / 20f)
         _state.value = _state.value.copy(playbackSpeed = nextSpeed)
+                if (NativeBackgroundAudioPlayer.isActive) {
+            NativeBackgroundAudioPlayer.setPlaybackSpeed(nextSpeed)
+        }
         applyPlaybackRateInWebView(nextSpeed)
     }
 
@@ -8412,6 +8649,22 @@ object NativeYouTubePlayerEngine {
             endTemporarySpeedBoost()
         }
         val webView = playerWebView ?: return
+              if (NativeBackgroundAudioPlayer.isActive) {
+            if (currentlyPlaying) {
+                flushWatchProgress(force = true)
+                webView.userExplicitlyPaused = true
+                NativeBackgroundAudioPlayer.pause()
+                _state.value = _state.value.copy(isPlaying = false)
+                syncForegroundService(isPlaying = false)
+            } else {
+                SleepTimerManager.onUserManualPlaybackResumed()
+                webView.userExplicitlyPaused = false
+                NativeBackgroundAudioPlayer.play()
+                _state.value = _state.value.copy(isPlaying = true, isVideoEnded = false)
+                syncForegroundService(isPlaying = true)
+            }
+            return
+        }
         if (currentlyPlaying) {
             flushWatchProgress(force = true)
             clearMidPlaybackBufferingOnMain()
@@ -8673,6 +8926,11 @@ object NativeYouTubePlayerEngine {
         if (!_state.value.isLive && _state.value.isVideoEnded) {
             _state.value = _state.value.copy(isVideoEnded = false)
         }
+                if (NativeBackgroundAudioPlayer.isActive) {
+            NativeBackgroundAudioPlayer.seekTo(clampedMs)
+            return
+        }
+
         if (_state.value.isLive) {
             liveDvrSeekPendingUntilMs = SystemClock.elapsedRealtime() + 2_000L
             _state.value = _state.value.copy(isAtLiveEdge = false)
@@ -8788,6 +9046,21 @@ object NativeYouTubePlayerEngine {
      */
     fun refreshProgressIfPlayingInForeground() {
         if (isHostInBackground || _state.value.stream == null) return
+                if (NativeBackgroundAudioPlayer.isActive) {
+            val pos = NativeBackgroundAudioPlayer.getCurrentPositionMs()
+            val dur = NativeBackgroundAudioPlayer.getDurationMs().takeIf { it > 0L }
+                ?: _progressState.value.durationMs
+            val buf = NativeBackgroundAudioPlayer.getBufferedPositionMs().coerceIn(pos, dur.coerceAtLeast(pos))
+            _progressState.value = _progressState.value.copy(
+                positionMs = pos,
+                durationMs = dur,
+                bufferedMs = buf
+            )
+            if (NativeBackgroundAudioPlayer.isPlayingNow()) {
+                flushWatchProgress(force = false)
+            }
+            return
+        }
         val expectedReqId = currentPlaybackRequestId
         playerWebView?.evaluateJavascript(
             """
@@ -8971,6 +9244,8 @@ object NativeYouTubePlayerEngine {
         pendingDirectSwitchRunnable = null
         wasPlayingBeforePendingSwitch = false
         isTransitioningFullscreen = false
+              nativeBgAudioJob?.cancel()
+        NativeBackgroundAudioPlayer.stopAndRelease()
         val keepWarmIframeShell = isIframeShellLoaded && !isDirectWatchFallbackActive
         isIframeShellLoaded = keepWarmIframeShell
         isIframeShellWarming = false
@@ -11115,6 +11390,19 @@ fun BravoNativeYouTubePlayer(
                                         )
                                     }
                                 )
+                                                            SettingsSheetRow(
+                                icon = Icons.Rounded.HighQuality,
+                                title = "Native Background Audio",
+                                valueText = if (playerState.nativeBackgroundAudioEnabled) "ON" else "OFF",
+                                highlightValue = playerState.nativeBackgroundAudioEnabled,
+                                showChevron = false,
+                                testTag = "native_yt_native_bg_audio_row",
+                                onClick = {
+                                    markControlInteraction()
+                                    NativeYouTubePlayerEngine.toggleNativeBackgroundAudio(context)
+                                }
+                            )
+
                             SettingsSheetRow(
                                 icon = Icons.Rounded.Brightness6,
                                 title = "Ambient mode",
@@ -12821,6 +13109,16 @@ fun BravoPlayerSettingsBottomSheet(
                                 testTag = "native_yt_mute_button",
                                 onClick = { NativeYouTubePlayerEngine.toggleMute() }
                             )
+                                                        SettingsSheetRow(
+                                icon = Icons.Rounded.Headphones,
+                                title = "Native Background Audio",
+                                valueText = if (playerState.nativeBackgroundAudioEnabled) "ON" else "OFF",
+                                highlightValue = playerState.nativeBackgroundAudioEnabled,
+                                showChevron = false,
+                                testTag = "native_yt_native_bg_audio_row",
+                                onClick = { NativeYouTubePlayerEngine.toggleNativeBackgroundAudio(context) }
+                            )
+
                             if (showManualPipButton && onEnterPip != null && !playerState.isAudioOnlyMode) {
                                 SettingsSheetRow(
                                     icon = Icons.Rounded.PictureInPictureAlt,
