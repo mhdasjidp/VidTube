@@ -5620,12 +5620,18 @@ val isDetailsPulledDown = detailsPullDownFraction.value > 0.5f
                     if (currentIsFullscreen || isCommentsPanelOpen || playerExpandFraction.value < 0.95f) {
                         return Offset.Zero
                     }
-                    if (available.y > 0f) {
+                                       val isAtListTop = singleColumnWatchListState.firstVisibleItemIndex == 0 &&
+                        singleColumnWatchListState.firstVisibleItemScrollOffset == 0
+                    if (source == NestedScrollSource.UserInput &&
+                        isAtListTop &&
+                        consumed.y == 0f &&
+                        available.y > 0f
+                    ) {
                         val next = (detailsPullDownFraction.value + available.y / maxDetailsPullPx).coerceIn(0f, 1f)
                         coroutineScope.launch { detailsPullDownFraction.snapTo(next) }
                         return Offset(0f, available.y)
                     }
-                    return Offset.Zero
+ return Offset.Zero
                 }
 
                 override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
