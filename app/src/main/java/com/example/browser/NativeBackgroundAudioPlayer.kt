@@ -143,7 +143,7 @@ object NativeBackgroundAudioPlayer {
             isActive = true
         }
     }
-
+    @OptIn(UnstableApi::class)
     private fun extractHttpResponseCode(error: Throwable?): Int? {
         var cur: Throwable? = error
         var depth = 0
