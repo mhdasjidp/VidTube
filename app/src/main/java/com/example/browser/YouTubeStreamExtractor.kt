@@ -2,6 +2,12 @@ package com.example.browser
 
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 
 enum class YouTubeQualityOption(
     val label: String,
@@ -213,6 +219,179 @@ object YouTubeStreamExtractor {
             isLive = isLiveStream
         )
     }
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private const val PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+
+    @Immutable
+    data class ExtractedAudioStream(
+        val url: String,
+        val mimeType: String,
+        val bitrate: Int,
+        val userAgent: String,
+        val label: String
+    )
+
+    sealed class AudioStreamExtractionResult {
+        data class Success(val stream: ExtractedAudioStream) : AudioStreamExtractionResult()
+        data class Blocked(val reason: String) : AudioStreamExtractionResult()
+        data class Unavailable(val reason: String) : AudioStreamExtractionResult()
+    }
+
+    /**
+     * Extracts the highest-bitrate direct audio-only stream (Opus 48kHz / AAC M4A) for native
+     * ExoPlayer background playback. Returns [AudioStreamExtractionResult.Blocked] cleanly if
+     * YouTube rejects direct extraction with a 403 / PO-Token / bot check.
+     */
+    suspend fun extractBestAudioStream(videoId: String): AudioStreamExtractionResult =
+        withContext(Dispatchers.IO) {
+            val cleanId = videoId.trim()
+            if (cleanId.isEmpty()) {
+                return@withContext AudioStreamExtractionResult.Unavailable("Invalid video ID")
+            }
+
+            data class ClientSpec(
+                val clientName: String,
+                val clientVersion: String,
+                val clientIdHeader: String,
+                val userAgent: String,
+                val deviceMake: String? = null,
+                val deviceModel: String? = null,
+                val osName: String? = null,
+                val osVersion: String? = null
+            )
+
+            val clients = listOf(
+                ClientSpec(
+                    clientName = "ANDROID_VR",
+                    clientVersion = "1.60.19",
+                    clientIdHeader = "28",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    deviceMake = "Oculus",
+                    deviceModel = "Quest 3",
+                    osName = "Android",
+                    osVersion = "12L"
+                ),
+                ClientSpec(
+                    clientName = "IOS",
+                    clientVersion = "20.10.4",
+                    clientIdHeader = "5",
+                    userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                    deviceMake = "Apple",
+                    deviceModel = "iPhone16,2",
+                    osName = "iPhone",
+                    osVersion = "18.3.2.22D82"
+                )
+            )
+
+            var sawBlockOrTokenError = false
+            var lastReason = ""
+
+            for (spec in clients) {
+                val clientJson = JSONObject().apply {
+                    put("clientName", spec.clientName)
+                    put("clientVersion", spec.clientVersion)
+                    put("hl", "en")
+                    put("gl", "US")
+                    spec.deviceMake?.let { put("deviceMake", it) }
+                    spec.deviceModel?.let { put("deviceModel", it) }
+                    spec.osName?.let { put("osName", it) }
+                    spec.osVersion?.let { put("osVersion", it) }
+                }
+                val payload = JSONObject().apply {
+                    put("videoId", cleanId)
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                    put("context", JSONObject().put("client", clientJson))
+                }
+
+                val request = Request.Builder()
+                    .url(PLAYER_ENDPOINT)
+                    .header("User-Agent", spec.userAgent)
+                    .header("Content-Type", "application/json")
+                    .header("X-YouTube-Client-Name", spec.clientIdHeader)
+                    .header("X-YouTube-Client-Version", spec.clientVersion)
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                val root = runCatching {
+                    VidTubeNetworkShared.baseHttpClient.newCall(request).execute().use { resp ->
+                        if (resp.code == 403 || resp.code == 401 || resp.code == 429) {
+                            sawBlockOrTokenError = true
+                            lastReason = "HTTP ${resp.code}"
+                            return@use null
+                        }
+                        if (!resp.isSuccessful) return@use null
+                        val body = resp.body?.string().orEmpty()
+                        if (body.isBlank()) null else JSONObject(body)
+                    }
+                }.getOrNull() ?: continue
+
+                val playability = root.optJSONObject("playabilityStatus")
+                val status = playability?.optString("status").orEmpty()
+                val reason = playability?.optString("reason").orEmpty()
+                if (!status.equals("OK", ignoreCase = true) && status.isNotBlank()) {
+                    if (status.equals("LOGIN_REQUIRED", ignoreCase = true) ||
+                        reason.contains("bot", ignoreCase = true) ||
+                        reason.contains("sign in", ignoreCase = true) ||
+                        reason.contains("po", ignoreCase = true)
+                    ) {
+                        sawBlockOrTokenError = true
+                        lastReason = reason.ifBlank { status }
+                    }
+                }
+
+                val adaptive = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+                    ?: continue
+
+                var bestOpus: ExtractedAudioStream? = null
+                var bestAac: ExtractedAudioStream? = null
+
+                for (i in 0 until adaptive.length()) {
+                    val fmt = adaptive.optJSONObject(i) ?: continue
+                    val mime = fmt.optString("mimeType").lowercase()
+                    if (!mime.startsWith("audio/")) continue
+                    val url = fmt.optString("url").trim()
+                    if (url.isBlank()) continue
+                    val bitrate = fmt.optInt("bitrate", fmt.optInt("averageBitrate", 0))
+                    val candidate = ExtractedAudioStream(
+                        url = url,
+                        mimeType = mime,
+                        bitrate = bitrate,
+                        userAgent = spec.userAgent,
+                        label = if (mime.contains("opus") || mime.contains("webm")) {
+                            "ExoPlayer • Opus 48kHz"
+                        } else {
+                            "ExoPlayer • AAC"
+                        }
+                    )
+                    if (mime.contains("opus") || mime.contains("webm")) {
+                        if (bestOpus == null || candidate.bitrate > bestOpus.bitrate) {
+                            bestOpus = candidate
+                        }
+                    } else if (mime.contains("mp4")) {
+                        if (bestAac == null || candidate.bitrate > bestAac.bitrate) {
+                            bestAac = candidate
+                        }
+                    }
+                }
+
+                val chosen = bestOpus ?: bestAac
+                if (chosen != null) {
+                    return@withContext AudioStreamExtractionResult.Success(chosen)
+                }
+            }
+
+            if (sawBlockOrTokenError) {
+                AudioStreamExtractionResult.Blocked(
+                    "YouTube 403 / PO-Token block ($lastReason) — switched back to Chromium player"
+                )
+            } else {
+                AudioStreamExtractionResult.Unavailable(
+                    "Direct audio stream unavailable — switched back to Chromium player"
+                )
+            }
+        }
+
 
     private fun parseDurationTextToSeconds(durationText: String): Long {
         val clean = durationText.trim()
