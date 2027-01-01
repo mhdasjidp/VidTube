@@ -8038,7 +8038,6 @@ object NativeYouTubePlayerEngine {
         if (isTrueBackgroundForDataSaver == inTrueBackground) return
         isTrueBackgroundForDataSaver = inTrueBackground
         reconcileBackgroundDataSaver(deferForegroundRestore = !inTrueBackground)
-    }
         val currentState = _state.value
         if (inTrueBackground) {
             if (currentState.nativeBackgroundAudioEnabled &&
@@ -8054,7 +8053,7 @@ object NativeYouTubePlayerEngine {
                 handBackFromNativeAudioToChromium(resumePlaying = currentState.isPlaying)
             }
         }
-
+    }
     private fun shouldActivateBackgroundDataSaver(
         stateSnapshot: NativePlayerUiState = _state.value
     ): Boolean {
@@ -9300,6 +9299,7 @@ object NativeYouTubePlayerEngine {
             backgroundDataSaverEnabled = current.backgroundDataSaverEnabled,
             playerGesturesEnabled = current.playerGesturesEnabled,
                         ambientModeEnabled = current.ambientModeEnabled,
+                      nativeBackgroundAudioEnabled = current.nativeBackgroundAudioEnabled,
             isBackgroundDataSaverActive = false,
             isMusicSessionActive = false,
             activeAudioTierBadge = if (current.maxAudioQualityEnabled) "Opus 48kHz • Max" else "Standard Audio"
@@ -13110,8 +13110,8 @@ fun BravoPlayerSettingsBottomSheet(
                                 onClick = { NativeYouTubePlayerEngine.toggleMute() }
                             )
                                                         SettingsSheetRow(
-                                icon = Icons.Rounded.Headphones,
-                                title = "Native Background Audio",
+                                                                icon = Icons.Rounded.HighQuality,
+       title = "Native Background Audio",
                                 valueText = if (playerState.nativeBackgroundAudioEnabled) "ON" else "OFF",
                                 highlightValue = playerState.nativeBackgroundAudioEnabled,
                                 showChevron = false,
